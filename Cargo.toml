@@ -1,0 +1,70 @@
+[package]
+name = "slacker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "macOS menu bar app that fixes typos and grammar in the text field you are writing in"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+
+# Lint set from the beautiful-rust drop-in (lints/lints.toml), minus the [lib]-only lints
+# (missing_docs, missing_*_doc, exhaustive_enums, print_stdout, print_stderr).
+# Warnings become errors via `cargo clippy -- -D warnings`, never via `#![deny(warnings)]`.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
+missing_debug_implementations = "warn"   # every public type implements Debug
+unreachable_pub = "warn"                 # pub items that aren't actually exported
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Panics: return errors, and give every intentional panic a reason.
+unwrap_used = "warn"
+expect_used = "allow"                    # expect with a reason is the sanctioned form
+panic_in_result_fn = "warn"
+missing_assert_message = "warn"
+
+# Suppressions must explain themselves and expire when no longer needed.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# Unsafe must be justified. The objc2 and Accessibility calls will need it.
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+# API shape.
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+
+# Idioms.
+string_add = "warn"
+wildcard_imports = "warn"
+
+# Debugging leftovers.
+dbg_macro = "warn"
+todo = "warn"
+
+# Casts that silently lose information.
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+# Pedantic lints that are mostly noise, or that the skill disagrees with.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
