@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication", "NSWorkspace", "libc"] }
+objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXError", "AXUIElement", "AXValue", "libc"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFDate", "CFDictionary", "CFNumber", "CFRunLoop", "CFString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
 
 # Lint set from the beautiful-rust drop-in (lints/lints.toml), minus the [lib]-only lints
 # (missing_docs, missing_*_doc, exhaustive_enums, print_stdout, print_stderr).
