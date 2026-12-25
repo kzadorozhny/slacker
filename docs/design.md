@@ -1,0 +1,67 @@
+# Slacker Design
+
+Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in text you are writing in other apps, primarily Slack replies. It sends the text to an LLM through the gateway Claude Code already uses and writes the corrected text back.
+
+## MVP scope
+
+- The status item and its menu are the only UI (unless rich-draft handling adds a small popover/panel to show a fix without applying it).
+- Every app is off by default; you opt in per app from the menu.
+- Each check is one LLM call that you trigger yourself.
+- Gateway address and credentials come from your existing user-level Claude Code settings, so Slacker has nothing of its own to configure.
+- Out of scope: offline checking, inline underlines, statistics, streaming, and prompt editing. The prompt is a constant in the binary.
+
+## How a check works
+
+1. You press `⌃⌥G` in an enabled app.
+2. Slacker reads the frontmost app from `NSWorkspace` (system-wide `AXFocusedApplication` returned nothing in testing) and ignores the keypress unless that bundle ID is enabled.
+3. It reads `AXFocusedUIElement` and walks down (depth-limited) to the first `AXTextArea` or `AXTextField`, refusing any field with subrole `AXSecureTextField` (and ignoring Slack's `AXSearchField`).
+4. **Electron preparation:** Slacker sets `AXManualAccessibility = true` on an enabled Electron app once per running instance (when enabled or when it becomes frontmost), not on the keypress. A keypress before the field appears does nothing, and the menu shows `Preparing` while it waits.
+5. **Reading & rich-content check:**
+   - For Slack (and similar rich Electron composers), Slacker reads the composer's AX tree without selecting text or touching the clipboard.
+   - An empty composer reads `"\n"` and is treated as empty.
+   - A draft is considered **plain** only when every paragraph is an `AXGroup` holding a single `AXStaticText` (with no quote level or block class) or an `AXEmptyGroup` (blank line).
+   - **Plain draft:** paragraphs are read from the tree (preserving blank lines, which `AXValue` hides) and sent to the worker thread.
+   - **Rich draft:** *open P0 decision* — do not overwrite with `AXValue` (which flattens mentions, emoji, links, and formatting). Recommended option: show the fix in Slacker's UI without applying it.
+   - **Partial selection:** open case for the whole-value write path.
+6. **LLM call:** runs on a worker thread that receives only the text, bounded by a 30 s total budget. A second keypress while a check is in flight is ignored.
+7. **Writing back (plain draft):**
+   - AX elements stay on the main thread.
+   - Before writing, Slacker checks that the target app is frontmost (waiting if needed) and re-reads the text to confirm nothing changed mid-flight; on a mismatch it uses the pasteboard fallback and flashes the status icon.
+   - If the response is empty, truncated, or identical to the input, Slacker writes nothing. If `large_rewrite` is true (>30% word-level edit distance), Slacker routes the result to the pasteboard instead of overwriting the field.
+   - Otherwise, Slacker writes the corrected paragraphs through `AXValue` joined with `U+2028` (line separator, avoiding the extra empty paragraph Slack inserts for `\n`), polls the AX tree until the new paragraphs settle (~170 ms), and restores the caret in editor offsets (~105 ms). One `⌘Z` restores the original draft, with no visible selection flash.
+
+## Menu
+
+- **State line:** `Ready`, `Accessibility permission needed`, `Gateway not configured`, `Preparing` (while an Electron app's text fields come up), `Hotkey unavailable` (when `RegisterEventHotKey` fails), or a waiting state if a check outlives focus.
+- **Last-failure line:** short label from `GatewayError::label()` when the most recent check failed.
+- Slacker re-checks Accessibility trust whenever the menu opens, so granting permission needs no restart.
+- **"Enable for `<frontmost app>`":** toggles the app you were just using (clicking a status item does not change the frontmost app).
+- **Apps submenu:** running apps with checkmarks, plus any enabled app that is not running.
+- **Quit:** last item.
+- Enabled bundle IDs are stored in `NSUserDefaults`.
+
+## LLM gateway and token refresh
+
+- **Settings:** read user-level `~/.claude/settings.json` (ignoring project-level and managed settings). Stat `mtime` on every check and re-parse if changed.
+  - Endpoint: `{env.ANTHROPIC_BASE_URL}/v1/messages`.
+  - Model: `env.ANTHROPIC_DEFAULT_HAIKU_MODEL`, with a compiled-in default (`claude-haiku-5-5`) if missing.
+  - Credential: `apiKeyHelper` first, then `env.ANTHROPIC_AUTH_TOKEN` / `env.ANTHROPIC_API_KEY` (subject to Claude Code auth precedence).
+  - Helper TTL: `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` (string or number), defaulting to 5 minutes.
+- **Helper execution:** run on the first check (never at startup) via `/bin/sh -c` with an explicit `PATH` (`~/.local/bin` + `/etc/paths` + `/etc/paths.d/*`), `HOME` set, cwd `$HOME`, `process_group(0)`, null stdin, drained stdout/stderr, and a 10 s timeout that kills and reaps the process group.
+- **Token hygiene:** `Token` newtype with redacted `Debug`, no `Display`, and `zeroize` on drop. Must be one non-empty line of printable ASCII. Never written to disk or logged.
+- **HTTP & retries:** non-streaming `POST` via `NSURLSession` on a worker thread blocked on a dispatch semaphore, with 20 s request/resource timeouts inside a 30 s end-to-end budget. Token sent in both `Authorization: Bearer` and `x-api-key`. On `401`/`403`, re-run the helper once and retry once; on `429`/`529`/`5xx`, one retry with backoff inside the deadline.
+- **Prompt & guardrails:** constant system prompt treating user text as data wrapped in `<text>` delimiters; 4000-character input cap (`TooLong`); `max_tokens = min(len / 2 + 256, 4096)`; `stop_reason == "max_tokens"` maps to `Truncated`; empty body maps to `Empty`; >30% word-level edit distance sets `large_rewrite = true`.
+
+## Stack and footprint
+
+- Rust (edition 2024) with `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-application-services`, `objc2-core-foundation`, `block2`, `dispatch2`, `serde_json`, and `zeroize`.
+- Packaged as an `LSUIElement` bundle (no Dock icon).
+- HTTP via `NSURLSession` to reuse system proxy and keychain trust without an async runtime.
+- Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`.
+- Global hotkey via Carbon `RegisterEventHotKey` (`extern "C"`), running under the `NSApplication` / Carbon event loop.
+
+## Open questions
+
+- **Rich-draft behavior (P0 decision):** show fix in Slacker's UI (recommended) vs `delta-edit` with visible selection flash vs skip with warning.
+- **Remaining composer probes:** background whole-value write retest, partial selections with whole-value write, leading/trailing/doubled blank lines, non-BMP emoji, and `⌃⌥G` passthrough check.
+- **Hotkey conflicts:** `RegisterEventHotKey` returns status `0` even for system-assigned shortcuts like `⌘Space`, so `Hotkey unavailable` only catches registration failures.

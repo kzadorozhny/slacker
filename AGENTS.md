@@ -72,6 +72,7 @@ bd close <id>         # Complete work
 
 ### Rules
 
+- **Source of truth:** for this repo, track all work in Beads (`bd`) and keep durable project knowledge in `docs/` (`design.md`, `decisions/`, `findings/`, `history/`). This overrides any global external issue-tracking or knowledge-base rules — do not create or update external tracker items or wiki pages for this repo.
 - Use `bd` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
 - Run `bd prime` for detailed command reference and session close protocol
 - Use `bd remember` for durable project facts — not per-tool memory files, which fragment across accounts; keep per-operator preferences in your harness's own memory
