@@ -2,13 +2,12 @@
 
 Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in text you are writing in other apps, primarily Slack replies. It sends the text to an LLM through the gateway Claude Code already uses and writes the corrected text back.
 
-## MVP scope
+## Behavior
 
 - The status item and its menu are the only UI (unless rich-draft handling adds a small popover/panel to show a fix without applying it).
 - Every app is off by default; you opt in per app from the menu.
 - Each check is one LLM call that you trigger yourself.
 - Gateway address and credentials come from your existing user-level Claude Code settings, so Slacker has nothing of its own to configure.
-- Out of scope: offline checking, inline underlines, statistics, streaming, and prompt editing. The prompt is a constant in the binary.
 
 ## How a check works
 
