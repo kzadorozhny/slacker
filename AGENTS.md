@@ -34,6 +34,14 @@ Commit changes directly on `main`; do not create feature branches.
 - **Why:** solo personal repo; review happens via Beads and local runs, not PRs, so feature branches only add overhead.
 - **How:** work and commit on `main`; don't `git checkout -b`. Only push or open a PR if explicitly asked.
 
+### Commit messages
+
+Use Conventional Commits: `<type>[optional scope]: <description>`. The `<description>` is always lowercase, in the imperative mood, with no trailing period.
+
+- **Types:** `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`.
+- **Why:** keeps `git log` scannable and consistent across human and agent commits.
+- **How:** prefix every commit subject with a type (e.g. `feat: add menu bar icon`, `chore: update mise tasks`). Tool-generated commits such as `bd init:` are acceptable as-is.
+
 ### Review Rust changes as they are made
 
 Run the `beautiful-rust:rust-review` skill on Rust source files as they are created or modified, not as a one-off at the end.
