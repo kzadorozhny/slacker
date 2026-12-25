@@ -3,3 +3,10 @@
 # Local Claude Code state: track project commands, ignore runtime state, worktrees and settings
 .claude/*
 !.claude/commands/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

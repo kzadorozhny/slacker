@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "slacker",
+  "project_id": "05bbc644-e150-4bcc-a8df-0b848e36864c"
+}
