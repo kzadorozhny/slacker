@@ -23,3 +23,6 @@ run = "cargo build"
 [tasks.check]
 description = "Run all checks (format, lint, test)"
 depends = ["fmt-check", "lint", "test"]
+
+[tools]
+"github:gastownhall/beads" = "1.4.2"
