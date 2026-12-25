@@ -1,0 +1,25 @@
+# Rust toolchain is managed by rust-toolchain.toml via rustup.
+
+[tasks.fmt]
+description = "Format Rust code"
+run = "cargo fmt"
+
+[tasks.fmt-check]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks.lint]
+description = "Run clippy with all warnings denied"
+run = "cargo clippy --all-targets --all-features -- -D warnings"
+
+[tasks.test]
+description = "Run test suite"
+run = "cargo test"
+
+[tasks.build]
+description = "Build the application"
+run = "cargo build"
+
+[tasks.check]
+description = "Run all checks (format, lint, test)"
+depends = ["fmt-check", "lint", "test"]
