@@ -5,13 +5,17 @@ Design and build intake list: https://app.notion.com/p/40a9532a1f86809ba7d7d47ba
 
 ## Checks
 
+Tasks are defined in `mise.toml` and run through `mise`. The Rust toolchain itself comes from
+`rust-toolchain.toml` (rustup), so `mise` only runs the commands.
+
 Run all of these before handing back code.
 
 ```bash
-cargo fmt
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+mise run fmt
+mise run check   # fmt-check, lint (clippy -D warnings) and test
 ```
+
+Other tasks: `mise run lint`, `mise run test`, `mise run build`. Run `mise tasks` to list them.
 
 Lints are configured once in `[lints]` in `Cargo.toml` and `clippy.toml`. Fix a lint rather than
 silencing it; when a lint is wrong for one item, use `#[expect(clippy::name, reason = "...")]` on
