@@ -6,13 +6,18 @@ default-members = ["crates/slacker"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
 clap = "4"
 duct = "1"
+nsh-base = { version = "0.11", default-features = false }
+nsh-core = "0.11"
+nsh-engine = { version = "0.11", default-features = false }
+nsh-platform-macos = { version = "0.11", default-features = false }
+nsh-testing = { version = "0.11", default-features = false }
 objc2 = { version = "0.6", default-features = false }
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-application-services = { version = "0.3", default-features = false }

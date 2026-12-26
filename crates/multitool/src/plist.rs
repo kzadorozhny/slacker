@@ -2,7 +2,7 @@
 
 use crate::paths::{APP_NAME, BUNDLE_ID, EXEC_NAME};
 
-const MIN_MACOS_VERSION: &str = "13.0";
+const MIN_MACOS_VERSION: &str = "14.0";
 const ACCESSIBILITY_USAGE_DESCRIPTION: &str =
     "Slacker reads and updates text in the field you are writing in when you press the hotkey.";
 
@@ -87,6 +87,10 @@ mod tests {
         assert!(
             plist.contains("<key>CFBundleShortVersionString</key>\n    <string>0.1.0</string>"),
             "missing version in plist:\n{plist}"
+        );
+        assert!(
+            plist.contains("<key>LSMinimumSystemVersion</key>\n    <string>14.0</string>"),
+            "missing minimum macOS version 14.0 in plist:\n{plist}"
         );
     }
 

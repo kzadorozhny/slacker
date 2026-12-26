@@ -1677,13 +1677,13 @@ fn delta_edit(corrected: &str, scope: Scope) -> Result<()> {
     let restore_started = Instant::now();
     restore_pasteboard(&pasteboard, &saved, pasteboard.changeCount());
     println!("clipboard restore took {:.2?}", restore_started.elapsed());
-    if let Some((location, length)) = selection {
-        if outcome.is_err() || options().dry {
-            report(
-                "restore selection",
-                select_range(&composer, location, length),
-            );
-        }
+    if let Some((location, length)) = selection
+        && (outcome.is_err() || options().dry)
+    {
+        report(
+            "restore selection",
+            select_range(&composer, location, length),
+        );
     }
     outcome
 }
@@ -3088,7 +3088,7 @@ fn push_string16(out: &mut Vec<u8>, text: &str) {
     for unit in units {
         out.extend(unit.to_le_bytes());
     }
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }
@@ -3192,8 +3192,11 @@ impl PickleReader<'_> {
         let units = usize::try_from(self.u32()?).map_err(|err| err.to_string())?;
         let chunk = self.take(units * 2)?;
         let units: Vec<u16> = chunk
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         String::from_utf16(&units).map_err(|err| err.to_string())
     }
