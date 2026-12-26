@@ -1,6 +1,5 @@
 # 0002: Use Carbon `RegisterEventHotKey` for the global hotkey
 
-- **Status:** Accepted
 - **Date:** 2026-10-31
 
 ## Context
@@ -8,6 +7,7 @@
 Slacker needs a global hotkey (`⌃⌥G`) that triggers a check while another app (such as Slack) is frontmost, without leaking the keypress into the target app and without requiring Input Monitoring permission.
 
 Alternatives considered:
+
 - `NSEvent` global monitor: requires Input Monitoring and cannot consume the keypress.
 - `CGEventTap`: requires Input Monitoring.
 - `global-hotkey` crate: adds a dependency whose event-loop requirements are opaque.

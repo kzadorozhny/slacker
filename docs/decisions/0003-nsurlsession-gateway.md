@@ -1,6 +1,5 @@
 # 0003: Use `NSURLSession` and Claude Code's user-level credentials
 
-- **Status:** Accepted
 - **Date:** 2026-10-31
 
 ## Context

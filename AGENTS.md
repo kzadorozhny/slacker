@@ -27,6 +27,10 @@ generality. Rust style follows the `beautiful-rust:rust-best-practices` skill.
 
 ## Workflow
 
+### Maintain `docs/`
+
+Before creating or editing anything in `docs/`, read and follow [`docs/AGENTS.md`](docs/AGENTS.md). It covers checking a new decision against earlier ones, recording what it supersedes and keeping links two-way.
+
 ### Work on `main`, no feature branches
 
 Commit changes directly on `main`; do not create feature branches.
@@ -57,6 +61,7 @@ For non-trivial changes, use the `rust-coder` workflow rather than editing files
 - **How:** invoke `Workflow({ name: 'rust-coder', args: { task: '…', paths: […] } })` (or the `rust-coder` skill) for a change that decomposes into 2+ largely independent units. A genuine one-file tweak can be a direct edit.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
+
 ## Beads Issue Tracker
 
 This project uses **bd (beads)** for issue tracking. Run `bd prime` to see full workflow context and commands.
@@ -108,7 +113,9 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 5. **Hand off** - Summarize changes, validation, issue status, and any blocked sync/commit/push step
 
 **Critical rules:**
+
 - Explicit user or orchestrator instructions override this Beads block.
 - Do not commit or push without clear authority from the active profile or the current user request.
 - If a required sync or push is blocked, stop and report the exact command and error.
+
 <!-- END BEADS INTEGRATION -->

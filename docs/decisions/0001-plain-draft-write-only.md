@@ -1,11 +1,11 @@
 # 0001: Write only to plain drafts, with no visible selection
 
-- **Status:** Accepted (rich-draft UI behavior still open)
 - **Date:** 2026-12-19
 
 ## Context
 
 Slack's composer is a Quill rich-text editor inside Electron. Two spikes tested how to write corrected text back:
+
 - `AXSelectedText` writes return `Success` and are ignored by Slack.
 - `AXReplaceRangeWithText` returns `NoValue` (`-25212`).
 - Whole-`AXValue` writes work cleanly with one `⌘Z` and no visible selection, but flatten mentions, emoji, links, and formatting.

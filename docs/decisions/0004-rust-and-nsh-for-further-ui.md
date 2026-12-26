@@ -1,6 +1,5 @@
 # 0004: Stay with Rust, and prefer NSH when more UI is needed
 
-- **Status:** Accepted (NSH adoption depends on the test below)
 - **Date:** 2026-12-25
 
 ## Context
@@ -8,6 +7,7 @@
 Slacker's current design is a hotkey-triggered LLM check with a menu-only UI. Feature parity with [Harper Desktop](https://github.com/Automattic/harper/tree/master/harper-desktop), as an all-native app, is a **potential end state, not a commitment**. It would add offline checking with `harper-core` (a Rust library), live underlines, suggestion popups, settings and onboarding. The aim is to keep that path open without building for it now.
 
 Alternatives considered:
+
 - Swift + AppKit: simpler UI for the current design, but makes adding `harper-core` harder.
 - [GPUI Kit](https://github.com/longbridge/gpui-kit): draws its own controls and runs the app and its windows.
 - AppKit only, long term: more code for settings and popups. Remains the fallback.
@@ -31,6 +31,7 @@ Alternatives considered:
 ## Revisit when
 
 Slacker first needs a popup or settings window, which may come from the rich-draft decision (`slacker-0h5`). Before adopting NSH, build one popup and check:
+
 - Clicking it keeps the target app's focus and selection.
 - It works over full-screen apps and on a second display.
 - VoiceOver can read and activate it.
