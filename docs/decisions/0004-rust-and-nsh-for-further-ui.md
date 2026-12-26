@@ -1,7 +1,7 @@
 # 0004: Stay with Rust, and prefer NSH when more UI is needed
 
 - **Date:** 2026-12-25
-- **Related:** [0001](0001-plain-draft-write-only.md), [design.md](../design.md)
+- **Related:** [0001](0001-plain-draft-write-only.md), [0005](0005-mise-and-cargo-build-tooling.md), [design.md](../design.md)
 
 ## Context
 

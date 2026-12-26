@@ -60,6 +60,7 @@ See [0003](decisions/0003-nsurlsession-gateway.md) for the rationale.
 - HTTP via `NSURLSession` to reuse system proxy and keychain trust without an async runtime.
 - Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`.
 - Global hotkey via Carbon `RegisterEventHotKey` (`extern "C"`), running under the `NSApplication` / Carbon event loop.
+- Build, packaging, signing, and common dev tasks use a virtual Cargo workspace (`crates/slacker` for the app, `crates/multitool` for Rust build/bundle/sign/dev tooling) orchestrated through `mise` (`mise.toml`) rather than shell scripts (see [0005](decisions/0005-mise-and-cargo-build-tooling.md)).
 
 ## Open questions
 
@@ -73,4 +74,5 @@ See [0003](decisions/0003-nsurlsession-gateway.md) for the rationale.
 - [0002: Use Carbon RegisterEventHotKey for the global hotkey](decisions/0002-carbon-hotkey.md)
 - [0003: Use NSURLSession and Claude Code's user-level credentials](decisions/0003-nsurlsession-gateway.md)
 - [0004: Stay with Rust, and prefer NSH when more UI is needed](decisions/0004-rust-and-nsh-for-further-ui.md)
+- [0005: Avoid shell scripts; use mise and Cargo for build tooling](decisions/0005-mise-and-cargo-build-tooling.md)
 - [slack-composer.md](findings/slack-composer.md)
