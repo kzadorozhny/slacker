@@ -152,18 +152,78 @@ fn is_direct_candidate(info: &FieldInfo) -> bool {
     )
 }
 
+/// How [`find_text_input_with`] handles `AXSecureTextField` nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecureFieldMode {
+    /// Return secure fields immediately so callers can refuse them explicitly.
+    StopAndReturn,
+    /// Ignore secure fields and keep searching siblings (used when probing for `AXTextArea`).
+    Skip,
+}
+
+/// Decision for one node during a depth-first text-input walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeMatch {
+    SkipSubtree,
+    Return,
+    Descend,
+}
+
+/// Pure node classifier used by [`find_text_input_with`].
+fn classify_search_node(
+    role: &str,
+    subrole: Option<&str>,
+    target_roles: &[&str],
+    secure_mode: SecureFieldMode,
+) -> NodeMatch {
+    let is_search = role == "AXSearchField" || subrole == Some("AXSearchField");
+    if is_search {
+        return NodeMatch::SkipSubtree;
+    }
+    let is_secure = role == "AXSecureTextField" || subrole == Some("AXSecureTextField");
+    if is_secure {
+        return match secure_mode {
+            SecureFieldMode::StopAndReturn => NodeMatch::Return,
+            SecureFieldMode::Skip => NodeMatch::SkipSubtree,
+        };
+    }
+    if target_roles.contains(&role) {
+        NodeMatch::Return
+    } else {
+        NodeMatch::Descend
+    }
+}
+
 /// Returns `true` if `app_element` currently exposes an `AXTextArea` under focus or
 /// its focused window (used to finish Electron's `Preparing` state).
+///
+/// Skips `AXSecureTextField` and `AXSearchField` nodes so password-only screens do not
+/// report ready and a password field before the composer does not mask a sibling `AXTextArea`.
 pub(crate) fn has_text_area(app_element: &AXUIElement) -> bool {
     let mut budget = NODE_BUDGET;
     if let Some(focused) = element_attr(app_element, "AXFocusedUIElement")
-        && find_text_input(&focused, &["AXTextArea"], PROBE_DEPTH, &mut budget).is_some()
+        && find_text_input_with(
+            &focused,
+            &["AXTextArea"],
+            PROBE_DEPTH,
+            &mut budget,
+            SecureFieldMode::Skip,
+        )
+        .is_some()
     {
         return true;
     }
     let mut budget = NODE_BUDGET;
     element_attr(app_element, "AXFocusedWindow")
-        .and_then(|window| find_text_input(&window, &["AXTextArea"], PROBE_DEPTH, &mut budget))
+        .and_then(|window| {
+            find_text_input_with(
+                &window,
+                &["AXTextArea"],
+                PROBE_DEPTH,
+                &mut budget,
+                SecureFieldMode::Skip,
+            )
+        })
         .is_some()
 }
 
@@ -175,6 +235,16 @@ pub(crate) fn find_text_input(
     depth: usize,
     budget: &mut usize,
 ) -> Option<CFRetained<AXUIElement>> {
+    find_text_input_with(root, roles, depth, budget, SecureFieldMode::StopAndReturn)
+}
+
+fn find_text_input_with(
+    root: &AXUIElement,
+    roles: &[&str],
+    depth: usize,
+    budget: &mut usize,
+    secure_mode: SecureFieldMode,
+) -> Option<CFRetained<AXUIElement>> {
     if *budget == 0 {
         return None;
     }
@@ -182,20 +252,17 @@ pub(crate) fn find_text_input(
 
     let role = text_attr(root, "AXRole").unwrap_or_default();
     let subrole = text_attr(root, "AXSubrole");
-    let is_search = role == "AXSearchField" || subrole.as_deref() == Some("AXSearchField");
-    if is_search {
-        return None;
-    }
-    let is_secure = role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField");
-    if is_secure || roles.contains(&role.as_str()) {
-        return Some(root.retain());
+    match classify_search_node(&role, subrole.as_deref(), roles, secure_mode) {
+        NodeMatch::SkipSubtree => return None,
+        NodeMatch::Return => return Some(root.retain()),
+        NodeMatch::Descend => {}
     }
     if depth == 0 {
         return None;
     }
     children(root)
         .iter()
-        .find_map(|child| find_text_input(child, roles, depth - 1, budget))
+        .find_map(|child| find_text_input_with(child, roles, depth - 1, budget, secure_mode))
 }
 
 #[cfg(test)]
@@ -320,6 +387,56 @@ mod tests {
         assert_eq!(
             check_field_safety(&field("AXStaticText"), &[]),
             Err(RefusalReason::NotTextInput)
+        );
+    }
+
+    #[test]
+    fn search_node_classifier_handles_secure_and_search_modes() {
+        assert_eq!(
+            classify_search_node(
+                "AXTextField",
+                Some("AXSecureTextField"),
+                &["AXTextArea"],
+                SecureFieldMode::StopAndReturn
+            ),
+            NodeMatch::Return,
+            "focus discovery should stop and return secure fields for explicit refusal"
+        );
+        assert_eq!(
+            classify_search_node(
+                "AXTextField",
+                Some("AXSecureTextField"),
+                &["AXTextArea"],
+                SecureFieldMode::Skip
+            ),
+            NodeMatch::SkipSubtree,
+            "has_text_area probe must ignore password fields and continue to siblings"
+        );
+        assert_eq!(
+            classify_search_node(
+                "AXSecureTextField",
+                None,
+                &["AXTextArea"],
+                SecureFieldMode::Skip
+            ),
+            NodeMatch::SkipSubtree
+        );
+        assert_eq!(
+            classify_search_node(
+                "AXTextField",
+                Some("AXSearchField"),
+                &["AXTextArea"],
+                SecureFieldMode::StopAndReturn
+            ),
+            NodeMatch::SkipSubtree
+        );
+        assert_eq!(
+            classify_search_node("AXTextArea", None, &["AXTextArea"], SecureFieldMode::Skip),
+            NodeMatch::Return
+        );
+        assert_eq!(
+            classify_search_node("AXGroup", None, &["AXTextArea"], SecureFieldMode::Skip),
+            NodeMatch::Descend
         );
     }
 

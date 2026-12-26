@@ -152,10 +152,11 @@ pub(crate) fn children(element: &AXUIElement) -> Vec<CFRetained<AXUIElement>> {
     let Ok(array) = value.downcast::<CFArray>() else {
         return Vec::new();
     };
-    // SAFETY: `AXChildren` is specified by macOS Accessibility to contain `AXUIElement`s.
-    let array: CFRetained<CFArray<AXUIElement>> = unsafe { CFRetained::cast_unchecked(array) };
+    // SAFETY: Core Foundation arrays returned by `AXChildren` contain CF objects;
+    // each element is runtime-checked via `downcast::<AXUIElement>()` below.
+    let array: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(array) };
     (0..array.len())
-        .filter_map(|index| array.get(index))
+        .filter_map(|index| array.get(index)?.downcast::<AXUIElement>().ok())
         .collect()
 }
 
