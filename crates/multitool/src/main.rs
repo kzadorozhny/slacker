@@ -14,6 +14,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::logs::LogMode;
 use crate::paths::{BuildProfile, SIGNING_IDENTITY};
+use crate::run::LaunchMode;
 use crate::signing::SigningMode;
 
 #[derive(Debug, Parser)]
@@ -36,12 +37,31 @@ enum Command {
     /// Build and sign `dist/Slacker.app`.
     Bundle(BuildArgs),
     /// Rebuild, sign, and launch `dist/Slacker.app`.
-    Run(BuildArgs),
+    Run(RunArgs),
     /// Stream or show Slacker logs from the unified macOS log.
     Logs {
         #[arg(long, value_name = "DURATION")]
         last: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    #[command(flatten)]
+    build: BuildArgs,
+    /// Run the bundle executable directly with attached stderr.
+    #[arg(long, alias = "foreground")]
+    direct: bool,
+}
+
+impl RunArgs {
+    fn launch_mode(&self) -> LaunchMode {
+        if self.direct {
+            LaunchMode::Direct
+        } else {
+            LaunchMode::AppBundle
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -91,8 +111,9 @@ fn dispatch(command: Command) -> Result<(), String> {
             bundle::bundle(profile, &signing).map(|_| ())
         }
         Command::Run(args) => {
-            let (profile, signing) = args.into_parts();
-            run::run(profile, &signing)
+            let mode = args.launch_mode();
+            let (profile, signing) = args.build.into_parts();
+            run::run(profile, &signing, mode)
         }
         Command::Logs { last } => {
             let mode = last.map_or(LogMode::Stream, LogMode::Last);
@@ -107,6 +128,7 @@ mod tests {
 
     use super::{Cli, Command};
     use crate::paths::{BuildProfile, SIGNING_IDENTITY};
+    use crate::run::LaunchMode;
     use crate::signing::SigningMode;
 
     #[test]
@@ -145,9 +167,35 @@ mod tests {
         match cli.command {
             Command::Run(args) => {
                 assert_eq!(
-                    args.into_parts(),
+                    args.launch_mode(),
+                    LaunchMode::AppBundle,
+                    "default run mode"
+                );
+                assert_eq!(
+                    args.build.into_parts(),
                     (BuildProfile::Release, SigningMode::AdHoc),
                     "release ad-hoc run flags mismatch"
+                );
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["multitool", "run", "--direct"]).expect("direct run parses");
+        match cli.command {
+            Command::Run(args) => {
+                assert_eq!(args.launch_mode(), LaunchMode::Direct, "--direct mode");
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["multitool", "run", "--foreground"])
+            .expect("foreground run alias parses");
+        match cli.command {
+            Command::Run(args) => {
+                assert_eq!(
+                    args.launch_mode(),
+                    LaunchMode::Direct,
+                    "--foreground alias mode"
                 );
             }
             other => panic!("expected Run, got {other:?}"),
