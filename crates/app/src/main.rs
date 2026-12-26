@@ -8,7 +8,7 @@ mod active_editor;
         reason = "wired into hotkey flow and Settings in slacker-y9x / slacker-fgz"
     )
 )]
-mod apple_intelligence;
+mod apple;
 mod ax;
 #[cfg_attr(
     not(test),

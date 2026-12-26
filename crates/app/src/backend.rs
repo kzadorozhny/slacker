@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use crate::apple_intelligence::{self, AppleIntelligenceError};
+use crate::apple::{self, AppleIntelligenceError};
 use crate::claude::{ClaudeClient, ClaudeError, TOTAL_BUDGET};
 
 /// Word-level edit distance threshold expressed as an integer percentage (`30%`).
@@ -264,7 +264,7 @@ impl FixBackend {
     pub(crate) fn is_available(&self) -> bool {
         match self {
             Self::Claude(_) => true,
-            Self::AppleIntelligence { .. } => apple_intelligence::is_available(),
+            Self::AppleIntelligence { .. } => apple::is_available(),
         }
     }
 
@@ -278,7 +278,7 @@ impl FixBackend {
     )]
     pub(crate) fn prewarm(&self) {
         if should_prewarm(self.kind()) {
-            apple_intelligence::prewarm();
+            apple::prewarm();
         }
     }
 
@@ -292,7 +292,7 @@ impl FixBackend {
         )
     )]
     pub(crate) fn switch_to(&mut self, kind: BackendKind) -> bool {
-        self.switch_to_with(kind, apple_intelligence::prewarm)
+        self.switch_to_with(kind, apple::prewarm)
     }
 
     fn switch_to_with(&mut self, kind: BackendKind, prewarm_on_device: impl FnOnce()) -> bool {
@@ -312,7 +312,7 @@ impl FixBackend {
         match self {
             Self::Claude(client) => client.fix(text).await.map_err(FixError::from),
             Self::AppleIntelligence { timeout } => {
-                let raw = apple_intelligence::fix(text, APPLE_INTELLIGENCE_INSTRUCTIONS, *timeout)
+                let raw = apple::fix(text, APPLE_INTELLIGENCE_INSTRUCTIONS, *timeout)
                     .await
                     .map_err(FixError::from)?;
                 post_process(text, raw)
