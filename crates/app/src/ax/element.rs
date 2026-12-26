@@ -218,7 +218,7 @@ pub(crate) fn element_frame(element: &AXUIElement) -> Option<Rect> {
     Rect::from_cg(pos.x, pos.y, size.width, size.height)
 }
 
-fn ax_rect_value(value: &CFType) -> Option<NSRect> {
+pub(super) fn ax_rect_value(value: &CFType) -> Option<NSRect> {
     let ax_value = value.downcast_ref::<AXValue>()?;
     let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
     // SAFETY: `NSRect` is a type alias for `CGRect`, matching `AXValueType::CGRect`.

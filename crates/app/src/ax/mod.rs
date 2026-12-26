@@ -9,16 +9,25 @@
 )]
 
 mod activation;
+mod bounds;
 mod caret_keys;
 mod draft;
 mod element;
 mod error;
+mod events;
 mod focus;
 mod geometry;
 mod workspace;
 mod writer;
 
 pub(crate) use activation::{ActivationState, AppActivation, AppInstance};
+pub(crate) use bounds::{
+    BoundsOffsetMode, BoundsSource, BoundsStrategy, INSERTION_INDICATOR_WIDTH, MIN_UNDERLINE_WIDTH,
+    RangeSpan, ResolvedSpanBounds, SpanBoundsResult, SpanKind, clamp_utf16_boundary,
+    clip_spans_to_visible_frame, is_wrapped_rect, lines_are_vertically_separated,
+    map_span_for_range_api, merge_same_line_rects, normalize_raw_bounds_cg, resolve_span_bounds,
+    strategy_for_app,
+};
 pub(crate) use caret_keys::{
     AlignedText, CaretKeysConfig, CaretKeysHunk, CaretKeysOutcome, RichDraftSnapshot,
     RichFallbackReason, adjust_caret_offset, align_text_to_marker, capture_rich_snapshot,
@@ -39,11 +48,14 @@ pub(crate) use element::{
     set_attr, text_attr,
 };
 pub(crate) use error::{AxError, RefusalReason, RichContentReason};
+pub(crate) use events::{AxEventSubscription, AxFieldEvent, classify_ax_notification};
 pub(crate) use focus::{
     FieldInfo, NODE_BUDGET, PROBE_DEPTH, TEXT_ROLES, WALK_DEPTH, check_field_safety,
     discover_focused_field, find_text_input, has_text_area, is_in_toolbar, read_field_info,
 };
-pub(crate) use geometry::{Rect, clip_to_ancestors, visible_frame_appkit, visible_frame_cg};
+pub(crate) use geometry::{
+    Rect, clip_to_ancestors, enclosing_clip_elements, visible_frame_appkit, visible_frame_cg,
+};
 pub(crate) use workspace::{
     RunningApp, VoiceOverState, frontmost_app, is_chromium_browser, is_electron_app,
     is_electron_bundle, is_frontmost_bundle, is_voice_over_enabled, primary_screen_height,

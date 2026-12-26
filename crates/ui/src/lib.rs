@@ -3,11 +3,11 @@
 //! Kept free of `AppKit`, Accessibility, Tokio, model-backend, and test-harness
 //! dependencies so views can be rendered headlessly and tested across targets.
 
-mod app;
+mod editor;
 mod fix_panel;
 mod settings;
 
-pub use app::{App, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH};
+pub use editor::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView};
 pub use fix_panel::{
     FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FallbackReason,
     FixPanelContent, FixPanelView, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH,

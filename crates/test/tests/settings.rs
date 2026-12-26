@@ -1,0 +1,363 @@
+//! Tier 1 CoreText headless UI-lint tests for [`slacker_ui::SettingsView`].
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use nsh_core::{AccessibilityRole, platform::ColorScheme};
+use nsh_engine::{HostChannel, Root};
+use nsh_testing::Headless;
+use slacker_test::{
+    LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
+    assert_labeled_controls, assert_text_contrast, assert_theme_differs, find_accessibility_node,
+    measure_work, set_color_scheme, start_core_text, start_core_text_macos_windowed, viewport,
+};
+use slacker_ui::{
+    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
+    SettingsView, settings_capabilities,
+};
+
+fn settings_root() -> Root {
+    Root::of::<SettingsView>().capabilities(settings_capabilities())
+}
+
+fn default_viewport() -> nsh_core::geometry::Size<nsh_core::geometry::Points> {
+    viewport(
+        f32::from(SETTINGS_DEFAULT_WIDTH),
+        f32::from(SETTINGS_DEFAULT_HEIGHT),
+    )
+}
+
+fn min_viewport() -> nsh_core::geometry::Size<nsh_core::geometry::Points> {
+    viewport(
+        f32::from(SETTINGS_MIN_WIDTH),
+        f32::from(SETTINGS_MIN_HEIGHT),
+    )
+}
+
+fn start_settings(channel: HostChannel) -> Headless {
+    start_core_text(
+        settings_root(),
+        default_viewport(),
+        ColorScheme::Light,
+        channel,
+    )
+}
+
+/// Moved from `crates/app/src/settings_window.rs::tests::headless_renders_shell_with_all_sections_and_default_general_pane`.
+#[test]
+fn headless_renders_shell_with_all_sections_and_default_general_pane() {
+    let app = start_settings(HostChannel::new());
+
+    let texts = app.screen().texts();
+    assert!(
+        texts.contains(&"Slacker") && texts.contains(&"Settings"),
+        "expected sidebar brand heading in rendered texts: {texts:?}"
+    );
+    for section in SettingsSection::ALL {
+        assert!(
+            app.shows(section.title()),
+            "expected sidebar item {:?} in rendered texts: {texts:?}",
+            section.title()
+        );
+    }
+    assert!(
+        app.screen()
+            .selected("role:tab[General]")
+            .expect("General tab should be queryable"),
+        "expected General tab selected by default"
+    );
+    assert!(
+        !app.screen()
+            .selected("role:tab[Model / Backend]")
+            .expect("Model / Backend tab should be queryable"),
+        "expected Model / Backend tab unselected by default"
+    );
+    assert!(
+        !app.screen()
+            .selected("role:tab[Apps & Permissions]")
+            .expect("Apps & Permissions tab should be queryable"),
+        "expected Apps & Permissions tab unselected by default"
+    );
+    assert!(
+        app.shows(SettingsSection::General.placeholder_heading()),
+        "expected General placeholder pane visible initially: {texts:?}"
+    );
+    assert!(
+        !app.shows(SettingsSection::ModelBackend.placeholder_heading()),
+        "expected Model / Backend placeholder hidden initially"
+    );
+    assert!(
+        !app.shows(SettingsSection::AppsAndPermissions.placeholder_heading()),
+        "expected Apps & Permissions placeholder hidden initially"
+    );
+}
+
+/// Moved from `crates/app/src/settings_window.rs::tests::headless_switches_sections_on_tab_press_and_posts_to_host`.
+#[test]
+fn headless_switches_sections_on_tab_press_and_posts_to_host() {
+    let channel = HostChannel::new();
+    let posted = Arc::new(Mutex::new(Vec::<SettingsSection>::new()));
+    let posted_slot = Arc::clone(&posted);
+    channel.handle(SETTINGS_POST_SECTION_CHANGED, move |call| {
+        if let Some(section) = SettingsSection::from_json(call.data()) {
+            posted_slot
+                .lock()
+                .expect("posted sections lock")
+                .push(section);
+        }
+    });
+
+    let mut app = start_settings(channel);
+
+    app.press("role:tab[Model / Backend]")
+        .expect("Model / Backend tab should be pressable");
+    app.wait_for(SettingsSection::ModelBackend.placeholder_heading())
+        .expect("expected Model / Backend pane after clicking tab");
+    assert!(
+        app.screen()
+            .selected("role:tab[Model / Backend]")
+            .expect("Model / Backend tab should be queryable"),
+        "expected Model / Backend tab marked selected"
+    );
+    assert!(
+        !app.shows(SettingsSection::General.placeholder_heading()),
+        "expected General placeholder hidden after switching"
+    );
+
+    app.press("role:tab[Apps & Permissions]")
+        .expect("Apps & Permissions tab should be pressable");
+    app.wait_for(SettingsSection::AppsAndPermissions.placeholder_heading())
+        .expect("expected Apps & Permissions pane after clicking tab");
+    assert!(
+        app.screen()
+            .selected("role:tab[Apps & Permissions]")
+            .expect("Apps & Permissions tab should be queryable"),
+        "expected Apps & Permissions tab marked selected"
+    );
+
+    app.wait_until(
+        "both section changes arrive on HostChannel",
+        Duration::from_secs(1),
+        |_| posted.lock().expect("posted sections lock").len() == 2,
+    )
+    .expect("section change posts should arrive on HostChannel");
+    assert_eq!(
+        *posted.lock().expect("posted sections lock"),
+        vec![
+            SettingsSection::ModelBackend,
+            SettingsSection::AppsAndPermissions,
+        ],
+        "expected host posts to match pressed tabs in order"
+    );
+}
+
+/// Moved from `crates/app/src/settings_window.rs::tests::headless_switches_sections_on_host_event`.
+#[test]
+fn headless_switches_sections_on_host_event() {
+    let mut app = start_settings(HostChannel::new());
+
+    app.send_host_event(
+        SETTINGS_EVENT_SELECT_SECTION,
+        SettingsSection::AppsAndPermissions.to_json(),
+    )
+    .expect("host select event should send");
+    app.wait_for(SettingsSection::AppsAndPermissions.placeholder_heading())
+        .expect("expected Apps & Permissions pane after host event");
+    assert!(
+        app.screen()
+            .selected("role:tab[Apps & Permissions]")
+            .expect("Apps & Permissions tab should be queryable"),
+        "expected Apps & Permissions tab selected after host event"
+    );
+    assert!(
+        !app.shows(SettingsSection::General.placeholder_heading()),
+        "expected General placeholder hidden after host event"
+    );
+}
+
+/// Moved from `crates/app/src/settings_window.rs::tests::headless_supports_keyboard_arrow_navigation_on_macos`.
+#[test]
+fn headless_supports_keyboard_arrow_navigation_on_macos() {
+    let mut app = start_core_text_macos_windowed::<SettingsView>(
+        default_viewport(),
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    app.press_key("tab")
+        .expect("Tab should enter the sidebar tablist");
+    app.press_key("down")
+        .expect("Down arrow should select Model / Backend");
+    app.wait_for(SettingsSection::ModelBackend.placeholder_heading())
+        .expect("expected Model / Backend pane after Down arrow");
+
+    app.press_key("down")
+        .expect("Down arrow should select Apps & Permissions");
+    app.wait_for(SettingsSection::AppsAndPermissions.placeholder_heading())
+        .expect("expected Apps & Permissions pane after second Down arrow");
+
+    app.press_key("down")
+        .expect("Down arrow should wrap back to General");
+    app.wait_for(SettingsSection::General.placeholder_heading())
+        .expect("expected General pane after wrap");
+}
+
+#[test]
+fn settings_passes_layout_contrast_a11y_and_work_invariants() {
+    let viewports = [
+        ("min-560x380", min_viewport()),
+        ("default-680x460", default_viewport()),
+    ];
+
+    for (vp_label, size) in viewports {
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let mut app = start_core_text(settings_root(), size, scheme, HostChannel::new());
+
+            for section in SettingsSection::ALL {
+                app.send_host_event(SETTINGS_EVENT_SELECT_SECTION, section.to_json())
+                    .expect("select section event");
+                app.wait_for(section.placeholder_heading())
+                    .expect("expected section pane visible");
+
+                assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+                let a11y = accessibility_tree(app.screen(), None)
+                    .expect("accessibility root should exist");
+                assert_labeled_controls(&a11y);
+                assert!(
+                    find_accessibility_node(&a11y, AccessibilityRole::Tablist, "Settings sections")
+                        .is_some(),
+                    "{vp_label} {scheme:?} {section:?}: expected Tablist in a11y tree"
+                );
+                let active_tab =
+                    find_accessibility_node(&a11y, AccessibilityRole::Tab, section.title())
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{vp_label} {scheme:?} {section:?}: expected Tab {:?} in a11y tree",
+                                section.title()
+                            )
+                        });
+                assert!(
+                    active_tab.selected,
+                    "{vp_label} {scheme:?} {section:?}: expected active tab marked selected"
+                );
+                assert!(
+                    find_accessibility_node(&a11y, AccessibilityRole::TabPanel, section.title())
+                        .is_some(),
+                    "{vp_label} {scheme:?} {section:?}: expected TabPanel labeled {:?}",
+                    section.title()
+                );
+
+                assert_text_contrast(
+                    app.screen(),
+                    "id:settings-sidebar >> text:Slacker",
+                    "id:settings-sidebar",
+                    WCAG_AA_NORMAL,
+                    &format!("{vp_label} {scheme:?} {section:?} sidebar title"),
+                );
+                assert_text_contrast(
+                    app.screen(),
+                    &format!("id:{} >> text:{}", section.tab_test_id(), section.title()),
+                    &format!("id:{}", section.tab_test_id()),
+                    WCAG_AA_NORMAL,
+                    &format!("{vp_label} {scheme:?} {section:?} active tab"),
+                );
+                assert_text_contrast(
+                    app.screen(),
+                    &format!("id:settings-content >> text:/^{}$/", section.title()),
+                    "id:settings-content",
+                    WCAG_AA_NORMAL,
+                    &format!("{vp_label} {scheme:?} {section:?} heading"),
+                );
+                assert_text_contrast(
+                    app.screen(),
+                    &format!("id:settings-content >> text:{}", section.summary()),
+                    "id:settings-content",
+                    WCAG_AA_NORMAL,
+                    &format!("{vp_label} {scheme:?} {section:?} summary"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_theme_colors_differ_and_render_work_stays_bounded() {
+    let mut app = start_core_text(
+        settings_root(),
+        default_viewport(),
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    let (light_text, light_bg) = assert_text_contrast(
+        app.screen(),
+        "id:settings-content >> text:/^General$/",
+        "id:settings-content",
+        WCAG_AA_NORMAL,
+        "Settings Light content",
+    );
+    let (_, light_sidebar) = assert_text_contrast(
+        app.screen(),
+        "id:settings-sidebar >> text:Slacker",
+        "id:settings-sidebar",
+        WCAG_AA_NORMAL,
+        "Settings Light sidebar",
+    );
+
+    let ((), theme_work) = measure_work(&mut app, |app| {
+        set_color_scheme(app, ColorScheme::Dark);
+    });
+    assert!(
+        theme_work.commits > 0,
+        "expected Light->Dark switch to commit updates: {theme_work:?}"
+    );
+    assert_eq!(
+        theme_work.text_measures, 0,
+        "expected Light->Dark switch not to re-measure unchanged text: {theme_work:?}"
+    );
+
+    let (dark_text, dark_bg) = assert_text_contrast(
+        app.screen(),
+        "id:settings-content >> text:/^General$/",
+        "id:settings-content",
+        WCAG_AA_NORMAL,
+        "Settings Dark content",
+    );
+    let (_, dark_sidebar) = assert_text_contrast(
+        app.screen(),
+        "id:settings-sidebar >> text:Slacker",
+        "id:settings-sidebar",
+        WCAG_AA_NORMAL,
+        "Settings Dark sidebar",
+    );
+    assert_theme_differs(light_bg, dark_bg, "Settings content background");
+    assert_theme_differs(light_text, dark_text, "Settings content foreground");
+    assert_theme_differs(light_sidebar, dark_sidebar, "Settings sidebar background");
+
+    let ((), same_section_work) = measure_work(&mut app, |app| {
+        app.send_host_event(
+            SETTINGS_EVENT_SELECT_SECTION,
+            SettingsSection::General.to_json(),
+        )
+        .expect("reselect active section");
+    });
+    assert_eq!(
+        same_section_work.commits, 0,
+        "expected reselecting active section to commit nothing: {same_section_work:?}"
+    );
+
+    let ((), switch_section_work) = measure_work(&mut app, |app| {
+        app.press("role:tab[Model / Backend]")
+            .expect("switch to Model / Backend");
+        app.wait_for(SettingsSection::ModelBackend.placeholder_heading())
+            .expect("expected Model / Backend pane");
+    });
+    assert!(
+        switch_section_work.commits > 0 && switch_section_work.mount_items > 0,
+        "expected section switch to commit updates: {switch_section_work:?}"
+    );
+}

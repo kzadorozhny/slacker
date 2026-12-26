@@ -1,0 +1,741 @@
+//! Transparent, click-through, non-activating underline overlay (`NSPanel`).
+//!
+//! Draws only issue underlines positioned below each resolved span rect inside
+//! the target field's clipped visible frame (ADR 0009). Explicitly renders no
+//! floating field button, badge, background card, or hit-testable chrome.
+
+use std::cell::RefCell;
+
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+    runtime::NSObjectProtocol,
+};
+use objc2_app_kit::{
+    NSBackingStoreType, NSBezierPath, NSColor, NSPanel, NSPopUpMenuWindowLevel, NSResponder,
+    NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+};
+use objc2_application_services::AXUIElement;
+use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
+
+use crate::active_editor::engine::{DraftKind, SuggestionSnapshot, SuggestionSpan};
+use crate::ax::{
+    AppInstance, BoundsOffsetMode, BoundsStrategy, RangeSpan, Rect, ResolvedSpanBounds,
+    SpanBoundsResult, SpanKind, resolve_span_bounds,
+};
+
+/// Thickness of rendered underline strokes in points.
+pub(crate) const UNDERLINE_HEIGHT: f64 = 2.0;
+/// Corner radius applied to underline bars so ends look smooth without extra chrome.
+const UNDERLINE_CORNER_RADIUS: f64 = 1.0;
+/// Window level sitting just beneath popups (`NSPopUpMenuWindowLevel`) while staying
+/// above normal and full-screen target windows.
+const OVERLAY_WINDOW_LEVEL: isize = NSPopUpMenuWindowLevel - 1;
+/// Subtle coral-red underline tint in sRGB.
+const UNDERLINE_RGBA: (f64, f64, f64, f64) = (0.90, 0.25, 0.22, 0.88);
+
+/// One rendered underline segment anchored in `AppKit` screen coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UnderlineSegment {
+    /// Index into the active snapshot's `suggestions` slice (used for hit-testing in `slacker-1eo`).
+    pub(crate) span_index: usize,
+    /// Full clipped span rect in `AppKit` bottom-left screen coordinates.
+    pub(crate) screen_rect: Rect,
+    /// Underline bar rect in `AppKit` bottom-left screen coordinates, clamped inside `visible_frame`.
+    pub(crate) draw_rect: Rect,
+    pub(crate) kind: SpanKind,
+}
+
+/// Pure state transition emitted by [`OverlayState`] for the `AppKit` panel.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OverlayAction {
+    Show {
+        frame: Rect,
+        segments: Vec<UnderlineSegment>,
+    },
+    Hide,
+    NoChange,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveOverlay {
+    app: AppInstance,
+    field_id: u64,
+    checked_text: String,
+    visible_frame: Rect,
+    suggestions: Vec<SuggestionSpan>,
+    segments: Vec<UnderlineSegment>,
+    overlay_frame: Option<Rect>,
+}
+
+/// Pure, testable lifecycle state machine for active-editor underlines.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OverlayState {
+    active: Option<ActiveOverlay>,
+}
+
+impl OverlayState {
+    pub(crate) fn new() -> Self {
+        Self { active: None }
+    }
+
+    pub(crate) fn active_segments(&self) -> &[UnderlineSegment] {
+        self.active
+            .as_ref()
+            .map_or(&[], |overlay| overlay.segments.as_slice())
+    }
+
+    pub(crate) fn active_suggestions(&self) -> &[SuggestionSpan] {
+        self.active
+            .as_ref()
+            .map_or(&[], |overlay| overlay.suggestions.as_slice())
+    }
+
+    pub(crate) fn active_field_id(&self) -> Option<u64> {
+        self.active.as_ref().map(|overlay| overlay.field_id)
+    }
+
+    pub(crate) fn active_checked_text(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .map(|overlay| overlay.checked_text.as_str())
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|overlay| !overlay.segments.is_empty())
+    }
+
+    /// Applies resolved bounds for a new [`SuggestionSnapshot`]. Hides immediately if
+    /// bounds are unavailable or clipped away; keeps metadata when all spans are simply
+    /// scrolled offscreen so scrolling back restores underlines without re-checking.
+    pub(crate) fn apply_suggestions(
+        &mut self,
+        snapshot: &SuggestionSnapshot,
+        bounds: &SpanBoundsResult,
+    ) -> OverlayAction {
+        let SpanBoundsResult::Resolved {
+            visible_frame,
+            spans,
+            ..
+        } = bounds
+        else {
+            return self.clear();
+        };
+
+        let segments = build_underline_segments(spans, *visible_frame);
+        let overlay_frame = compute_overlay_frame(*visible_frame, &segments);
+        let was_visible = self.is_visible();
+
+        self.active = Some(ActiveOverlay {
+            app: snapshot.app.clone(),
+            field_id: snapshot.field_id,
+            checked_text: snapshot.checked_text.clone(),
+            visible_frame: *visible_frame,
+            suggestions: snapshot.suggestions.clone(),
+            segments: segments.clone(),
+            overlay_frame,
+        });
+        match overlay_frame {
+            Some(frame) => OverlayAction::Show { frame, segments },
+            None if was_visible => OverlayAction::Hide,
+            None => OverlayAction::NoChange,
+        }
+    }
+
+    /// Repositions active underlines after window move, scroll, or resize.
+    pub(crate) fn reposition(&mut self, field_id: u64, bounds: &SpanBoundsResult) -> OverlayAction {
+        let Some(current) = self.active.as_mut() else {
+            return OverlayAction::NoChange;
+        };
+        if current.field_id != field_id {
+            return OverlayAction::NoChange;
+        }
+        let SpanBoundsResult::Resolved {
+            visible_frame,
+            spans,
+            ..
+        } = bounds
+        else {
+            return self.clear();
+        };
+
+        let segments = build_underline_segments(spans, *visible_frame);
+        let overlay_frame = compute_overlay_frame(*visible_frame, &segments);
+        let was_visible = !current.segments.is_empty();
+
+        if current.visible_frame == *visible_frame
+            && current.overlay_frame == overlay_frame
+            && current.segments == segments
+        {
+            return OverlayAction::NoChange;
+        }
+
+        current.visible_frame = *visible_frame;
+        current.overlay_frame = overlay_frame;
+        current.segments.clone_from(&segments);
+        match overlay_frame {
+            Some(frame) => OverlayAction::Show { frame, segments },
+            None if was_visible => OverlayAction::Hide,
+            None => OverlayAction::NoChange,
+        }
+    }
+
+    /// Clears underlines immediately when the active field's text changes.
+    pub(crate) fn on_text_changed(&mut self, field_id: u64, live_text: &str) -> OverlayAction {
+        let should_clear = self.active.as_ref().is_some_and(|overlay| {
+            overlay.field_id == field_id && overlay.checked_text != live_text
+        });
+        if should_clear {
+            self.clear()
+        } else {
+            OverlayAction::NoChange
+        }
+    }
+
+    /// Clears underlines immediately if the active app changes.
+    pub(crate) fn on_app_switched(&mut self, app: &AppInstance) -> OverlayAction {
+        let should_clear = self
+            .active
+            .as_ref()
+            .is_some_and(|overlay| &overlay.app != app);
+        if should_clear {
+            self.clear()
+        } else {
+            OverlayAction::NoChange
+        }
+    }
+
+    /// Clears active underlines immediately on focus loss, clear, or failure.
+    pub(crate) fn clear(&mut self) -> OverlayAction {
+        if self.active.take().is_some() {
+            OverlayAction::Hide
+        } else {
+            OverlayAction::NoChange
+        }
+    }
+}
+
+/// Converts [`ResolvedSpanBounds`] into clipped underline draw segments.
+pub(crate) fn build_underline_segments(
+    spans: &[ResolvedSpanBounds],
+    visible_frame: Rect,
+) -> Vec<UnderlineSegment> {
+    let mut segments = Vec::new();
+    for span in spans {
+        for &screen_rect in &span.rects {
+            if let Some(draw_rect) = compute_underline_rect(screen_rect, visible_frame) {
+                segments.push(UnderlineSegment {
+                    span_index: span.span_index,
+                    screen_rect,
+                    draw_rect,
+                    kind: span.kind,
+                });
+            }
+        }
+    }
+    segments
+}
+
+/// Places an underline bar along the bottom edge of `span_rect`, strictly clamped
+/// inside `visible_frame` in `AppKit` bottom-left coordinates.
+pub(crate) fn compute_underline_rect(span_rect: Rect, visible_frame: Rect) -> Option<Rect> {
+    let max_y = visible_frame.top() - UNDERLINE_HEIGHT;
+    if max_y < visible_frame.y {
+        return None;
+    }
+    let y = span_rect.y.clamp(visible_frame.y, max_y);
+    let candidate = Rect {
+        x: span_rect.x,
+        y,
+        width: span_rect.width,
+        height: UNDERLINE_HEIGHT,
+    };
+    candidate.intersect(visible_frame)
+}
+
+/// Computes the tightest overlay panel frame containing every underline segment,
+/// clipped to `visible_frame`. Returns `None` when there are no segments to draw.
+pub(crate) fn compute_overlay_frame(
+    visible_frame: Rect,
+    segments: &[UnderlineSegment],
+) -> Option<Rect> {
+    let mut iter = segments.iter();
+    let first = iter.next()?.draw_rect;
+    let bounds = iter.fold(first, |acc, seg| acc.union(seg.draw_rect));
+    bounds.intersect(visible_frame)
+}
+
+/// Converts an `AppKit` screen-space rect into panel-local coordinates.
+pub(crate) fn to_panel_local_rect(screen_rect: Rect, panel_frame: Rect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(screen_rect.x - panel_frame.x, screen_rect.y - panel_frame.y),
+        NSSize::new(screen_rect.width, screen_rect.height),
+    )
+}
+
+/// Chooses the `AXBoundsForRange` offset mapping mode for a checked draft snapshot.
+pub(crate) fn offset_mode_for_snapshot(
+    kind: DraftKind,
+    bundle_id: &str,
+    checked_text: &str,
+) -> BoundsOffsetMode {
+    if kind == DraftKind::Plain && bundle_id == "com.tinyspeck.slackmacgap" {
+        let paragraph_lengths = checked_text
+            .split('\n')
+            .map(|p| p.encode_utf16().count())
+            .collect();
+        BoundsOffsetMode::SlackEditor { paragraph_lengths }
+    } else {
+        BoundsOffsetMode::Utf16
+    }
+}
+
+/// Converts `SuggestionSpan`s into UI-independent `ax::RangeSpan`s.
+pub(crate) fn suggestion_range_spans(suggestions: &[SuggestionSpan]) -> Vec<RangeSpan> {
+    suggestions
+        .iter()
+        .map(|span| RangeSpan {
+            start_utf16: span.start_utf16,
+            end_utf16: span.end_utf16,
+        })
+        .collect()
+}
+
+define_class!(
+    /// Borderless, click-through, non-activating `NSPanel` for live underlines.
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SlackerUnderlinePanel"]
+    struct UnderlinePanelWindow;
+
+    unsafe impl NSObjectProtocol for UnderlinePanelWindow {}
+
+    impl UnderlinePanelWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+
+        /// Preserve screen-aligned underline coordinates across displays without AppKit clamping.
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect(&self, frame: NSRect, _screen: Option<&NSScreen>) -> NSRect {
+            frame
+        }
+    }
+);
+
+#[derive(Default)]
+struct UnderlineViewIvars {
+    draw_rects: RefCell<Vec<NSRect>>,
+}
+
+define_class!(
+    /// Transparent `NSView` that paints only underline bars (no buttons or badges).
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SlackerUnderlineView"]
+    #[ivars = UnderlineViewIvars]
+    struct UnderlineView;
+
+    unsafe impl NSObjectProtocol for UnderlineView {}
+
+    impl UnderlineView {
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let rects = self.ivars().draw_rects.borrow();
+            if rects.is_empty() {
+                return;
+            }
+            let (r, g, b, a) = UNDERLINE_RGBA;
+            let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
+            color.setFill();
+            for &rect in rects.iter() {
+                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect,
+                    UNDERLINE_CORNER_RADIUS,
+                    UNDERLINE_CORNER_RADIUS,
+                );
+                path.fill();
+            }
+        }
+    }
+);
+
+impl UnderlineView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(UnderlineViewIvars::default());
+        // SAFETY: `NSView`'s designated initializer `initWithFrame:` is valid on the main thread.
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+    }
+
+    fn set_draw_rects(&self, rects: Vec<NSRect>) {
+        *self.ivars().draw_rects.borrow_mut() = rects;
+        self.setNeedsDisplay(true);
+    }
+}
+
+/// Manages the transparent click-through underline overlay panel and its lifecycle state.
+pub(crate) struct UnderlineOverlay {
+    mtm: MainThreadMarker,
+    panel: Retained<UnderlinePanelWindow>,
+    view: Retained<UnderlineView>,
+    state: OverlayState,
+}
+
+impl std::fmt::Debug for UnderlineOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnderlineOverlay")
+            .field("visible", &self.state.is_visible())
+            .field("segment_count", &self.state.active_segments().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnderlineOverlay {
+    /// Creates a hidden, click-through, non-activating overlay panel on the main thread.
+    pub(crate) fn new(mtm: MainThreadMarker) -> Self {
+        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        // SAFETY: `mtm` proves main-thread execution; style mask and backing store are valid constants.
+        let panel: Retained<UnderlinePanelWindow> = unsafe {
+            msg_send![
+                UnderlinePanelWindow::alloc(mtm),
+                initWithContentRect: NSRect::ZERO,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+        // SAFETY: `UnderlineOverlay` owns `panel` via `Retained` and hides via `orderOut`.
+        unsafe {
+            panel.setReleasedWhenClosed(false);
+        }
+        panel.setLevel(OVERLAY_WINDOW_LEVEL);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        panel.setHidesOnDeactivate(false);
+        panel.setFloatingPanel(true);
+        panel.setIgnoresMouseEvents(true);
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setHasShadow(false);
+        panel.setAcceptsMouseMovedEvents(false);
+
+        let view = UnderlineView::new(mtm);
+        panel.setContentView(Some(&view));
+
+        Self {
+            mtm,
+            panel,
+            view,
+            state: OverlayState::new(),
+        }
+    }
+
+    /// Resolves span bounds for `snapshot` on `field` and updates the overlay panel.
+    pub(crate) fn apply_suggestions(
+        &mut self,
+        field: &AXUIElement,
+        snapshot: &SuggestionSnapshot,
+        strategy: BoundsStrategy,
+    ) {
+        if snapshot.suggestions.is_empty() {
+            self.clear();
+            return;
+        }
+        let spans = suggestion_range_spans(&snapshot.suggestions);
+        let offset_mode = offset_mode_for_snapshot(
+            snapshot.kind,
+            &snapshot.app.bundle_id,
+            &snapshot.checked_text,
+        );
+        let bounds = resolve_span_bounds(
+            field,
+            &snapshot.checked_text,
+            &spans,
+            strategy,
+            &offset_mode,
+            self.mtm,
+        );
+        let action = self.state.apply_suggestions(snapshot, &bounds);
+        self.apply_action(action);
+    }
+
+    /// Repositions active underlines after a window move, scroll, or resize.
+    pub(crate) fn reposition(
+        &mut self,
+        field_id: u64,
+        field: &AXUIElement,
+        kind: DraftKind,
+        bundle_id: &str,
+        strategy: BoundsStrategy,
+    ) {
+        if self.state.active_field_id() != Some(field_id) {
+            return;
+        }
+        let Some(checked_text) = self.state.active_checked_text().map(str::to_owned) else {
+            return;
+        };
+        let spans = suggestion_range_spans(self.state.active_suggestions());
+        let offset_mode = offset_mode_for_snapshot(kind, bundle_id, &checked_text);
+        let bounds = resolve_span_bounds(
+            field,
+            &checked_text,
+            &spans,
+            strategy,
+            &offset_mode,
+            self.mtm,
+        );
+        let action = self.state.reposition(field_id, &bounds);
+        self.apply_action(action);
+    }
+
+    /// Clears underlines immediately when the active field's text diverges from what was checked.
+    pub(crate) fn on_text_changed(&mut self, field_id: u64, live_text: &str) {
+        let action = self.state.on_text_changed(field_id, live_text);
+        self.apply_action(action);
+    }
+
+    /// Clears underlines immediately on app switch.
+    pub(crate) fn on_app_switched(&mut self, app: &AppInstance) {
+        let action = self.state.on_app_switched(app);
+        self.apply_action(action);
+    }
+
+    /// Hides the overlay immediately and discards active underline state.
+    pub(crate) fn clear(&mut self) {
+        let action = self.state.clear();
+        self.apply_action(action);
+    }
+
+    /// Current rendered underline segments in `AppKit` screen coordinates (for `slacker-1eo`).
+    pub(crate) fn active_segments(&self) -> &[UnderlineSegment] {
+        self.state.active_segments()
+    }
+
+    /// Current suggestion spans corresponding to `UnderlineSegment::span_index`.
+    pub(crate) fn active_suggestions(&self) -> &[SuggestionSpan] {
+        self.state.active_suggestions()
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.state.is_visible()
+    }
+
+    fn apply_action(&self, action: OverlayAction) {
+        match action {
+            OverlayAction::Show { frame, segments } => {
+                let local_rects: Vec<NSRect> = segments
+                    .iter()
+                    .map(|seg| to_panel_local_rect(seg.draw_rect, frame))
+                    .collect();
+                self.view.set_draw_rects(local_rects);
+                self.panel.setFrame_display(frame.to_ns_rect(), true);
+                self.panel.orderFrontRegardless();
+            }
+            OverlayAction::Hide => {
+                self.view.set_draw_rects(Vec::new());
+                self.panel.orderOut(None);
+            }
+            OverlayAction::NoChange => {}
+        }
+    }
+}
+
+impl Drop for UnderlineOverlay {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ax::BoundsSource;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn app(pid: i32, bundle_id: &str) -> AppInstance {
+        AppInstance {
+            pid,
+            bundle_id: bundle_id.to_owned(),
+        }
+    }
+
+    fn snapshot(field_id: u64, text: &str) -> SuggestionSnapshot {
+        SuggestionSnapshot {
+            app: app(42, "com.apple.Notes"),
+            field_id,
+            checked_text: text.to_owned(),
+            kind: DraftKind::Plain,
+            suggestions: vec![SuggestionSpan {
+                paragraph_index: 0,
+                start_utf16: 0,
+                end_utf16: 3,
+                original: String::from("teh"),
+                replacement: String::from("the"),
+            }],
+            large_rewrite: None,
+        }
+    }
+
+    fn resolved(visible: Rect, span_rects: Vec<Rect>) -> SpanBoundsResult {
+        SpanBoundsResult::Resolved {
+            visible_frame: visible,
+            spans: vec![ResolvedSpanBounds {
+                span_index: 0,
+                rects: span_rects,
+                kind: SpanKind::Range,
+                source: BoundsSource::Range,
+            }],
+            source: BoundsSource::Range,
+        }
+    }
+
+    #[test]
+    fn clamps_underline_inside_visible_frame_and_computes_local_coords() {
+        let visible = rect(100.0, 200.0, 300.0, 80.0);
+        let span = rect(120.0, 210.0, 40.0, 16.0);
+        let draw = compute_underline_rect(span, visible).expect("underline should fit");
+        assert_eq!(draw, rect(120.0, 210.0, 40.0, UNDERLINE_HEIGHT));
+
+        let segments = vec![UnderlineSegment {
+            span_index: 0,
+            screen_rect: span,
+            draw_rect: draw,
+            kind: SpanKind::Range,
+        }];
+        let frame = compute_overlay_frame(visible, &segments).expect("overlay frame");
+        assert_eq!(frame, draw);
+        assert_eq!(
+            to_panel_local_rect(draw, frame),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(40.0, UNDERLINE_HEIGHT))
+        );
+    }
+
+    #[test]
+    fn state_shows_repositions_and_clears_on_edit_focus_loss_and_app_switch() {
+        let mut state = OverlayState::new();
+        let visible = rect(100.0, 200.0, 300.0, 80.0);
+        let snap = snapshot(7, "teh cat");
+
+        // Graceful degradation when bounds are unavailable.
+        assert_eq!(
+            state.apply_suggestions(&snap, &SpanBoundsResult::Unavailable),
+            OverlayAction::NoChange
+        );
+        assert!(!state.is_visible());
+
+        // Show underlines once bounds resolve.
+        let show = state.apply_suggestions(
+            &snap,
+            &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]),
+        );
+        assert!(matches!(show, OverlayAction::Show { .. }));
+        assert!(state.is_visible());
+        assert_eq!(state.active_segments().len(), 1);
+
+        // No-op when reposition reports identical geometry.
+        assert_eq!(
+            state.reposition(7, &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)])),
+            OverlayAction::NoChange
+        );
+
+        // Reposition when window moves.
+        let moved_visible = rect(140.0, 250.0, 300.0, 80.0);
+        let moved = state.reposition(
+            7,
+            &resolved(moved_visible, vec![rect(150.0, 270.0, 28.0, 16.0)]),
+        );
+        assert!(matches!(moved, OverlayAction::Show { .. }));
+        assert_eq!(state.active_segments()[0].screen_rect.x, 150.0);
+
+        // Text change clears immediately.
+        assert_eq!(state.on_text_changed(7, "teh cat"), OverlayAction::NoChange);
+        assert_eq!(state.on_text_changed(7, "the cat"), OverlayAction::Hide);
+        assert!(!state.is_visible());
+
+        // App switch clears immediately.
+        let _ = state.apply_suggestions(
+            &snap,
+            &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]),
+        );
+        assert_eq!(
+            state.on_app_switched(&app(42, "com.apple.Notes")),
+            OverlayAction::NoChange
+        );
+        assert_eq!(
+            state.on_app_switched(&app(99, "com.google.Chrome")),
+            OverlayAction::Hide
+        );
+
+        // Bounds disappearing during reposition (e.g. unavailable) hides and drops state.
+        let _ = state.apply_suggestions(
+            &snap,
+            &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]),
+        );
+        assert_eq!(
+            state.reposition(7, &SpanBoundsResult::Unavailable),
+            OverlayAction::Hide
+        );
+        assert!(!state.is_visible());
+
+        // Scrolling all spans offscreen hides the panel, and scrolling back restores them.
+        let _ = state.apply_suggestions(
+            &snap,
+            &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]),
+        );
+        let scrolled_out = SpanBoundsResult::Resolved {
+            visible_frame: visible,
+            spans: Vec::new(),
+            source: BoundsSource::Range,
+        };
+        assert_eq!(state.reposition(7, &scrolled_out), OverlayAction::Hide);
+        assert!(!state.is_visible());
+        assert_eq!(state.active_field_id(), Some(7));
+
+        let scrolled_back =
+            state.reposition(7, &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]));
+        assert!(matches!(scrolled_back, OverlayAction::Show { .. }));
+        assert!(state.is_visible());
+    }
+
+    #[test]
+    fn slack_plain_draft_uses_editor_offset_mode() {
+        let mode =
+            offset_mode_for_snapshot(DraftKind::Plain, "com.tinyspeck.slackmacgap", "hi\n\nbye");
+        assert_eq!(
+            mode,
+            BoundsOffsetMode::SlackEditor {
+                paragraph_lengths: vec![2, 0, 3],
+            }
+        );
+        assert_eq!(
+            offset_mode_for_snapshot(DraftKind::Rich, "com.tinyspeck.slackmacgap", "hi\nbye"),
+            BoundsOffsetMode::Utf16
+        );
+        assert_eq!(
+            offset_mode_for_snapshot(DraftKind::Plain, "com.apple.Notes", "hi\nbye"),
+            BoundsOffsetMode::Utf16
+        );
+    }
+}

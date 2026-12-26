@@ -15,14 +15,14 @@ use serde_json::{Value as JsonValue, json};
 /// Default panel width in `AppKit` points.
 pub const PANEL_WIDTH: f64 = 420.0;
 /// Minimum panel height in `AppKit` points.
-pub const MIN_PANEL_HEIGHT: f64 = 156.0;
+pub const MIN_PANEL_HEIGHT: f64 = 188.0;
 /// Maximum panel height in `AppKit` points.
 pub const MAX_PANEL_HEIGHT: f64 = 320.0;
 
 /// Estimated characters per wrapped line inside the suggested-text body.
 const APPROX_CHARS_PER_LINE: usize = 54;
 /// Vertical chrome (header, message, footer, padding, gaps) excluding body text.
-const BASE_CHROME_HEIGHT: f64 = 112.0;
+const BASE_CHROME_HEIGHT: f64 = 168.0;
 /// Vertical padding added when a secondary detail line is present.
 const DETAIL_EXTRA_HEIGHT: f64 = 20.0;
 /// Estimated line height of the body text in points.

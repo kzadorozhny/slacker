@@ -10,9 +10,9 @@ pub const EDITOR_DEFAULT_WIDTH: u16 = 420;
 /// Default standalone editor window height in points.
 pub const EDITOR_DEFAULT_HEIGHT: u16 = 220;
 
-/// Root NSH component rendered inside Slacker's `AppKit` window.
+/// Root NSH component rendered inside Slacker's `AppKit` editor window.
 #[component]
-pub fn App() -> impl IntoElement {
+pub fn EditorView() -> impl IntoElement {
     view()
         .test_id("app-root")
         .flex_1()

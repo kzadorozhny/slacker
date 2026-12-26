@@ -40,13 +40,10 @@ use slacker_ui::{
     FixPanelView, MIN_PANEL_HEIGHT, PANEL_WIDTH, estimate_panel_height, fix_panel_capabilities,
 };
 
-#[cfg(test)]
-use slacker_ui::FallbackReason;
-
 /// Initial panel width in integer points (shared with [`AppOptions`]).
 const PANEL_WIDTH_PT: i32 = 420;
 /// Minimum panel height in integer points (shared with [`AppOptions`]).
-const MIN_PANEL_HEIGHT_PT: i32 = 156;
+const MIN_PANEL_HEIGHT_PT: i32 = 188;
 /// Gap between the anchored text field frame and the panel.
 pub(crate) const ANCHOR_GAP: f64 = 8.0;
 /// Minimum inset from screen visible frame edges.
@@ -564,15 +561,9 @@ fn copy_to_clipboard(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::geometry::{Points, Size};
-    use nsh_engine::{EngineConfig, HostChannel};
-    use nsh_testing::Headless;
-    use std::sync::{Arc, Mutex};
-
     use super::{
-        ANCHOR_GAP, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-        FallbackReason, FixPanelContent, PANEL_WIDTH, Placement, Rect, SCREEN_MARGIN,
-        fix_panel_root, is_escape_key, is_point_inside, position_panel, select_screen_frame,
+        ANCHOR_GAP, PANEL_WIDTH, Placement, Rect, SCREEN_MARGIN, is_escape_key, is_point_inside,
+        position_panel, select_screen_frame,
     };
 
     const PRIMARY: Rect = Rect::new(0.0, 0.0, 1440.0, 875.0);
@@ -679,116 +670,5 @@ mod tests {
             !is_point_inside(rect, 250.0, 381.0),
             "expected point above panel outside"
         );
-    }
-
-    fn start_headless_panel(channel: HostChannel) -> Headless {
-        let mut config = EngineConfig::new(fix_panel_root());
-        config.host = channel;
-        config.ui_sets = vec![nsh_base::registry()];
-        let mut app = Headless::start(config).expect("headless NSH engine should start");
-        app.set_viewport(Size::new(Points(420.0), Points(220.0)))
-            .expect("viewport should update");
-        app.first_render().expect("initial render should complete");
-        app
-    }
-
-    #[test]
-    fn headless_renders_fallback_cases_and_posts_actions() {
-        let channel = HostChannel::new();
-        let copied = Arc::new(Mutex::new(Vec::<String>::new()));
-        let dismissed = Arc::new(Mutex::new(0usize));
-
-        let copied_slot = Arc::clone(&copied);
-        channel.handle(FIX_PANEL_POST_COPY, move |call| {
-            if let Some(value) = call.data().get("text").and_then(serde_json::Value::as_str) {
-                copied_slot
-                    .lock()
-                    .expect("copied lock")
-                    .push(value.to_owned());
-            }
-        });
-        let dismissed_slot = Arc::clone(&dismissed);
-        channel.handle(FIX_PANEL_POST_DISMISS, move |_call| {
-            *dismissed_slot.lock().expect("dismissed lock") += 1;
-        });
-
-        let payload = FixPanelContent {
-            reason: FallbackReason::LargeRewrite {
-                distance_percent: Some(42),
-            },
-            suggested_text: String::from("Fixed draft text ready to copy."),
-            detail: None,
-        };
-        channel
-            .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
-            .expect("send initial show event");
-
-        let mut app = start_headless_panel(channel);
-        app.wait_for("Large rewrite")
-            .expect("expected Large rewrite heading");
-        assert!(
-            app.screen().texts().iter().any(|t| t.contains("42%")),
-            "expected percentage in message: {:?}",
-            app.screen().texts()
-        );
-        assert!(
-            app.shows("Fixed draft text ready to copy."),
-            "expected suggested text: {:?}",
-            app.screen().texts()
-        );
-        assert!(app.shows("Copy"), "expected Copy button");
-        assert!(app.shows("Dismiss"), "expected Dismiss button");
-
-        app.press("role:button[Copy suggested fix]")
-            .expect("Copy button should be accessible by role and label");
-        app.wait_until(
-            "Copy post arrives on HostChannel",
-            std::time::Duration::from_secs(1),
-            |_| !copied.lock().expect("copied lock").is_empty(),
-        )
-        .expect("Copy post should arrive on HostChannel");
-        assert_eq!(
-            *copied.lock().expect("copied lock"),
-            vec![String::from("Fixed draft text ready to copy.")],
-            "expected Copy post to carry suggested text"
-        );
-
-        let mention_payload = FixPanelContent {
-            reason: FallbackReason::RichDraftMentionGuard,
-            suggested_text: String::from("Ping @bob tomorrow."),
-            detail: Some(String::from("Mention protected at 5..9.")),
-        };
-        app.send_host_event(FIX_PANEL_EVENT_SHOW, mention_payload.to_json())
-            .expect("send mention show event");
-        app.wait_for("Mention protected")
-            .expect("expected updated reason heading");
-        assert!(
-            app.shows("Ping @bob tomorrow."),
-            "expected updated suggested text"
-        );
-        assert!(
-            app.shows("Mention protected at 5..9."),
-            "expected detail line"
-        );
-
-        app.press("role:button[Dismiss]")
-            .expect("Dismiss button should be accessible by role and label");
-        app.wait_until(
-            "Dismiss post arrives on HostChannel",
-            std::time::Duration::from_secs(1),
-            |_| *dismissed.lock().expect("dismissed lock") == 1,
-        )
-        .expect("Dismiss post should arrive on HostChannel");
-
-        let stale_payload = FixPanelContent {
-            reason: FallbackReason::StaleText,
-            suggested_text: String::from("Stale draft fix."),
-            detail: None,
-        };
-        app.send_host_event(FIX_PANEL_EVENT_SHOW, stale_payload.to_json())
-            .expect("send stale show event");
-        app.wait_for("Draft changed")
-            .expect("expected Draft changed heading");
-        assert!(app.shows("Outdated"), "expected Outdated badge");
     }
 }

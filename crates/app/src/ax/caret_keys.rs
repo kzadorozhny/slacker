@@ -142,7 +142,7 @@ impl AlignedText {
     ///
     /// Returns `Err(RichFallbackReason::EmbeddedObject)` when a pure insertion falls
     /// across an omitted `U+FFFC` placeholder gap whose side cannot be determined safely.
-    fn map_span(
+    pub(super) fn map_span(
         &self,
         start: usize,
         end: usize,
@@ -919,7 +919,7 @@ fn table_marker(
         .ok_or_else(|| format!("missing text marker for offset {offset}"))
 }
 
-fn doc_start_marker(composer: &AXUIElement) -> Result<CFRetained<CFType>, RawAxError> {
+pub(super) fn doc_start_marker(composer: &AXUIElement) -> Result<CFRetained<CFType>, RawAxError> {
     let whole = copy_param(composer, "AXTextMarkerRangeForUIElement", composer)?
         .downcast::<AXTextMarkerRange>()
         .map_err(|_| RawAxError::NoValue)?;
@@ -1007,7 +1007,11 @@ fn marker_span_text(
         .map_err(|_| RawAxError::NoValue)
 }
 
-fn marker_offset(composer: &AXUIElement, doc_start: &CFType, marker: &CFType) -> Option<usize> {
+pub(super) fn marker_offset(
+    composer: &AXUIElement,
+    doc_start: &CFType,
+    marker: &CFType,
+) -> Option<usize> {
     let pair = CFArray::<CFType>::from_objects(&[doc_start, marker]);
     let range = copy_param(composer, "AXTextMarkerRangeForUnorderedTextMarkers", &pair).ok()?;
     let text = copy_param(composer, "AXStringForTextMarkerRange", &range).ok()?;

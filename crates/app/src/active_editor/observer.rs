@@ -4,6 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use block2::RcBlock;
 use objc2::{
+    MainThreadMarker,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject},
 };
@@ -15,13 +16,17 @@ use objc2_foundation::{NSNotification, NSObjectProtocol};
 use crate::{
     active_editor::engine::{ActiveEditorEngine, DraftKind, DraftSnapshot},
     ax::{
-        ActivationState, AppActivation, AppInstance, app_element, discover_focused_field,
-        frontmost_app, has_text_area, is_trusted, paragraphs_to_text, read_ax_value,
-        read_plain_paragraphs, split_paragraphs, voice_over_state,
+        ActivationState, AppActivation, AppInstance, AxEventSubscription, AxFieldEvent, Rect,
+        app_element, discover_focused_field, enclosing_clip_elements, frontmost_app, has_text_area,
+        is_trusted, paragraphs_to_text, read_ax_value, read_plain_paragraphs, split_paragraphs,
+        visible_frame_cg, voice_over_state,
     },
 };
 
 type OptInPredicate = Box<dyn Fn(&str) -> bool>;
+type TextChangedCallback = Box<dyn Fn(u64, &str)>;
+type GeometryChangedCallback = Box<dyn Fn(u64)>;
+type FocusClearedCallback = Box<dyn Fn()>;
 
 /// Watches the frontmost app and polls its focused AX field only when opted in.
 pub(crate) struct ActiveEditorObserver {
@@ -29,8 +34,14 @@ pub(crate) struct ActiveEditorObserver {
     engine: ActiveEditorEngine,
     is_opted_in: OptInPredicate,
     last_field: Option<(AppInstance, CFRetained<AXUIElement>, u64)>,
+    last_observed_text: Option<String>,
+    last_field_frame: Option<Rect>,
     next_field_id: u64,
     workspace_token: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    ax_subscription: Option<AxEventSubscription>,
+    on_text_changed: Option<TextChangedCallback>,
+    on_geometry_changed: Option<GeometryChangedCallback>,
+    on_focus_cleared: Option<FocusClearedCallback>,
 }
 
 impl std::fmt::Debug for ActiveEditorObserver {
@@ -40,6 +51,7 @@ impl std::fmt::Debug for ActiveEditorObserver {
             .field("engine", &self.engine)
             .field("next_field_id", &self.next_field_id)
             .field("has_workspace_token", &self.workspace_token.is_some())
+            .field("has_ax_subscription", &self.ax_subscription.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -55,9 +67,64 @@ impl ActiveEditorObserver {
             engine,
             is_opted_in: Box::new(is_opted_in),
             last_field: None,
+            last_observed_text: None,
+            last_field_frame: None,
             next_field_id: 1,
             workspace_token: None,
+            ax_subscription: None,
+            on_text_changed: None,
+            on_geometry_changed: None,
+            on_focus_cleared: None,
         }
+    }
+
+    /// Registers a callback invoked immediately when the focused field's text changes
+    /// (before the debounce timer elapses), allowing overlays to clear stale underlines.
+    pub(crate) fn on_text_changed(&mut self, callback: impl Fn(u64, &str) + 'static) {
+        self.on_text_changed = Some(Box::new(callback));
+    }
+
+    /// Registers a callback invoked when the focused field's visible frame moves, scrolls,
+    /// or resizes while its text remains unchanged.
+    pub(crate) fn on_geometry_changed(&mut self, callback: impl Fn(u64) + 'static) {
+        self.on_geometry_changed = Some(Box::new(callback));
+    }
+
+    /// Registers a callback invoked immediately when focus is lost, the app is switched,
+    /// or the field becomes empty.
+    pub(crate) fn on_focus_cleared(&mut self, callback: impl Fn() + 'static) {
+        self.on_focus_cleared = Some(Box::new(callback));
+    }
+
+    /// Attaches an `AXObserver` to the currently focused field (and its enclosing window
+    /// and scroll area) so move/resize/edit/focus events notify immediately.
+    pub(crate) fn attach_ax_observer(
+        &mut self,
+        mtm: MainThreadMarker,
+        on_event: impl FnMut(AxFieldEvent) + 'static,
+    ) {
+        let Some((instance, field, _)) = self.last_field.as_ref() else {
+            self.ax_subscription = None;
+            return;
+        };
+        let app_el = app_element(instance.pid);
+        let (scroll_el, window_el) = enclosing_clip_elements(field);
+        self.ax_subscription = AxEventSubscription::attach(
+            mtm,
+            instance.pid,
+            &app_el,
+            field,
+            window_el.as_ref(),
+            scroll_el.as_ref(),
+            on_event,
+        );
+    }
+
+    /// Returns a clone of the currently tracked focused `AXUIElement`, if any.
+    pub(crate) fn focused_field(&self) -> Option<(AppInstance, u64, CFRetained<AXUIElement>)> {
+        self.last_field
+            .as_ref()
+            .map(|(app, field, id)| (app.clone(), *id, field.clone()))
     }
 
     /// Subscribes to `NSWorkspaceDidActivateApplicationNotification`, invoking `on_activate`
@@ -125,6 +192,20 @@ impl ActiveEditorObserver {
             return;
         }
 
+        let current_frame = visible_frame_cg(&field);
+        if self.last_observed_text.as_deref() != Some(full_text.as_str()) {
+            self.last_observed_text = Some(full_text.clone());
+            self.last_field_frame = current_frame;
+            if let Some(cb) = &self.on_text_changed {
+                cb(field_id, &full_text);
+            }
+        } else if self.last_field_frame != current_frame {
+            self.last_field_frame = current_frame;
+            if let Some(cb) = &self.on_geometry_changed {
+                cb(field_id);
+            }
+        }
+
         self.engine.observe(DraftSnapshot {
             app: instance,
             field_id,
@@ -154,8 +235,14 @@ impl ActiveEditorObserver {
     }
 
     fn clear_focus(&mut self) {
+        self.ax_subscription = None;
+        self.last_observed_text = None;
+        self.last_field_frame = None;
         if self.last_field.take().is_some() {
             self.engine.clear_focus();
+            if let Some(cb) = &self.on_focus_cleared {
+                cb();
+            }
         }
     }
 
@@ -169,7 +256,17 @@ impl ActiveEditorObserver {
         }
         let id = self.next_field_id;
         self.next_field_id = self.next_field_id.wrapping_add(1);
+        let had_previous = self.last_field.is_some();
+        self.ax_subscription = None;
+        self.last_observed_text = None;
+        self.last_field_frame = None;
         self.last_field = Some((instance.clone(), field.clone(), id));
+        if had_previous {
+            self.engine.clear_focus();
+            if let Some(cb) = &self.on_focus_cleared {
+                cb();
+            }
+        }
         id
     }
 }

@@ -27,14 +27,13 @@ mod host;
 mod hotkey;
 mod logging;
 mod menu;
-mod panel;
 #[expect(
     dead_code,
     reason = "wired into fix panel and hotkey flow in slacker-y9x"
 )]
 mod pasteboard;
 mod prefs;
-mod settings_window;
+mod windows;
 
 fn main() {
     logging::init();

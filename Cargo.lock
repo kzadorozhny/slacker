@@ -2556,10 +2556,8 @@ dependencies = [
  "libc",
  "log",
  "nsh-base",
- "nsh-core",
  "nsh-engine",
  "nsh-platform-macos",
- "nsh-testing",
  "objc2",
  "objc2-app-kit",
  "objc2-application-services",
@@ -2579,6 +2577,19 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "duct",
+]
+
+[[package]]
+name = "slacker-test"
+version = "0.1.0"
+dependencies = [
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-platform-macos",
+ "nsh-testing",
+ "serde_json",
+ "slacker-ui",
 ]
 
 [[package]]

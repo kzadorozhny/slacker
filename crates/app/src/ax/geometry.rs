@@ -3,6 +3,7 @@
 
 use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
+use objc2_core_foundation::CFRetained;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use crate::ax::element::{element_frame, parent, text_attr};
@@ -37,6 +38,40 @@ impl Rect {
             width,
             height,
         })
+    }
+
+    /// Builds a validated rectangle from an `AppKit` `NSRect`.
+    pub(crate) fn from_ns_rect(rect: NSRect) -> Option<Self> {
+        Self::from_cg(
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        )
+    }
+
+    /// Returns the horizontal right edge (`x + width`).
+    pub(crate) fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    /// Returns the vertical far edge (`y + height`).
+    pub(crate) fn top(self) -> f64 {
+        self.y + self.height
+    }
+
+    /// Returns the smallest rectangle containing both `self` and `other`.
+    pub(crate) fn union(self, other: Self) -> Self {
+        let left = self.x.min(other.x);
+        let bottom = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let top = self.top().max(other.top());
+        Self {
+            x: left,
+            y: bottom,
+            width: right - left,
+            height: top - bottom,
+        }
     }
 
     /// Intersects `self` with `other`, returning `None` if they do not overlap.
@@ -83,6 +118,34 @@ pub(crate) fn clip_to_ancestors(element_rect: Rect, ancestors: &[(&str, Rect)]) 
         }
     }
     Some(visible)
+}
+
+/// Returns the nearest enclosing `AXScrollArea` and `AXWindow` ancestors of `element`.
+pub(crate) fn enclosing_clip_elements(
+    element: &AXUIElement,
+) -> (
+    Option<CFRetained<AXUIElement>>,
+    Option<CFRetained<AXUIElement>>,
+) {
+    let mut scroll_area = None;
+    let mut window = None;
+    let mut current = parent(element);
+    for _ in 0..MAX_CLIP_DEPTH {
+        let Some(node) = current else {
+            break;
+        };
+        let role = text_attr(&node, "AXRole").unwrap_or_default();
+        if role == "AXScrollArea" && scroll_area.is_none() {
+            scroll_area = Some(node.clone());
+        } else if role == "AXWindow" {
+            window = Some(node);
+            break;
+        } else if role == "AXApplication" {
+            break;
+        }
+        current = parent(&node);
+    }
+    (scroll_area, window)
 }
 
 /// Computes `element`'s visible frame clipped to enclosing `AXScrollArea`/`AXWindow`
