@@ -32,7 +32,7 @@ run = "cargo run -p multitool -- init-signing"
 description = "Build and sign dist/Slacker.app"
 run = "cargo run -p multitool -- bundle"
 
-[tasks.run]
+[tasks.app]
 description = "Rebuild, sign, and launch dist/Slacker.app"
 run = "cargo run -p multitool -- run"
 
