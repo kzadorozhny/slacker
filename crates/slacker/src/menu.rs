@@ -15,8 +15,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValue, NSControlStateValueOff,
-    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSWorkspace,
+    NSControlStateValueOn, NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
@@ -113,11 +113,19 @@ pub(crate) type ToggleCallback = Rc<dyn Fn(&str, AppEnabled)>;
 /// Callback invoked when Accessibility trust changes on menu open or refresh.
 pub(crate) type TrustChangeCallback = Rc<dyn Fn(TrustStatus)>;
 
+/// Callback invoked when the user chooses `Settings…` from the menu.
+pub(crate) type SettingsCallback = Rc<dyn Fn()>;
+
 /// Optional callbacks invoked when the user interacts with the menu.
 #[derive(Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "callback hook fields intentionally use the on_* naming convention"
+)]
 pub(crate) struct MenuHooks {
     pub(crate) on_toggle: Option<ToggleCallback>,
     pub(crate) on_trust_change: Option<TrustChangeCallback>,
+    pub(crate) on_open_settings: Option<SettingsCallback>,
 }
 
 impl fmt::Debug for MenuHooks {
@@ -125,6 +133,7 @@ impl fmt::Debug for MenuHooks {
         f.debug_struct("MenuHooks")
             .field("has_on_toggle", &self.on_toggle.is_some())
             .field("has_on_trust_change", &self.on_trust_change.is_some())
+            .field("has_on_open_settings", &self.on_open_settings.is_some())
             .finish()
     }
 }
@@ -375,6 +384,21 @@ define_class!(
             }
         }
 
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: &NSMenuItem) {
+            let callback = self
+                .ivars()
+                .controller
+                .borrow()
+                .hooks
+                .on_open_settings
+                .as_ref()
+                .map(Rc::clone);
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+
         #[unsafe(method(quitApp:))]
         fn quit_app(&self, _sender: &NSMenuItem) {
             NSApplication::sharedApplication(self.ivars().mtm).terminate(None);
@@ -561,6 +585,13 @@ fn populate_menu(
     let apps_submenu = build_apps_submenu(mtm, delegate, &snapshot.apps);
     apps_item.setSubmenu(Some(&apps_submenu));
     menu.addItem(&apps_item);
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let settings_item = make_item(mtm, "Settings…", Some(sel!(openSettings:)), ",");
+    settings_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    set_item_target(&settings_item, delegate);
+    menu.addItem(&settings_item);
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -875,5 +906,23 @@ mod tests {
         );
         assert!(snapshot.frontmost_toggle.is_some());
         assert_eq!(snapshot.apps.len(), 1);
+    }
+
+    #[test]
+    fn menu_hooks_debug_tracks_settings_callback() {
+        let empty = super::MenuHooks::default();
+        assert!(
+            format!("{empty:?}").contains("has_on_open_settings: false"),
+            "expected default MenuHooks to report no settings callback"
+        );
+
+        let wired = super::MenuHooks {
+            on_open_settings: Some(std::rc::Rc::new(|| {})),
+            ..super::MenuHooks::default()
+        };
+        assert!(
+            format!("{wired:?}").contains("has_on_open_settings: true"),
+            "expected wired MenuHooks to report settings callback"
+        );
     }
 }

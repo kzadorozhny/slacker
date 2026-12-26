@@ -33,6 +33,8 @@ mod panel;
 mod pasteboard;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod prefs;
+#[expect(dead_code, reason = "wired up during host integration (slacker-y9x)")]
+mod settings_window;
 mod ui;
 
 fn main() {
