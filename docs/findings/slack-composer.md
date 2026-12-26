@@ -55,3 +55,10 @@ Measured across two spikes in `examples/ax_spike.rs` (commits `702a0f1`, `505399
 - Plain-paragraph heuristic on wrapped lines, mention-only lines, and other `slackslug` types.
 - Whether `⌃⌥G` is swallowed by Carbon or also reaches Slack.
 - Slack with no window open, editing an existing message, or a thread reply.
+
+## Related
+
+- [design.md](../design.md)
+- [0001: Write only to plain drafts, with no visible selection](../decisions/0001-plain-draft-write-only.md)
+- [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md)
+- [2026-11-21-rich-text-spike.md](../history/2026-11-21-rich-text-spike.md)

@@ -1,6 +1,7 @@
 # 0002: Use Carbon `RegisterEventHotKey` for the global hotkey
 
 - **Date:** 2026-10-31
+- **Related:** [design.md](../design.md), [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md)
 
 ## Context
 

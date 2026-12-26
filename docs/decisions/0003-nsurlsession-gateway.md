@@ -1,6 +1,7 @@
 # 0003: Use `NSURLSession` and Claude Code's user-level credentials
 
 - **Date:** 2026-10-31
+- **Related:** [design.md](../design.md)
 
 ## Context
 

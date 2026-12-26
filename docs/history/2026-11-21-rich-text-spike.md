@@ -1,6 +1,6 @@
 # Snapshot: Slack rich text editor spike (`505399b`)
 
-> **Point-in-time snapshot (2026-11-21).** The `delta-edit` recommendation below was later superseded on 2026-12-19 by the no-visible-selection requirement (`1427019`). See `docs/findings/slack-composer.md` and `docs/decisions/0001-plain-draft-write-only.md` for the current decision.
+> **Point-in-time snapshot (2026-11-21).** The `delta-edit` recommendation below was later superseded on 2026-12-19 by the no-visible-selection requirement (`1427019`). See [slack-composer.md](../findings/slack-composer.md) and [0001-plain-draft-write-only.md](../decisions/0001-plain-draft-write-only.md) for the current decision.
 
 This note explains commit `505399b`, which added rich-text inspection and write-back probes to `examples/ax_spike.rs`.
 
@@ -41,3 +41,8 @@ Key events were posted via `.cghidEventTap` with only `⌘` after waiting for `�
 - `patch`: synthesised `⌘V` arrived; Slack also removed a trailing `U+FEFF`.
 - `delta-edit`: preserved mention ID, both emoji, and bold/italic/code formatting.
 - `menu paste`: `AXPress` on `Edit > Paste` landed text in the composer.
+
+## Related
+
+- [slack-composer.md](../findings/slack-composer.md)
+- [0001: Write only to plain drafts, with no visible selection](../decisions/0001-plain-draft-write-only.md)

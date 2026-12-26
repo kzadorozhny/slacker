@@ -1,6 +1,7 @@
 # 0001: Write only to plain drafts, with no visible selection
 
 - **Date:** 2026-12-19
+- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md), [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md), [2026-11-21-rich-text-spike.md](../history/2026-11-21-rich-text-spike.md)
 
 ## Context
 

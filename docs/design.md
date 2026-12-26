@@ -4,18 +4,18 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
 
 ## Behavior
 
-- The status item and its menu are the only UI (unless rich-draft handling adds a small popover/panel to show a fix without applying it).
+- The status item and its menu are the only UI (unless rich-draft handling adds a small popover/panel to show a fix without applying it; see [0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
 - Every app is off by default; you opt in per app from the menu.
 - Each check is one LLM call that you trigger yourself.
 - Gateway address and credentials come from your existing user-level Claude Code settings, so Slacker has nothing of its own to configure.
 
 ## How a check works
 
-1. You press `⌃⌥G` in an enabled app.
+1. You press `⌃⌥G` in an enabled app (global hotkey per [0002](decisions/0002-carbon-hotkey.md)).
 2. Slacker reads the frontmost app from `NSWorkspace` (system-wide `AXFocusedApplication` returned nothing in testing) and ignores the keypress unless that bundle ID is enabled.
 3. It reads `AXFocusedUIElement` and walks down (depth-limited) to the first `AXTextArea` or `AXTextField`, refusing any field with subrole `AXSecureTextField` (and ignoring Slack's `AXSearchField`).
 4. **Electron preparation:** Slacker sets `AXManualAccessibility = true` on an enabled Electron app once per running instance (when enabled or when it becomes frontmost), not on the keypress. A keypress before the field appears does nothing, and the menu shows `Preparing` while it waits.
-5. **Reading & rich-content check:**
+5. **Reading & rich-content check** (measured in [slack-composer.md](findings/slack-composer.md)):
    - For Slack (and similar rich Electron composers), Slacker reads the composer's AX tree without selecting text or touching the clipboard.
    - An empty composer reads `"\n"` and is treated as empty.
    - A draft is considered **plain** only when every paragraph is an `AXGroup` holding a single `AXStaticText` (with no quote level or block class) or an `AXEmptyGroup` (blank line).
@@ -23,7 +23,7 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
    - **Rich draft:** *open P0 decision* — do not overwrite with `AXValue` (which flattens mentions, emoji, links, and formatting). Recommended option: show the fix in Slacker's UI without applying it.
    - **Partial selection:** open case for the whole-value write path.
 6. **LLM call:** runs on a worker thread that receives only the text, bounded by a 30 s total budget. A second keypress while a check is in flight is ignored.
-7. **Writing back (plain draft):**
+7. **Writing back (plain draft, per [0001](decisions/0001-plain-draft-write-only.md)):**
    - AX elements stay on the main thread.
    - Before writing, Slacker checks that the target app is frontmost (waiting if needed) and re-reads the text to confirm nothing changed mid-flight; on a mismatch it uses the pasteboard fallback and flashes the status icon.
    - If the response is empty, truncated, or identical to the input, Slacker writes nothing. If `large_rewrite` is true (>30% word-level edit distance), Slacker routes the result to the pasteboard instead of overwriting the field.
@@ -40,6 +40,8 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
 - Enabled bundle IDs are stored in `NSUserDefaults`.
 
 ## LLM gateway and token refresh
+
+See [0003](decisions/0003-nsurlsession-gateway.md) for the rationale.
 
 - **Settings:** read user-level `~/.claude/settings.json` (ignoring project-level and managed settings). Stat `mtime` on every check and re-parse if changed.
   - Endpoint: `{env.ANTHROPIC_BASE_URL}/v1/messages`.
@@ -61,6 +63,14 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
 
 ## Open questions
 
-- **Rich-draft behavior (P0 decision):** show fix in Slacker's UI (recommended) vs `delta-edit` with visible selection flash vs skip with warning.
-- **Remaining composer probes:** background whole-value write retest, partial selections with whole-value write, leading/trailing/doubled blank lines, non-BMP emoji, and `⌃⌥G` passthrough check.
+- **Rich-draft behavior (P0 decision, `slacker-0h5`):** show fix in Slacker's UI (recommended) vs `delta-edit` with visible selection flash vs skip with warning. See [0001](decisions/0001-plain-draft-write-only.md) and [0004](decisions/0004-rust-and-nsh-for-further-ui.md).
+- **Remaining composer probes (`slacker-ufn`):** background whole-value write retest, partial selections with whole-value write, leading/trailing/doubled blank lines, non-BMP emoji, and `⌃⌥G` passthrough check. See [slack-composer.md](findings/slack-composer.md).
 - **Hotkey conflicts:** `RegisterEventHotKey` returns status `0` even for system-assigned shortcuts like `⌘Space`, so `Hotkey unavailable` only catches registration failures.
+
+## Related
+
+- [0001: Write only to plain drafts, with no visible selection](decisions/0001-plain-draft-write-only.md)
+- [0002: Use Carbon RegisterEventHotKey for the global hotkey](decisions/0002-carbon-hotkey.md)
+- [0003: Use NSURLSession and Claude Code's user-level credentials](decisions/0003-nsurlsession-gateway.md)
+- [0004: Stay with Rust, and prefer NSH when more UI is needed](decisions/0004-rust-and-nsh-for-further-ui.md)
+- [slack-composer.md](findings/slack-composer.md)
