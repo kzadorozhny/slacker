@@ -4,6 +4,7 @@ use nsh_base::{button, theme};
 use nsh_core::{
     LiveRegion,
     access::Capabilities,
+    element::Signal,
     prelude::{
         AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
         Length, ParentElement, Styled, component, host_post, on_host_event, px, scroll, signal,
@@ -460,13 +461,27 @@ fn fallback_suggested_text(payload: &FixPanelPayload) -> String {
 #[component]
 pub fn FixPanelView() -> impl IntoElement {
     let state = signal(FixPanelPayload::default());
-    let content_for_event = state;
     on_host_event(FIX_PANEL_EVENT_SHOW, move |payload| {
         if let Some(next) = FixPanelPayload::from_json(payload) {
-            content_for_event.set(next);
+            state.set(next);
         }
     });
 
+    render_fix_panel(state, host_post)
+}
+
+/// Renders the controlled [`FixPanelView`] backed by `state` and `on_post`.
+///
+/// Invokes `on_post` with the same event names (`fix_panel.apply`, `fix_panel.copy`,
+/// `fix_panel.dismiss`) and JSON payloads that [`FixPanelView`] posts to its host.
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative NSH view tree extracted directly from FixPanelView"
+)]
+pub fn render_fix_panel(
+    state: Signal<FixPanelPayload>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
     let dismiss_state = state;
     let apply_state = state;
     let copy_state = state;
@@ -620,7 +635,7 @@ pub fn FixPanelView() -> impl IntoElement {
                             FixPanelPayload::Suggestion(suggestion) => suggestion.to_json(),
                             FixPanelPayload::Fallback(_) => JsonValue::Null,
                         };
-                        host_post(FIX_PANEL_POST_DISMISS, payload);
+                        on_post(FIX_PANEL_POST_DISMISS, payload);
                     },
                 ))
                 .child(when(
@@ -634,7 +649,7 @@ pub fn FixPanelView() -> impl IntoElement {
                             ButtonVariant::Primary,
                             move || {
                                 if let FixPanelPayload::Suggestion(suggestion) = apply_state.get() {
-                                    host_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
+                                    on_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
                                 }
                             },
                         )
@@ -651,7 +666,7 @@ pub fn FixPanelView() -> impl IntoElement {
                             ButtonVariant::Primary,
                             move || {
                                 if let FixPanelPayload::Fallback(content) = copy_state.get() {
-                                    host_post(
+                                    on_post(
                                         FIX_PANEL_POST_COPY,
                                         json!({ "text": content.suggested_text }),
                                     );

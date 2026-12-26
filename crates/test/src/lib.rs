@@ -26,14 +26,27 @@ use slacker_ui::{
     SETTINGS_POST_SECTION_CHANGED, SettingsView,
 };
 
+mod fixtures;
+mod storybook;
+
+pub use fixtures::{
+    Fixture, FixtureContent, FixtureSurface, MEDIUM_WRAPPING_TEXT, all_fixtures, fallback_contents,
+    find_fixture, fixture_viewport, fixtures_for_surface, long_scrolling_text, suggestion_contents,
+};
+pub use storybook::{
+    HostEventEntry, MAX_EVENT_LOG, StorybookState, StorybookView, format_event_payload,
+};
+
 /// Host-to-NSH event instructing [`VisualHarness`] which view to mount.
 pub const HARNESS_EVENT_SHOW: &str = "harness.show";
 
-/// Views exposed by [`VisualHarness`] for Tier 2 off-screen macOS testing.
+/// Views exposed by [`VisualHarness`] for Tier 2 off-screen macOS testing and interactive walkthroughs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum HarnessView {
-    /// Standalone editor window root (`slacker_ui::EditorView`).
+    /// Interactive Storybook visual walkthrough shell (`StorybookView`).
     #[default]
+    Storybook,
+    /// Standalone editor window root (`slacker_ui::EditorView`).
     Editor,
     /// Non-activating floating fix panel (`slacker_ui::FixPanelView`).
     FixPanel,
@@ -44,9 +57,10 @@ pub enum HarnessView {
 impl HarnessView {
     /// Parses a view identifier from a `harness.show` event payload.
     ///
-    /// Expects a JSON object `{ "view": "editor" | "fix_panel" | "settings" }`.
+    /// Expects a JSON object `{ "view": "storybook" | "editor" | "fix_panel" | "settings" }`.
     pub fn from_json(payload: &JsonValue) -> Option<Self> {
         match payload.get("view").and_then(JsonValue::as_str)? {
+            "storybook" => Some(Self::Storybook),
             "editor" => Some(Self::Editor),
             "fix_panel" => Some(Self::FixPanel),
             "settings" => Some(Self::Settings),
@@ -82,11 +96,12 @@ fn native(registry: &mut Registry) {
     registry.register::<VisualHarness>();
 }
 
-/// Root NSH component for Tier 2 off-screen macOS visual tests (`nsh test --target macos --headless`).
+/// Root NSH component for interactive Storybook walkthroughs (`nsh run --target macos`)
+/// and Tier 2 off-screen macOS visual tests (`nsh test --target macos --headless`).
 ///
-/// Switches between [`EditorView`], [`FixPanelView`], and [`SettingsView`] when the
-/// host sends [`HARNESS_EVENT_SHOW`] with `{ "view": "editor" | "fix_panel" | "settings" }`.
-/// Defaults to [`EditorView`].
+/// Defaults to [`StorybookView`] when launched interactively. Automated Tier 2 tests switch
+/// to bare [`EditorView`], [`FixPanelView`], or [`SettingsView`] by sending
+/// [`HARNESS_EVENT_SHOW`] with `{ "view": "storybook" | "editor" | "fix_panel" | "settings" }`.
 #[component]
 pub fn VisualHarness() -> impl IntoElement {
     let active = signal(HarnessView::default());
@@ -103,6 +118,7 @@ pub fn VisualHarness() -> impl IntoElement {
             .w_full()
             .h_full()
             .child(dynamic(move || match active.get() {
+                HarnessView::Storybook => StorybookView::element(()).into_element(),
                 HarnessView::Editor => EditorView::element(()).into_element(),
                 HarnessView::FixPanel => FixPanelView::element(()).into_element(),
                 HarnessView::Settings => SettingsView::element(()).into_element(),
@@ -111,7 +127,12 @@ pub fn VisualHarness() -> impl IntoElement {
     };
 
     if os().is_desktop() && idiom() != Idiom::Terminal {
-        window().id("main").content(content).into_element()
+        window()
+            .id("main")
+            .title("Slacker Storybook")
+            .default_size(viewport(1080.0, 760.0))
+            .content(content)
+            .into_element()
     } else {
         content()
     }
@@ -660,6 +681,11 @@ mod tests {
     #[test]
     fn harness_view_parses_known_names_and_rejects_unknown() {
         assert_eq!(
+            HarnessView::from_json(&json!({ "view": "storybook" })),
+            Some(HarnessView::Storybook),
+            "expected storybook view payload to parse"
+        );
+        assert_eq!(
             HarnessView::from_json(&json!({ "view": "editor" })),
             Some(HarnessView::Editor),
             "expected editor view payload to parse"
@@ -691,14 +717,18 @@ mod tests {
         let root = Root::of::<VisualHarness>().capabilities(harness_capabilities());
         let mut app = start_core_text(
             root,
-            viewport(680.0, 460.0),
+            viewport(1080.0, 760.0),
             ColorScheme::Light,
             HostChannel::new(),
         );
 
         assert!(
+            app.shows("Slacker Storybook"),
+            "expected VisualHarness to default to StorybookView"
+        );
+        assert!(
             app.shows("Ready — press ⌃⌥G in an enabled app"),
-            "expected VisualHarness to default to EditorView"
+            "expected Storybook initial fixture to preview EditorView"
         );
 
         app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "fix_panel" }))
@@ -740,5 +770,14 @@ mod tests {
             .expect("send harness.show back to editor");
         app.wait_for("Ready — press ⌃⌥G in an enabled app")
             .expect("expected EditorView after switching back");
+        assert!(
+            !app.shows("Slacker Storybook"),
+            "expected bare EditorView without Storybook chrome"
+        );
+
+        app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "storybook" }))
+            .expect("send harness.show back to storybook");
+        app.wait_for("Slacker Storybook")
+            .expect("expected StorybookView after switching back");
     }
 }

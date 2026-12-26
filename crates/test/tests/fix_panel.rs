@@ -11,9 +11,9 @@ use nsh_platform_macos::CoreTextEngine;
 use nsh_testing::Headless;
 use slacker_test::{
     LAYOUT_TOLERANCE, LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
-    assert_labeled_controls, assert_text_contrast, assert_theme_differs, find_accessibility_node,
-    find_layout_node, format_batch_trace, measure_work, set_color_scheme, start_core_text,
-    trace_batches, viewport,
+    assert_labeled_controls, assert_text_contrast, assert_theme_differs, fallback_contents,
+    find_accessibility_node, find_layout_node, format_batch_trace, measure_work, set_color_scheme,
+    start_core_text, trace_batches, viewport,
 };
 use slacker_ui::{
     FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
@@ -36,47 +36,7 @@ fn fix_panel_root() -> Root {
 }
 
 fn all_fallback_cases() -> Vec<FixPanelContent> {
-    vec![
-        FixPanelContent {
-            reason: FallbackReason::RichDraftMentionGuard,
-            suggested_text: String::from("Hi @alice, let's ship this today."),
-            detail: Some(String::from("Overlaps mention node at 3..9.")),
-        },
-        FixPanelContent {
-            reason: FallbackReason::RichDraftEmbeddedObject,
-            suggested_text: String::from("Looks great!"),
-            detail: None,
-        },
-        FixPanelContent {
-            reason: FallbackReason::RichDraftStructureGuard,
-            suggested_text: String::from("Formatted draft text ready to copy."),
-            detail: Some(String::from("Inline link span crosses edit boundary.")),
-        },
-        FixPanelContent {
-            reason: FallbackReason::RichDraftMarkerOrFocusFailed,
-            suggested_text: String::from("Recovered fix text."),
-            detail: None,
-        },
-        FixPanelContent {
-            reason: FallbackReason::LargeRewrite {
-                distance_percent: Some(42),
-            },
-            suggested_text: String::from("A substantially rewritten message."),
-            detail: None,
-        },
-        FixPanelContent {
-            reason: FallbackReason::LargeRewrite {
-                distance_percent: None,
-            },
-            suggested_text: String::from("A rewritten message without distance percentage."),
-            detail: None,
-        },
-        FixPanelContent {
-            reason: FallbackReason::StaleText,
-            suggested_text: String::from("Original suggested fix."),
-            detail: None,
-        },
-    ]
+    fallback_contents()
 }
 
 fn show_payload(app: &mut Headless, content: &FixPanelContent) {

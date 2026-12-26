@@ -158,10 +158,23 @@ pub fn SettingsView() -> impl IntoElement {
         }
     });
 
+    render_settings(selected, |section| {
+        host_post(SETTINGS_POST_SECTION_CHANGED, section.to_json());
+    })
+}
+
+/// Renders the controlled [`SettingsView`] shell backed by `selected` and `on_section_changed`.
+///
+/// Updates `selected` and invokes `on_section_changed` only when the user picks a
+/// different section, matching [`SettingsView`]'s host-channel deduplication behavior.
+pub fn render_settings(
+    selected: Signal<SettingsSection>,
+    on_section_changed: impl Fn(SettingsSection) + Copy + 'static,
+) -> impl IntoElement {
     let on_select = move |section: SettingsSection| {
         if selected.get_untracked() != section {
             selected.set(section);
-            host_post(SETTINGS_POST_SECTION_CHANGED, section.to_json());
+            on_section_changed(section);
         }
     };
 
