@@ -2,19 +2,19 @@
 
 [tasks.fmt]
 description = "Format Rust code"
-run = "cargo fmt"
+run = "cargo fmt --all"
 
 [tasks.fmt-check]
 description = "Check Rust formatting"
-run = "cargo fmt --check"
+run = "cargo fmt --all --check"
 
 [tasks.lint]
 description = "Run clippy with all warnings denied"
-run = "cargo clippy --all-targets --all-features -- -D warnings"
+run = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
 
 [tasks.test]
 description = "Run test suite"
-run = "cargo test"
+run = "cargo test --workspace"
 
 [tasks.build]
 description = "Build the application"
@@ -23,6 +23,22 @@ run = "cargo build"
 [tasks.check]
 description = "Run all checks (format, lint, test)"
 depends = ["fmt-check", "lint", "test"]
+
+[tasks.init-signing]
+description = "Create and trust the local self-signed code-signing certificate"
+run = "cargo run -p multitool -- init-signing"
+
+[tasks.bundle]
+description = "Build and sign dist/Slacker.app"
+run = "cargo run -p multitool -- bundle"
+
+[tasks.run]
+description = "Rebuild, sign, and launch dist/Slacker.app"
+run = "cargo run -p multitool -- run"
+
+[tasks.logs]
+description = "Stream Slacker logs from the unified macOS log"
+run = "cargo run -p multitool -- logs"
 
 [tasks.bd-sync]
 description = "Push Beads issues to GitHub Issues (one-way)"

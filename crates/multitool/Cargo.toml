@@ -1,0 +1,15 @@
+[package]
+name = "multitool"
+description = "Repository build, packaging, signing, launch, and log tooling for Slacker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+duct = { workspace = true }
+
+[lints]
+workspace = true

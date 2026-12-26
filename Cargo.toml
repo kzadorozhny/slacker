@@ -1,33 +1,36 @@
-[package]
-name = "slacker"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/slacker"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "macOS menu bar app that fixes typos and grammar in the text field you are writing in"
 license = "MIT OR Apache-2.0"
 publish = false
 
-[dependencies]
-objc2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSWorkspace", "libc"] }
-objc2-application-services = { version = "0.3", default-features = false, features = ["std", "HIServices", "AXError", "AXUIElement", "AXValue", "libc"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFAttributedString", "CFBase", "CFData", "CFDate", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "libc"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString"] }
-
-[dev-dependencies]
-serde_json = { version = "1", features = ["preserve_order"] }
+[workspace.dependencies]
+clap = "4"
+duct = "1"
+objc2 = { version = "0.6", default-features = false }
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-application-services = { version = "0.3", default-features = false }
+objc2-core-foundation = { version = "0.3", default-features = false }
+objc2-core-graphics = { version = "0.3", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
+serde_json = "1"
 
 # Lint set from the beautiful-rust drop-in (lints/lints.toml), minus the [lib]-only lints
 # (missing_docs, missing_*_doc, exhaustive_enums, print_stdout, print_stderr).
 # Warnings become errors via `cargo clippy -- -D warnings`, never via `#![deny(warnings)]`.
-[lints.rust]
+[workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
 missing_debug_implementations = "warn"   # every public type implements Debug
 unreachable_pub = "warn"                 # pub items that aren't actually exported
 rust_2018_idioms = { level = "warn", priority = -1 }
 
-[lints.clippy]
+[workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
