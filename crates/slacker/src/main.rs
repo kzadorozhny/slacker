@@ -1,6 +1,11 @@
 //! Slacker: a macOS menu bar app that fixes typos and grammar in other apps' text fields.
 
 mod ax;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into hotkey flow in slacker-y9x")
+)]
+mod gateway;
 mod host;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod menu;

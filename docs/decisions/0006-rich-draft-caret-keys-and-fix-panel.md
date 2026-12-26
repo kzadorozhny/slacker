@@ -3,7 +3,7 @@
 - **Date:** 2026-12-25
 - **Amends:** [0001](0001-plain-draft-write-only.md): rich-draft editing and fallback presentation
 - **Depends on:** [0004](0004-rust-and-nsh-for-further-ui.md)
-- **Related:** [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md)
+- **Related:** [0007](0007-tokio-async-gateway.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md)
 
 ## Context
 

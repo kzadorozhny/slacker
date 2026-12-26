@@ -1,6 +1,7 @@
 # 0003: Use `NSURLSession` and Claude Code's user-level credentials
 
 - **Date:** 2026-10-31
+- **Amended by:** [0007](0007-tokio-async-gateway.md): execution model (Tokio async instead of blocking worker thread and dispatch semaphore)
 - **Related:** [design.md](../design.md)
 
 ## Context

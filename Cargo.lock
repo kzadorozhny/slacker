@@ -2515,6 +2515,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "dispatch2",
+ "libc",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
@@ -2527,6 +2528,8 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "serde_json",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2743,6 +2746,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-link 0.101.0",

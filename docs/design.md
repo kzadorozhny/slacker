@@ -22,7 +22,7 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
    - **Plain draft:** paragraphs are read from the tree (preserving blank lines, which `AXValue` hides) and sent to the worker thread.
    - **Rich draft (per [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)):** do not overwrite with `AXValue` (which flattens mentions, emoji, links, and formatting). Apply minimal localized diff hunks in place via AX text-marker collapsed caret + `CGEvent` backspaces and Unicode text (`caret-keys`), guarding mention nodes and embedded objects (`U+FFFC`); route blocked or failed edits to the non-activating floating fix panel.
    - **Partial selection:** open case for the whole-value write path.
-6. **LLM call:** runs on a worker thread that receives only the text, bounded by a 30 s total budget. A second keypress while a check is in flight is ignored.
+6. **LLM call:** runs as an async Tokio task that receives only the text, bounded by a 30 s `tokio::time::timeout` budget (per [0007](decisions/0007-tokio-async-gateway.md)). A second keypress while a check is in flight is ignored.
 7. **Writing back (plain draft per [0001](decisions/0001-plain-draft-write-only.md), rich draft per [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)):**
    - AX elements stay on the main thread.
    - Before writing, Slacker checks that the target app is frontmost (waiting if needed) and re-reads the text to confirm nothing changed mid-flight; on a mismatch it routes the result to the non-activating floating fix panel (with explicit Copy / Dismiss) instead of overwriting the field or clipboard.
@@ -42,23 +42,23 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
 
 ## LLM gateway and token refresh
 
-See [0003](decisions/0003-nsurlsession-gateway.md) for the rationale.
+See [0003](decisions/0003-nsurlsession-gateway.md) and [0007](decisions/0007-tokio-async-gateway.md) for the rationale.
 
 - **Settings:** read user-level `~/.claude/settings.json` (ignoring project-level and managed settings). Stat `mtime` on every check and re-parse if changed.
   - Endpoint: `{env.ANTHROPIC_BASE_URL}/v1/messages`.
   - Model: `env.ANTHROPIC_DEFAULT_HAIKU_MODEL`, with a compiled-in default (`claude-haiku-5-5`) if missing.
   - Credential: `apiKeyHelper` first, then `env.ANTHROPIC_AUTH_TOKEN` / `env.ANTHROPIC_API_KEY` (subject to Claude Code auth precedence).
   - Helper TTL: `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` (string or number), defaulting to 5 minutes.
-- **Helper execution:** run on the first check (never at startup) via `/bin/sh -c` with an explicit `PATH` (`~/.local/bin` + `/etc/paths` + `/etc/paths.d/*`), `HOME` set, cwd `$HOME`, `process_group(0)`, null stdin, drained stdout/stderr, and a 10 s timeout that kills and reaps the process group.
-- **Token hygiene:** `Token` newtype with redacted `Debug`, no `Display`, and `zeroize` on drop. Must be one non-empty line of printable ASCII. Never written to disk or logged.
-- **HTTP & retries:** non-streaming `POST` via `NSURLSession` on a worker thread blocked on a dispatch semaphore, with 20 s request/resource timeouts inside a 30 s end-to-end budget. Token sent in both `Authorization: Bearer` and `x-api-key`. On `401`/`403`, re-run the helper once and retry once; on `429`/`529`/`5xx`, one retry with backoff inside the deadline.
+- **Helper execution:** run on the first check (never at startup) via `tokio::process::Command` invoking `/bin/sh -c` with an explicit `PATH` (`~/.local/bin` + `/etc/paths` + `/etc/paths.d/*`), `HOME` set, cwd `$HOME`, `process_group(0)`, null stdin, drained stdout/stderr, and a 10 s timeout that kills and reaps the process group (including on cancellation).
+- **Token hygiene:** `Token` newtype with redacted `Debug`, no `Display` or `Clone`, and `zeroize` on drop. Must be one non-empty line of printable ASCII without whitespace. Never written to disk or logged.
+- **HTTP & retries:** non-streaming `POST` via ephemeral `NSURLSession` bridged to async Tokio via `tokio::sync::oneshot` (cancelling the task on drop), with 20 s request/resource timeouts inside a 30 s `tokio::time::timeout` budget. Token sent in both `Authorization: Bearer` and `x-api-key`. On `401`/`403`, re-run the helper once and retry once; on `429`/`529`/`5xx`, one retry with `tokio::time::sleep` backoff inside the deadline.
 - **Prompt & guardrails:** constant system prompt treating user text as data wrapped in `<text>` delimiters; 4000-character input cap (`TooLong`); `max_tokens = min(len / 2 + 256, 4096)`; `stop_reason == "max_tokens"` maps to `Truncated`; empty body maps to `Empty`; >30% word-level edit distance sets `large_rewrite = true`.
 
 ## Stack and footprint
 
-- Rust (edition 2024) with `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-application-services`, `objc2-core-foundation`, `block2`, `dispatch2`, `serde_json`, and `zeroize`.
+- Rust (edition 2024) with `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-application-services`, `objc2-core-foundation`, `block2`, `libc`, `tokio`, `serde_json`, and `zeroize`.
 - Packaged as an `LSUIElement` bundle (no Dock icon).
-- HTTP via `NSURLSession` to reuse system proxy and keychain trust without an async runtime.
+- HTTP via ephemeral `NSURLSession` bridged to Tokio via `tokio::sync::oneshot` to reuse system proxy and keychain trust while sharing the Tokio runtime already pulled in by NSH.
 - Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`.
 - Global hotkey via Carbon `RegisterEventHotKey` (`extern "C"`), running under the `NSApplication` / Carbon event loop.
 - Build, packaging, signing, and common dev tasks use a virtual Cargo workspace (`crates/slacker` for the app, `crates/multitool` for Rust build/bundle/sign/dev tooling) orchestrated through `mise` (`mise.toml`) rather than shell scripts (see [0005](decisions/0005-mise-and-cargo-build-tooling.md)).
@@ -76,4 +76,5 @@ See [0003](decisions/0003-nsurlsession-gateway.md) for the rationale.
 - [0004: Stay with Rust, and prefer NSH when more UI is needed](decisions/0004-rust-and-nsh-for-further-ui.md)
 - [0005: Avoid shell scripts; use mise and Cargo for build tooling](decisions/0005-mise-and-cargo-build-tooling.md)
 - [0006: Edit rich drafts with AX caret-keys, and show fallbacks in an NSH floating panel](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)
+- [0007: Run the NSURLSession gateway on Tokio instead of a blocking worker thread](decisions/0007-tokio-async-gateway.md)
 - [slack-composer.md](findings/slack-composer.md)

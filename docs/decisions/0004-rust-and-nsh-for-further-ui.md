@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-25
 - **Required by:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md)
-- **Related:** [0001](0001-plain-draft-write-only.md), [0005](0005-mise-and-cargo-build-tooling.md), [design.md](../design.md)
+- **Related:** [0001](0001-plain-draft-write-only.md), [0005](0005-mise-and-cargo-build-tooling.md), [0007](0007-tokio-async-gateway.md), [design.md](../design.md)
 
 ## Context
 
