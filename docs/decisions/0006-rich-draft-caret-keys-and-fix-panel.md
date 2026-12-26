@@ -2,6 +2,7 @@
 
 - **Date:** 2026-12-25
 - **Amends:** [0001](0001-plain-draft-write-only.md): rich-draft editing and fallback presentation
+- **Amended by:** [0009](0009-editor-hotkey-and-live-active-editor.md): expands overlay surface from fallback-only review to live underlines and per-issue suggestion popups
 - **Depends on:** [0004](0004-rust-and-nsh-for-further-ui.md)
 - **Related:** [0007](0007-tokio-async-gateway.md), [0008](0008-model-backend-abstraction.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md)
 

@@ -1,6 +1,7 @@
 # 0002: Use Carbon `RegisterEventHotKey` for the global hotkey
 
 - **Date:** 2026-10-31
+- **Amended by:** [0009](0009-editor-hotkey-and-live-active-editor.md): global hotkey opens the editor window instead of triggering an in-place check
 - **Related:** [design.md](../design.md), [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md)
 
 ## Context

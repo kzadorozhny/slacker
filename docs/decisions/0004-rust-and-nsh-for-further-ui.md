@@ -1,6 +1,7 @@
 # 0004: Stay with Rust, and prefer NSH when more UI is needed
 
 - **Date:** 2026-12-25
+- **Amended by:** [0009](0009-editor-hotkey-and-live-active-editor.md): commits to the editor window and live active-editor overlays
 - **Required by:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md)
 - **Related:** [0001](0001-plain-draft-write-only.md), [0005](0005-mise-and-cargo-build-tooling.md), [0007](0007-tokio-async-gateway.md), [design.md](../design.md)
 
