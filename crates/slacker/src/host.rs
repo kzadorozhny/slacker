@@ -57,6 +57,7 @@ pub(crate) fn run() {
     window.setContentView(Some(&app_view.view()));
 
     window.makeKeyAndOrderFront(None);
+    window.orderFrontRegardless();
     app.activate();
     app.run();
 
