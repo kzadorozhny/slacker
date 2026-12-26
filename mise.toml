@@ -62,6 +62,7 @@ experimental = true
 [tools]
 dprint = "0.67.2"
 "github:gastownhall/beads" = "1.4.2"
+nsh = "0.11.0"
 tombi = "1.12.6"
 
 [skills.rust-best-practices]
