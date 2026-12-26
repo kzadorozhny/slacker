@@ -23,7 +23,11 @@ the narrowest item. Never add `#![deny(warnings)]`.
 ## Conventions
 
 This is application code: prefer concrete types, `anyhow`-style errors and no speculative
-generality. Rust style follows the `beautiful-rust:rust-best-practices` skill.
+generality. Add a trait only when a second implementation, or a test in the same change, needs it.
+Rust style follows the `beautiful-rust:rust-best-practices` skill.
+
+When the current structure makes a change awkward, propose a preparatory refactor and wait for
+approval. It lands as its own `refactor:` commit. File a declined or out-of-scope refactor in Beads.
 
 ## Workflow
 
@@ -52,13 +56,6 @@ Run the `beautiful-rust:rust-review` skill on Rust source files as they are crea
 
 - **Why:** idiomatic Rust matters here; the review should be woven into the build.
 - **How:** after writing or editing `src/**/*.rs`, ground the review in `cargo clippy --all-targets --all-features -- -D warnings`, fix what it reports, then confirm `cargo build` and `cargo test` are still green.
-
-### Prefer the rust-coder workflow for code changes
-
-For non-trivial changes, use the `rust-coder` workflow rather than editing files ad hoc. In Claude Code this is `~/.claude/workflows/rust-coder.js`.
-
-- **Why:** it runs explore, plan, parallel worktree-isolated implement, clippy-grounded review, integrate, and adversarial verify with a bounded fix/re-verify loop.
-- **How:** invoke `Workflow({ name: 'rust-coder', args: { task: '…', paths: […] } })` (or the `rust-coder` skill) for a change that decomposes into 2+ largely independent units. A genuine one-file tweak can be a direct edit.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
 
