@@ -3,6 +3,7 @@
 mod bundle;
 mod cmd;
 mod logs;
+mod nsh;
 mod paths;
 mod plist;
 mod run;
@@ -42,6 +43,16 @@ enum Command {
     Logs {
         #[arg(long, value_name = "DURATION")]
         last: Option<String>,
+    },
+    /// Run Tier 2 off-screen macOS visual tests via NSH with piped output.
+    VisualTest {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Launch the interactive Storybook walkthrough via NSH with piped output.
+    Storybook {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -119,6 +130,8 @@ fn dispatch(command: Command) -> Result<(), String> {
             let mode = last.map_or(LogMode::Stream, LogMode::Last);
             logs::logs(&mode)
         }
+        Command::VisualTest { args } => nsh::visual_test(&args),
+        Command::Storybook { args } => nsh::storybook(&args),
     }
 }
 
@@ -254,6 +267,52 @@ mod tests {
         assert!(
             matches!(cli.command, Command::Logs { last: Some(d) } if d == "10m"),
             "expected --last 10m"
+        );
+    }
+
+    #[test]
+    fn parses_visual_test_and_storybook_args() {
+        let cli = Cli::try_parse_from(["slacker-build", "visual-test"])
+            .expect("default visual-test parses");
+        assert!(
+            matches!(cli.command, Command::VisualTest { args } if args.is_empty()),
+            "expected empty visual-test args"
+        );
+
+        let cli = Cli::try_parse_from([
+            "slacker-build",
+            "visual-test",
+            "--filter",
+            "settings",
+            "--reporter",
+            "json",
+        ])
+        .expect("visual-test with trailing flags parses");
+        assert!(
+            matches!(
+                cli.command,
+                Command::VisualTest { args }
+                if args == vec!["--filter", "settings", "--reporter", "json"]
+            ),
+            "expected forwarded visual-test flags"
+        );
+
+        let cli =
+            Cli::try_parse_from(["slacker-build", "storybook"]).expect("default storybook parses");
+        assert!(
+            matches!(cli.command, Command::Storybook { args } if args.is_empty()),
+            "expected empty storybook args"
+        );
+
+        let cli = Cli::try_parse_from(["slacker-build", "storybook", "--window-size", "800x600"])
+            .expect("storybook with trailing flags parses");
+        assert!(
+            matches!(
+                cli.command,
+                Command::Storybook { args }
+                if args == vec!["--window-size", "800x600"]
+            ),
+            "expected forwarded storybook flags"
         );
     }
 }
