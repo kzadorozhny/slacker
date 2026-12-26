@@ -33,6 +33,7 @@ Measured across two spikes in `examples/ax_spike.rs` (commits `702a0f1`, `505399
 | `AXReplaceRangeWithText` | **Failed** | Returns `NoValue` (`-25212`) for all three tested parameter shapes. |
 | `AXValue` splice using `AXSelectedTextRange` | **Broken past line 1** | `AXSelectedTextRange` diverges from `AXValue` after the first newline (and around emoji). |
 | Whole-`AXValue` write (plain draft, `U+2028`) | **Works (chosen for plain)** | Flash-free, no clipboard/keys, single `⌘Z`. Must read paragraphs from the AX tree (since `AXValue` hides blank lines), join with `U+2028` (plain `\n`/`\r` inserts an extra empty paragraph), poll the tree (~170 ms) before restoring the caret, then set caret in editor offsets (~105 ms to land). |
+| `caret-keys` (collapsed `AXSelectedTextMarkerRange` + `CGEvent` backspaces/Unicode) | **Works (chosen for rich)** | Demonstrated in `Automattic/harper#5308` (`CaretKeysTextHandler`): flash-free, clipboard-free, preserves inline formatting, `U+FFFC` emoji, mentions (via overlap guard), and `1x ⌘Z` undo on single-span edits. Multi-hunk LLM diffs still need live measurement in Slacker. |
 | `delta-edit` (`slack/texty` Quill Delta via `⌘A`/`⌘C`/`⌘V`) | **Works, but flashes** | Preserves mentions, emoji, links, formatting, code blocks, lists, quotes, and selections; single `⌘Z`. Ruled out by the no-visible-selection requirement (selects composer ~120 ms on copy + ~111 ms on paste). Leaves an extra trailing newline on block-ending drafts (trimmed on send). |
 | `patch-markers-paste` (walked `AXSelectedTextMarkerRange` + `⌘V`) | **Works, but flashes** | Preserves rich content without undocumented clipboard formats; single `⌘Z`. Ruled out by the no-visible-selection requirement. |
 | `AXPress` on `Edit > Copy` / `Paste` | **Frontmost only** | Works when Slack is frontmost; returns `Success` and does nothing in the background. |
@@ -54,11 +55,13 @@ Measured across two spikes in `examples/ax_spike.rs` (commits `702a0f1`, `505399
 - Non-BMP emoji in written plain text.
 - Plain-paragraph heuristic on wrapped lines, mention-only lines, and other `slackslug` types.
 - Whether `⌃⌥G` is swallowed by Carbon or also reaches Slack.
+- Multi-hunk `caret-keys` undo coalescing, timing across long drafts, and paragraph-boundary edits in Slack.
 - Slack with no window open, editing an existing message, or a thread reply.
 
 ## Related
 
 - [design.md](../design.md)
 - [0001: Write only to plain drafts, with no visible selection](../decisions/0001-plain-draft-write-only.md)
+- [0006: Edit rich drafts with AX caret-keys, and show fallbacks in an NSH floating panel](../decisions/0006-rich-draft-caret-keys-and-fix-panel.md)
 - [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md)
 - [2026-11-21-rich-text-spike.md](../history/2026-11-21-rich-text-spike.md)

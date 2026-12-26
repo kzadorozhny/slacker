@@ -4,7 +4,7 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
 
 ## Behavior
 
-- The status item and its menu are the only UI (unless rich-draft handling adds a small popover/panel to show a fix without applying it; see [0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
+- The status item and its menu are joined by a non-activating floating fix panel (piloting NSH `AppView` in a Slacker-owned `NSPanel`, per [0004](decisions/0004-rust-and-nsh-for-further-ui.md) and [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)) used for fallback and review cases.
 - Every app is off by default; you opt in per app from the menu.
 - Each check is one LLM call that you trigger yourself.
 - Gateway address and credentials come from your existing user-level Claude Code settings, so Slacker has nothing of its own to configure.
@@ -20,14 +20,15 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
    - An empty composer reads `"\n"` and is treated as empty.
    - A draft is considered **plain** only when every paragraph is an `AXGroup` holding a single `AXStaticText` (with no quote level or block class) or an `AXEmptyGroup` (blank line).
    - **Plain draft:** paragraphs are read from the tree (preserving blank lines, which `AXValue` hides) and sent to the worker thread.
-   - **Rich draft:** *open P0 decision* — do not overwrite with `AXValue` (which flattens mentions, emoji, links, and formatting). Recommended option: show the fix in Slacker's UI without applying it.
+   - **Rich draft (per [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)):** do not overwrite with `AXValue` (which flattens mentions, emoji, links, and formatting). Apply minimal localized diff hunks in place via AX text-marker collapsed caret + `CGEvent` backspaces and Unicode text (`caret-keys`), guarding mention nodes and embedded objects (`U+FFFC`); route blocked or failed edits to the non-activating floating fix panel.
    - **Partial selection:** open case for the whole-value write path.
 6. **LLM call:** runs on a worker thread that receives only the text, bounded by a 30 s total budget. A second keypress while a check is in flight is ignored.
-7. **Writing back (plain draft, per [0001](decisions/0001-plain-draft-write-only.md)):**
+7. **Writing back (plain draft per [0001](decisions/0001-plain-draft-write-only.md), rich draft per [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)):**
    - AX elements stay on the main thread.
-   - Before writing, Slacker checks that the target app is frontmost (waiting if needed) and re-reads the text to confirm nothing changed mid-flight; on a mismatch it uses the pasteboard fallback and flashes the status icon.
-   - If the response is empty, truncated, or identical to the input, Slacker writes nothing. If `large_rewrite` is true (>30% word-level edit distance), Slacker routes the result to the pasteboard instead of overwriting the field.
-   - Otherwise, Slacker writes the corrected paragraphs through `AXValue` joined with `U+2028` (line separator, avoiding the extra empty paragraph Slack inserts for `\n`), polls the AX tree until the new paragraphs settle (~170 ms), and restores the caret in editor offsets (~105 ms). One `⌘Z` restores the original draft, with no visible selection flash.
+   - Before writing, Slacker checks that the target app is frontmost (waiting if needed) and re-reads the text to confirm nothing changed mid-flight; on a mismatch it routes the result to the non-activating floating fix panel (with explicit Copy / Dismiss) instead of overwriting the field or clipboard.
+   - If the response is empty, truncated, or identical to the input, Slacker writes nothing. If `large_rewrite` is true (>30% word-level edit distance), Slacker routes the result to the non-activating floating fix panel instead of overwriting the field or clipboard.
+   - For **plain drafts**, Slacker writes the corrected paragraphs through `AXValue` joined with `U+2028` (line separator, avoiding the extra empty paragraph Slack inserts for `\n`), polls the AX tree until the new paragraphs settle (~170 ms), and restores the caret in editor offsets (~105 ms). One `⌘Z` restores the original draft, with no visible selection flash.
+   - For **rich drafts** in Slack and marker-capable Chromium/Electron editors, Slacker diffs the result into localized hunks and applies each safe hunk via `caret-keys` (collapsed `AXSelectedTextMarkerRange` + `CGEvent` backspaces and Unicode text), preserving formatting, `U+FFFC` emoji, and mentions with no visible selection flash; blocked or failed edits route to the non-activating floating fix panel.
 
 ## Menu
 
@@ -64,8 +65,7 @@ See [0003](decisions/0003-nsurlsession-gateway.md) for the rationale.
 
 ## Open questions
 
-- **Rich-draft behavior (P0 decision, `slacker-0h5`):** show fix in Slacker's UI (recommended) vs `delta-edit` with visible selection flash vs skip with warning. See [0001](decisions/0001-plain-draft-write-only.md) and [0004](decisions/0004-rust-and-nsh-for-further-ui.md).
-- **Remaining composer probes (`slacker-ufn`):** background whole-value write retest, partial selections with whole-value write, leading/trailing/doubled blank lines, non-BMP emoji, and `⌃⌥G` passthrough check. See [slack-composer.md](findings/slack-composer.md).
+- **Remaining composer probes (`slacker-ufn`):** background whole-value write retest, partial selections with whole-value write, leading/trailing/doubled blank lines, non-BMP emoji, `⌃⌥G` passthrough check, and multi-hunk `caret-keys` undo coalescing and timing in Slack. See [slack-composer.md](findings/slack-composer.md).
 - **Hotkey conflicts:** `RegisterEventHotKey` returns status `0` even for system-assigned shortcuts like `⌘Space`, so `Hotkey unavailable` only catches registration failures.
 
 ## Related
@@ -75,4 +75,5 @@ See [0003](decisions/0003-nsurlsession-gateway.md) for the rationale.
 - [0003: Use NSURLSession and Claude Code's user-level credentials](decisions/0003-nsurlsession-gateway.md)
 - [0004: Stay with Rust, and prefer NSH when more UI is needed](decisions/0004-rust-and-nsh-for-further-ui.md)
 - [0005: Avoid shell scripts; use mise and Cargo for build tooling](decisions/0005-mise-and-cargo-build-tooling.md)
+- [0006: Edit rich drafts with AX caret-keys, and show fallbacks in an NSH floating panel](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)
 - [slack-composer.md](findings/slack-composer.md)
