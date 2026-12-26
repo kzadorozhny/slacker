@@ -14,6 +14,7 @@ publish = false
 block2 = { version = "0.6", default-features = false }
 clap = "4"
 duct = "1"
+foundation-models = { version = "0.12", features = ["macos_26_0", "async"] }
 libc = "0.2"
 nsh-base = { version = "0.11", default-features = false }
 nsh-core = "0.11"
@@ -29,6 +30,12 @@ objc2-foundation = { version = "0.3", default-features = false }
 serde_json = "1"
 tokio = { version = "1", default-features = false }
 zeroize = "1"
+
+[patch.crates-io]
+# Vendor foundation-models 0.12.4 solely to pass `--build-system native` in
+# build.rs; Swift 6.4.2 CLT's default `swiftbuild` fails with
+# "Unknown error parsing property list" without full Xcode.
+foundation-models = { path = "vendor/foundation-models" }
 
 # Lint set from the beautiful-rust drop-in (lints/lints.toml), minus the [lib]-only lints
 # (missing_docs, missing_*_doc, exhaustive_enums, print_stdout, print_stderr).

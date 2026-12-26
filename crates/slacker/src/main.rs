@@ -1,5 +1,13 @@
 //! Slacker: a macOS menu bar app that fixes typos and grammar in other apps' text fields.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired up by the model backend abstraction (slacker-ain)"
+    )
+)]
+mod apple_intelligence;
 mod ax;
 #[cfg_attr(
     not(test),
