@@ -4,11 +4,19 @@
     not(test),
     expect(
         dead_code,
-        reason = "wired up by the model backend abstraction (slacker-ain)"
+        reason = "wired into hotkey flow and Settings in slacker-y9x / slacker-fgz"
     )
 )]
 mod apple_intelligence;
 mod ax;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into hotkey flow and Settings in slacker-y9x / slacker-fgz"
+    )
+)]
+mod backend;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "wired into hotkey flow in slacker-y9x")

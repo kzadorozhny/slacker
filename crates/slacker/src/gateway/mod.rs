@@ -15,9 +15,9 @@ use tokio::sync::Mutex;
 use self::client::{HttpClient, PendingPost};
 pub(crate) use self::error::GatewayError;
 use self::helper::{HELPER_TIMEOUT, run_helper, run_helper_with_home};
-pub(crate) use self::prompt::Correction;
 use self::settings::{CredentialSource, SettingsStore};
 use self::token::Token;
+use crate::backend::Correction;
 
 /// End-to-end budget for a single [`Gateway::fix`] call (including helper runs and retries).
 pub(crate) const TOTAL_BUDGET: Duration = Duration::from_secs(30);

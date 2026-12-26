@@ -1,13 +1,13 @@
 # Slacker Design
 
-Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in text you are writing in other apps, primarily Slack replies. It sends the text to an LLM through the gateway Claude Code already uses and writes the corrected text back.
+Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in text you are writing in other apps, primarily Slack replies. It sends the text through a shared async model backend (defaulting to the gateway Claude Code already uses, with optional on-device Apple Intelligence on macOS 26+ per [0008](decisions/0008-model-backend-abstraction.md)) and writes the corrected text back.
 
 ## Behavior
 
 - The status item and its menu are joined by a non-activating floating fix panel (piloting NSH `AppView` in a Slacker-owned `NSPanel`, per [0004](decisions/0004-rust-and-nsh-for-further-ui.md) and [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)) used for fallback and review cases.
 - Every app is off by default; you opt in per app from the menu.
 - Each check is one LLM call that you trigger yourself.
-- Gateway address and credentials come from your existing user-level Claude Code settings, so Slacker has nothing of its own to configure.
+- Gateway address and credentials come from your existing user-level Claude Code settings, so Slacker has no credentials or config file of its own to manage; on macOS 26+, Apple Intelligence provides an optional on-device alternative (per [0008](decisions/0008-model-backend-abstraction.md)).
 
 ## How a check works
 
@@ -22,7 +22,7 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
    - **Plain draft:** paragraphs are read from the tree (preserving blank lines, which `AXValue` hides) and sent to the worker thread.
    - **Rich draft (per [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)):** do not overwrite with `AXValue` (which flattens mentions, emoji, links, and formatting). Apply minimal localized diff hunks in place via AX text-marker collapsed caret + `CGEvent` backspaces and Unicode text (`caret-keys`), guarding mention nodes and embedded objects (`U+FFFC`); route blocked or failed edits to the non-activating floating fix panel.
    - **Partial selection:** open case for the whole-value write path.
-6. **LLM call:** runs as an async Tokio task that receives only the text, bounded by a 30 s `tokio::time::timeout` budget (per [0007](decisions/0007-tokio-async-gateway.md)). A second keypress while a check is in flight is ignored.
+6. **LLM call:** runs through `FixBackend::fix` as an async Tokio task that receives only the text, bounded by a 30 s `tokio::time::timeout` budget (per [0007](decisions/0007-tokio-async-gateway.md) and [0008](decisions/0008-model-backend-abstraction.md)). When Apple Intelligence is selected, Slacker calls `prewarm()` on activation/switch so the first check is responsive. A second keypress while a check is in flight is ignored.
 7. **Writing back (plain draft per [0001](decisions/0001-plain-draft-write-only.md), rich draft per [0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)):**
    - AX elements stay on the main thread.
    - Before writing, Slacker checks that the target app is frontmost (waiting if needed) and re-reads the text to confirm nothing changed mid-flight; on a mismatch it routes the result to the non-activating floating fix panel (with explicit Copy / Dismiss) instead of overwriting the field or clipboard.
@@ -33,16 +33,19 @@ Slacker is a macOS menu bar app (Rust, `objc2`) that fixes typos and grammar in 
 ## Menu
 
 - **State line:** `Ready`, `Accessibility permission needed`, `Gateway not configured`, `Preparing` (while an Electron app's text fields come up), `Hotkey unavailable` (when `RegisterEventHotKey` fails), or a waiting state if a check outlives focus.
-- **Last-failure line:** short label from `GatewayError::label()` when the most recent check failed.
+- **Last-failure line:** short label from `FixError::label()` when the most recent check failed.
 - Slacker re-checks Accessibility trust whenever the menu opens, so granting permission needs no restart.
 - **"Enable for `<frontmost app>`":** toggles the app you were just using (clicking a status item does not change the frontmost app).
 - **Apps submenu:** running apps with checkmarks, plus any enabled app that is not running.
 - **Quit:** last item.
 - Enabled bundle IDs are stored in `NSUserDefaults`.
 
-## LLM gateway and token refresh
+## Model backends, LLM gateway, and token refresh
 
-See [0003](decisions/0003-nsurlsession-gateway.md) and [0007](decisions/0007-tokio-async-gateway.md) for the rationale.
+See [0003](decisions/0003-nsurlsession-gateway.md), [0007](decisions/0007-tokio-async-gateway.md), and [0008](decisions/0008-model-backend-abstraction.md) for the rationale.
+
+- **Backend abstraction (`FixBackend`):** closed enum dispatching between `Gateway` (default) and `AppleIntelligence` (macOS 26+ `FoundationModels` with `permissiveContentTransformations` guardrails, paragraph-aware chunking up to `2,500` chars, live availability check, and best-effort `prewarm()` on activation/switch). Both return `Correction { text, large_rewrite }` and `FixError` (with `label()` for the menu bar).
+- **Shared prompt & guardrails:** both backends share the same copy-editing rules (fix only typos, spelling mistakes, and grammar errors; preserve meaning, tone, names, numbers, links, formatting, line breaks, and punctuation style; treat user text strictly as data; no preamble, quotes, or explanation). Input is rejected before dispatch if empty/whitespace (`EmptyInput`), empty output maps to `Empty`, `Correction::is_unchanged` identifies no-op responses, and >30% word-level Levenshtein edit distance sets `large_rewrite = true`. The gateway prompt additionally references `<text>` delimiters; the gateway enforces a 4000-character input cap (`TooLong`), `max_tokens = min(len / 2 + 256, 4096)`, and `stop_reason == "max_tokens"` (`Truncated`).
 
 - **Settings:** read user-level `~/.claude/settings.json` (ignoring project-level and managed settings). Stat `mtime` on every check and re-parse if changed.
   - Endpoint: `{env.ANTHROPIC_BASE_URL}/v1/messages`.
@@ -52,7 +55,6 @@ See [0003](decisions/0003-nsurlsession-gateway.md) and [0007](decisions/0007-tok
 - **Helper execution:** run on the first check (never at startup) via `tokio::process::Command` invoking `/bin/sh -c` with an explicit `PATH` (`~/.local/bin` + `/etc/paths` + `/etc/paths.d/*`), `HOME` set, cwd `$HOME`, `process_group(0)`, null stdin, drained stdout/stderr, and a 10 s timeout that kills and reaps the process group (including on cancellation).
 - **Token hygiene:** `Token` newtype with redacted `Debug`, no `Display` or `Clone`, and `zeroize` on drop. Must be one non-empty line of printable ASCII without whitespace. Never written to disk or logged.
 - **HTTP & retries:** non-streaming `POST` via ephemeral `NSURLSession` bridged to async Tokio via `tokio::sync::oneshot` (cancelling the task on drop), with 20 s request/resource timeouts inside a 30 s `tokio::time::timeout` budget. Token sent in both `Authorization: Bearer` and `x-api-key`. On `401`/`403`, re-run the helper once and retry once; on `429`/`529`/`5xx`, one retry with `tokio::time::sleep` backoff inside the deadline.
-- **Prompt & guardrails:** constant system prompt treating user text as data wrapped in `<text>` delimiters; 4000-character input cap (`TooLong`); `max_tokens = min(len / 2 + 256, 4096)`; `stop_reason == "max_tokens"` maps to `Truncated`; empty body maps to `Empty`; >30% word-level edit distance sets `large_rewrite = true`.
 
 ## Stack and footprint
 
@@ -77,4 +79,5 @@ See [0003](decisions/0003-nsurlsession-gateway.md) and [0007](decisions/0007-tok
 - [0005: Avoid shell scripts; use mise and Cargo for build tooling](decisions/0005-mise-and-cargo-build-tooling.md)
 - [0006: Edit rich drafts with AX caret-keys, and show fallbacks in an NSH floating panel](decisions/0006-rich-draft-caret-keys-and-fix-panel.md)
 - [0007: Run the NSURLSession gateway on Tokio instead of a blocking worker thread](decisions/0007-tokio-async-gateway.md)
+- [0008: Abstract model backends behind a shared FixBackend enum](decisions/0008-model-backend-abstraction.md)
 - [slack-composer.md](findings/slack-composer.md)
