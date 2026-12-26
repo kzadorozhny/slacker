@@ -18,6 +18,11 @@ mod host;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod menu;
 mod panel;
+#[expect(
+    dead_code,
+    reason = "wired into fix panel and hotkey flow in slacker-y9x"
+)]
+mod pasteboard;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod prefs;
 mod ui;
