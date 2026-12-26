@@ -9,6 +9,7 @@
 )]
 
 mod activation;
+mod caret_keys;
 mod draft;
 mod element;
 mod error;
@@ -18,6 +19,12 @@ mod workspace;
 mod writer;
 
 pub(crate) use activation::{ActivationState, AppActivation, AppInstance};
+pub(crate) use caret_keys::{
+    AlignedText, CaretKeysConfig, CaretKeysHunk, CaretKeysOutcome, RichDraftSnapshot,
+    RichFallbackReason, adjust_caret_offset, align_text_to_marker, capture_rich_snapshot,
+    collect_placeholder_ranges, plan_caret_keys_hunks, read_marker_text, trim_hunk, utf16_chunks,
+    verify_snapshot_freshness, write_rich_draft,
+};
 pub(crate) use draft::{
     ParagraphChild, ParagraphNode, TextEdit, classify_plain_paragraphs, compute_restored_caret,
     editor_offset, equal_utf16, first_utf16_diff, is_empty_composer, is_empty_draft, joined_offset,
