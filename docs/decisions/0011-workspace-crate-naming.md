@@ -21,12 +21,12 @@ For `slacker-38i`, adopt **"short folders, `slacker-`-prefixed packages"** acros
 - **Folder paths under `crates/`** are short, lowercase, unprefixed nouns describing the layer or subsystem.
 - **`Cargo.toml` package names** are `slacker-<folder>`, except the main app binary (`crates/app` -> `name = "slacker"`).
 
-| Folder Path | `Cargo.toml` `name` | Rust import path | Role |
-| --- | --- | --- | --- |
-| `crates/app` | `slacker` | *(binary)* | App shell, host wiring, menu, prefs, hotkey |
-| `crates/ui` | `slacker-ui` | `slacker_ui` | Pure UI components (no AppKit/AX/Swift deps) |
-| `crates/test` | `slacker-test` | `slacker_test` | Test harnesses and shared test fixtures (`dev-dependencies` only) |
-| `crates/build` | `slacker-build` | *(binary)* | Repo automation, bundling, signing, launch, and verification CLI (renamed from `crates/multitool`) |
+| Folder Path    | `Cargo.toml` `name` | Rust import path | Role                                                                                               |
+| -------------- | ------------------- | ---------------- | -------------------------------------------------------------------------------------------------- |
+| `crates/app`   | `slacker`           | _(binary)_       | App shell, host wiring, menu, prefs, hotkey                                                        |
+| `crates/ui`    | `slacker-ui`        | `slacker_ui`     | Pure UI components (no AppKit/AX/Swift deps)                                                       |
+| `crates/test`  | `slacker-test`      | `slacker_test`   | Test harnesses and shared test fixtures (`dev-dependencies` only)                                  |
+| `crates/build` | `slacker-build`     | _(binary)_       | Repo automation, bundling, signing, launch, and verification CLI (renamed from `crates/multitool`) |
 
 Future subsystem crates (`crates/ax` -> `slacker-ax`, `crates/llm` -> `slacker-llm`, `crates/core` -> `slacker-core`) are added only when justified by a real dependency seam, heavy/FFI build isolation, or a second consumer.
 

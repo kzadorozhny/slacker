@@ -13,30 +13,30 @@ Measured across two spikes in `examples/ax_spike.rs` (commits `702a0f1`, `505399
 
 `AXRTFForRange` returns `NoValue` (`-25212`), and `AXStyleRangeForIndex` returns a single run for the entire text. The AX tree (`AXChildren`) is the reliable flash-free detector:
 
-| Content | Tree marker |
-|---|---|
+| Content                           | Tree marker                                                                            |
+| --------------------------------- | -------------------------------------------------------------------------------------- |
 | Bold, italic, inline code, strike | `AXStrongStyleGroup`, `AXEmphasisStyleGroup`, `AXCodeStyleGroup`, `AXDeleteStyleGroup` |
-| Labelled link | `AXLink` with `AXURL` |
-| Emoji | `AXImage`, class `emoji` |
-| Bullet list | `AXList` (`AXContentList`) |
-| Quote | `AXBlockQuoteLevel > 0` |
-| Code block | `AXDOMClassList` contains `ql-code-block` |
-| Mention / auto-linked URL | No dedicated role; splits the paragraph into multiple `AXStaticText` nodes |
+| Labelled link                     | `AXLink` with `AXURL`                                                                  |
+| Emoji                             | `AXImage`, class `emoji`                                                               |
+| Bullet list                       | `AXList` (`AXContentList`)                                                             |
+| Quote                             | `AXBlockQuoteLevel > 0`                                                                |
+| Code block                        | `AXDOMClassList` contains `ql-code-block`                                              |
+| Mention / auto-linked URL         | No dedicated role; splits the paragraph into multiple `AXStaticText` nodes             |
 
 **Plain-draft heuristic (fitted to 4 drafts):** every paragraph is an `AXGroup` holding exactly one `AXStaticText` (with `AXBlockQuoteLevel == 0` and no block class), or an `AXEmptyGroup` (blank line). Verified to refuse a draft with one bold word without touching the composer.
 
 ## Write methods tested
 
-| Method | Result | Notes |
-|---|---|---|
-| `AXSelectedText` write (range or marker) | **Ignored** | Returns `Success`; `AXValue` and visible field unchanged even after waiting >1 s for selection to settle. |
-| `AXReplaceRangeWithText` | **Failed** | Returns `NoValue` (`-25212`) for all three tested parameter shapes. |
-| `AXValue` splice using `AXSelectedTextRange` | **Broken past line 1** | `AXSelectedTextRange` diverges from `AXValue` after the first newline (and around emoji). |
-| Whole-`AXValue` write (plain draft, `U+2028`) | **Works (chosen for plain)** | Flash-free, no clipboard/keys, single `⌘Z`. Must read paragraphs from the AX tree (since `AXValue` hides blank lines), join with `U+2028` (plain `\n`/`\r` inserts an extra empty paragraph), poll the tree (~170 ms) before restoring the caret, then set caret in editor offsets (~105 ms to land). |
-| `caret-keys` (collapsed `AXSelectedTextMarkerRange` + `CGEvent` backspaces/Unicode) | **Works (chosen for rich)** | Demonstrated in `Automattic/harper#5308` (`CaretKeysTextHandler`): flash-free, clipboard-free, preserves inline formatting, `U+FFFC` emoji, mentions (via overlap guard), and `1x ⌘Z` undo on single-span edits. Multi-hunk LLM diffs still need live measurement in Slacker. |
-| `delta-edit` (`slack/texty` Quill Delta via `⌘A`/`⌘C`/`⌘V`) | **Works, but flashes** | Preserves mentions, emoji, links, formatting, code blocks, lists, quotes, and selections; single `⌘Z`. Ruled out by the no-visible-selection requirement (selects composer ~120 ms on copy + ~111 ms on paste). Leaves an extra trailing newline on block-ending drafts (trimmed on send). |
-| `patch-markers-paste` (walked `AXSelectedTextMarkerRange` + `⌘V`) | **Works, but flashes** | Preserves rich content without undocumented clipboard formats; single `⌘Z`. Ruled out by the no-visible-selection requirement. |
-| `AXPress` on `Edit > Copy` / `Paste` | **Frontmost only** | Works when Slack is frontmost; returns `Success` and does nothing in the background. |
+| Method                                                                              | Result                       | Notes                                                                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AXSelectedText` write (range or marker)                                            | **Ignored**                  | Returns `Success`; `AXValue` and visible field unchanged even after waiting >1 s for selection to settle.                                                                                                                                                                                             |
+| `AXReplaceRangeWithText`                                                            | **Failed**                   | Returns `NoValue` (`-25212`) for all three tested parameter shapes.                                                                                                                                                                                                                                   |
+| `AXValue` splice using `AXSelectedTextRange`                                        | **Broken past line 1**       | `AXSelectedTextRange` diverges from `AXValue` after the first newline (and around emoji).                                                                                                                                                                                                             |
+| Whole-`AXValue` write (plain draft, `U+2028`)                                       | **Works (chosen for plain)** | Flash-free, no clipboard/keys, single `⌘Z`. Must read paragraphs from the AX tree (since `AXValue` hides blank lines), join with `U+2028` (plain `\n`/`\r` inserts an extra empty paragraph), poll the tree (~170 ms) before restoring the caret, then set caret in editor offsets (~105 ms to land). |
+| `caret-keys` (collapsed `AXSelectedTextMarkerRange` + `CGEvent` backspaces/Unicode) | **Works (chosen for rich)**  | Demonstrated in `Automattic/harper#5308` (`CaretKeysTextHandler`): flash-free, clipboard-free, preserves inline formatting, `U+FFFC` emoji, mentions (via overlap guard), and `1x ⌘Z` undo on single-span edits. Multi-hunk LLM diffs still need live measurement in Slacker.                         |
+| `delta-edit` (`slack/texty` Quill Delta via `⌘A`/`⌘C`/`⌘V`)                         | **Works, but flashes**       | Preserves mentions, emoji, links, formatting, code blocks, lists, quotes, and selections; single `⌘Z`. Ruled out by the no-visible-selection requirement (selects composer ~120 ms on copy + ~111 ms on paste). Leaves an extra trailing newline on block-ending drafts (trimmed on send).            |
+| `patch-markers-paste` (walked `AXSelectedTextMarkerRange` + `⌘V`)                   | **Works, but flashes**       | Preserves rich content without undocumented clipboard formats; single `⌘Z`. Ruled out by the no-visible-selection requirement.                                                                                                                                                                        |
+| `AXPress` on `Edit > Copy` / `Paste`                                                | **Frontmost only**           | Works when Slack is frontmost; returns `Success` and does nothing in the background.                                                                                                                                                                                                                  |
 
 ## Chromium `AXSelectedTextMarkerRange` notes
 

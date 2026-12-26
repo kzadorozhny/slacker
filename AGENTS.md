@@ -4,44 +4,33 @@ macOS menu bar app (Rust, objc2) that fixes typos and grammar in other apps' tex
 
 ## Checks
 
-Tasks and project tools (such as `bd`) are defined in `mise.toml` and run through `mise`. The Rust
-toolchain itself comes from `rust-toolchain.toml` (rustup).
+Tasks and project tools (such as `bd`) are defined in `mise.toml` and run through `mise`. The Rust toolchain itself comes from `rust-toolchain.toml` (rustup).
 
 Run all of these before handing back code.
 
 ```bash
-mise run fmt
-mise run check   # fmt-check, lint (clippy -D warnings) and test
+mise run fmt     # rustfmt, tombi (TOML), and dprint (other project files)
+mise run check   # fmt --check, lint (clippy -D warnings) and test
 ```
 
 Other tasks: `mise run lint`, `mise run test`, `mise run build`. Run `mise tasks` to list them.
 
-Lints are configured once in `[lints]` in `Cargo.toml` and `clippy.toml`. Fix a lint rather than
-silencing it; when a lint is wrong for one item, use `#[expect(clippy::name, reason = "...")]` on
-the narrowest item. Never add `#![deny(warnings)]`.
+Lints are configured once in `[lints]` in `Cargo.toml` and `clippy.toml`. Fix a lint rather than silencing it; when a lint is wrong for one item, use `#[expect(clippy::name, reason = "...")]` on the narrowest item. Never add `#![deny(warnings)]`.
 
 ## Conventions
 
-This is application code: prefer concrete types, `anyhow`-style errors and no speculative
-generality. Add a trait only when a second implementation, or a test in the same change, needs it.
-Rust style follows the `beautiful-rust:rust-best-practices` skill.
+This is application code: prefer concrete types, `anyhow`-style errors and no speculative generality. Add a trait only when a second implementation, or a test in the same change, needs it. Rust style follows the `beautiful-rust:rust-best-practices` skill.
 
-When the current structure makes a change awkward, propose a preparatory refactor and wait for
-approval. It lands as its own `refactor:` commit. File a declined or out-of-scope refactor in Beads.
+When the current structure makes a change awkward, propose a preparatory refactor and wait for approval. It lands as its own `refactor:` commit. File a declined or out-of-scope refactor in Beads.
 
 ### Workspace layout
 
 Follow the workspace crate naming convention:
 
-- Folder paths under `crates/` are short, lowercase, unprefixed nouns (`crates/app`, `crates/ui`,
-  `crates/test`, `crates/build`; future `crates/ax`, `crates/llm`, `crates/core` only when
-  justified).
+- Folder paths under `crates/` are short, lowercase, unprefixed nouns (`crates/app`, `crates/ui`, `crates/test`, `crates/build`; future `crates/ax`, `crates/llm`, `crates/core` only when justified).
 - `Cargo.toml` package names are `slacker-<folder>`, except `crates/app` (`name = "slacker"`).
-- Only `crates/app` (`slacker`) and `crates/build` (`slacker-build`) are runnable binaries; library
-  crates never depend on `crates/app`; `crates/test` (`slacker-test`) is `[dev-dependencies]` only.
-- Register every crate explicitly in root `Cargo.toml` `[workspace].members` (and library crates in
-  `[workspace.dependencies]`), keeping `default-members = ["crates/app"]`, and always reference
-  crates by package name (`cargo -p slacker-...`).
+- Only `crates/app` (`slacker`) and `crates/build` (`slacker-build`) are runnable binaries; library crates never depend on `crates/app`; `crates/test` (`slacker-test`) is `[dev-dependencies]` only.
+- Register every crate explicitly in root `Cargo.toml` `[workspace].members` (and library crates in `[workspace.dependencies]`), keeping `default-members = ["crates/app"]`, and always reference crates by package name (`cargo -p slacker-...`).
 
 ## Workflow
 
@@ -71,7 +60,7 @@ Every time you create or modify Rust files (`crates/**/*.rs`), run the `beautifu
 - **Why:** `clippy` only catches mechanical lints; `beautiful-rust:rust-review` catches correctness edge cases, error-handling gaps, API/type smells, and idioms while the code is still fresh.
 - **How:**
   1. Read the `beautiful-rust:rust-review` skill and walk through its checklist on every created or modified `*.rs` file (correctness/soundness, error handling, API/type design, idioms, docs/tests).
-  2. Run `mise run fmt` and `mise run check` (`fmt-check`, `clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace`).
+  2. Run `mise run fmt` and `mise run check` (`fmt --check`, `clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace`).
   3. Fix all Must-fix and Should-fix findings (and re-run `mise run check`) before handing back.
   4. In the handoff summary, explicitly report the `rust-review` findings you fixed (or state that the review found none).
 

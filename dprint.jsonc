@@ -1,0 +1,20 @@
+{
+  "markdown": {
+    "textWrap": "never"
+  },
+  "excludes": [
+    "target",
+    "dist",
+    ".beads",
+    "vendor",
+    "**/.quiet",
+    "Cargo.lock",
+    "**/*.rs",
+    "**/*.toml"
+  ],
+  "plugins": [
+    "npm:@dprint/markdown@0.31.1",
+    "npm:@dprint/json@0.28.3",
+    "npm:dprint-plugin-yaml@0.6.0"
+  ]
+}

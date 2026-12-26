@@ -1,10 +1,6 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/app",
-    "crates/build",
-    "crates/ui",
-]
+members = ["crates/app", "crates/build", "crates/ui"]
 default-members = ["crates/app"]
 
 [workspace.package]
@@ -18,7 +14,7 @@ publish = false
 block2 = { version = "0.6", default-features = false }
 clap = "4"
 duct = "1"
-foundation-models = { version = "0.12", features = ["macos_26_0", "async"] }
+foundation-models = { version = "0.12", features = ["async", "macos_26_0"] }
 libc = "0.2"
 log = "0.4"
 nsh-base = { version = "0.11", default-features = false }
@@ -38,45 +34,30 @@ slacker-ui = { path = "crates/ui" }
 tokio = { version = "1", default-features = false }
 zeroize = "1"
 
-[patch.crates-io]
-# Vendor foundation-models 0.12.4 solely to pass `--build-system native` in
-# build.rs; Swift 6.4.2 CLT's default `swiftbuild` fails with
-# "Unknown error parsing property list" without full Xcode.
-foundation-models = { path = "vendor/foundation-models" }
-
-# Lint set from the beautiful-rust drop-in (lints/lints.toml), minus the [lib]-only lints
-# (missing_docs, missing_*_doc, exhaustive_enums, print_stdout, print_stderr).
-# Warnings become errors via `cargo clippy -- -D warnings`, never via `#![deny(warnings)]`.
-[workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
-missing_debug_implementations = "warn"   # every public type implements Debug
-unreachable_pub = "warn"                 # pub items that aren't actually exported
-rust_2018_idioms = { level = "warn", priority = -1 }
-
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
+expect_used = "allow"  # expect with a reason is the sanctioned form
+missing_assert_message = "warn"
+panic_in_result_fn = "warn"
 # Panics: return errors, and give every intentional panic a reason.
 unwrap_used = "warn"
-expect_used = "allow"                    # expect with a reason is the sanctioned form
-panic_in_result_fn = "warn"
-missing_assert_message = "warn"
 
 # Suppressions must explain themselves and expire when no longer needed.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 
+multiple_unsafe_ops_per_block = "warn"
 # Unsafe must be justified. The objc2 and Accessibility calls will need it.
 undocumented_unsafe_blocks = "warn"
-multiple_unsafe_ops_per_block = "warn"
 
+clone_on_ref_ptr = "warn"
 # API shape.
 fn_params_excessive_bools = "warn"
-struct_excessive_bools = "warn"
-clone_on_ref_ptr = "warn"
-redundant_clone = "warn"
 rc_buffer = "warn"
+redundant_clone = "warn"
+struct_excessive_bools = "warn"
 
 # Idioms.
 string_add = "warn"
@@ -91,15 +72,30 @@ as_conversions = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 
+enum_glob_use = "allow"
+module_inception = "allow"
 # Pedantic lints that are mostly noise, or that the skill disagrees with.
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
-module_inception = "allow"
-enum_glob_use = "allow"
+
+# Lint set from the beautiful-rust drop-in (lints/lints.toml), minus the [lib]-only lints
+# (missing_docs, missing_*_doc, exhaustive_enums, print_stdout, print_stderr).
+# Warnings become errors via `cargo clippy -- -D warnings`, never via `#![deny(warnings)]`.
+[workspace.lints.rust]
+missing_debug_implementations = "warn"  # every public type implements Debug
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"  # pub items that aren't actually exported
+unsafe_op_in_unsafe_fn = "warn"  # each unsafe op needs its own unsafe block
 
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
-panic = "abort"
 strip = true
+lto = true
+panic = "abort"
+codegen-units = 1
+
+[patch.crates-io]
+# Vendor foundation-models 0.12.4 solely to pass `--build-system native` in
+# build.rs; Swift 6.4.2 CLT's default `swiftbuild` fails with
+# "Unknown error parsing property list" without full Xcode.
+foundation-models = { path = "vendor/foundation-models" }

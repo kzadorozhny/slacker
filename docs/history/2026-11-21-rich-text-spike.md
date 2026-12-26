@@ -24,6 +24,7 @@ flowchart LR
 ## Code
 
 New subcommands in `examples/ax_spike.rs`, plus `objc2-core-graphics` and pasteboard features in `Cargo.toml`:
+
 - `structure`: dumps the composer AX tree and range/marker attributes.
 - `delta`: copies the composer, decodes the Chromium Pickle, and prints each `slack/texty` op.
 - `offsets`: selects every word of `AXValue` and compares with `AXSelectedText`.

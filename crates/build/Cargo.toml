@@ -1,9 +1,9 @@
 [package]
 name = "slacker-build"
-description = "Repository build, packaging, signing, launch, and log tooling for Slacker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+description = "Repository build, packaging, signing, launch, and log tooling for Slacker"
 license.workspace = true
 publish.workspace = true
 
