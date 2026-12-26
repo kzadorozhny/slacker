@@ -28,23 +28,32 @@ const DETAIL_EXTRA_HEIGHT: f64 = 20.0;
 /// Estimated line height of the body text in points.
 const BODY_LINE_HEIGHT: f64 = 19.0;
 
-/// Host-to-NSH event updating the displayed fallback/review payload.
+/// Host-to-NSH event updating the displayed suggestion or fallback/review payload.
 pub const FIX_PANEL_EVENT_SHOW: &str = "fix_panel.show";
-/// NSH-to-host post fired when the user presses Copy.
+/// NSH-to-host post fired when the user presses Apply in suggestion mode.
+pub const FIX_PANEL_POST_APPLY: &str = "fix_panel.apply";
+/// NSH-to-host post fired when the user presses Copy in fallback mode.
 pub const FIX_PANEL_POST_COPY: &str = "fix_panel.copy";
 /// NSH-to-host post fired when the user presses Dismiss.
 pub const FIX_PANEL_POST_DISMISS: &str = "fix_panel.dismiss";
 
-/// Estimates panel height in points from the suggested text and optional detail line.
-pub fn estimate_panel_height(suggested_text: &str, detail: Option<&str>) -> f64 {
-    let lines: usize = suggested_text
+/// Extra vertical height (labels and gap) inside the suggestion comparison body.
+const SUGGESTION_EXTRA_HEIGHT: f64 = 42.0;
+
+fn wrapped_line_count(value: &str) -> usize {
+    value
         .split('\n')
         .map(|line| {
             let chars = line.chars().count();
             chars.max(1).div_ceil(APPROX_CHARS_PER_LINE)
         })
         .sum::<usize>()
-        .max(1);
+        .max(1)
+}
+
+/// Estimates panel height in points from the suggested text and optional detail line.
+pub fn estimate_panel_height(suggested_text: &str, detail: Option<&str>) -> f64 {
+    let lines = wrapped_line_count(suggested_text);
     let lines_f = f64::from(u32::try_from(lines).unwrap_or(u32::MAX));
     let detail_height = if detail.is_some_and(|s| !s.is_empty()) {
         DETAIL_EXTRA_HEIGHT
@@ -55,13 +64,45 @@ pub fn estimate_panel_height(suggested_text: &str, detail: Option<&str>) -> f64 
     raw.clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
 }
 
+/// Estimates panel height in points for either a suggestion card or a fallback panel.
+pub fn estimate_payload_height(payload: &FixPanelPayload) -> f64 {
+    match payload {
+        FixPanelPayload::Fallback(content) => {
+            estimate_panel_height(&content.suggested_text, content.detail.as_deref())
+        }
+        FixPanelPayload::Suggestion(suggestion) => {
+            let orig_lines = wrapped_line_count(&suggestion.original);
+            let repl_lines = wrapped_line_count(&suggestion.replacement);
+            let lines_f = f64::from(u32::try_from(orig_lines + repl_lines).unwrap_or(u32::MAX));
+            let explanation_extra = wrapped_line_count(&suggestion.explanation).saturating_sub(1);
+            let explanation_f = f64::from(u32::try_from(explanation_extra).unwrap_or(u32::MAX));
+            let detail_height = if suggestion.detail.as_deref().is_some_and(|s| !s.is_empty()) {
+                DETAIL_EXTRA_HEIGHT
+            } else {
+                0.0
+            };
+            let raw = BASE_CHROME_HEIGHT
+                + SUGGESTION_EXTRA_HEIGHT
+                + detail_height
+                + (lines_f + explanation_f) * BODY_LINE_HEIGHT;
+            raw.clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+        }
+    }
+}
+
 /// Builds least-privilege NSH host capabilities for [`FixPanelView`].
 ///
 /// # Panics
 ///
 /// Panics if the static capability grant JSON is rejected by `nsh_core`.
 pub fn fix_panel_capabilities() -> Capabilities {
-    let grants = json!({ "host": [FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS] });
+    let grants = json!({
+        "host": [
+            FIX_PANEL_POST_APPLY,
+            FIX_PANEL_POST_COPY,
+            FIX_PANEL_POST_DISMISS,
+        ]
+    });
     Capabilities::from_json(&grants)
         .expect("static fix-panel host capability grant JSON must be valid")
 }
@@ -223,17 +264,211 @@ impl FixPanelContent {
     }
 }
 
+/// Per-issue suggestion rendered when interacting with an active-editor underline (ADR 0009).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestionContent {
+    pub paragraph_index: usize,
+    pub span_index: usize,
+    pub start_utf16: usize,
+    pub end_utf16: usize,
+    pub original: String,
+    pub replacement: String,
+    pub explanation: String,
+    pub detail: Option<String>,
+}
+
+impl SuggestionContent {
+    /// Builds a concise default explanation for a localized replacement, insertion, or deletion.
+    pub fn default_explanation(original: &str, replacement: &str) -> String {
+        if original.is_empty() {
+            format!("Insert \"{replacement}\".")
+        } else if replacement.is_empty() {
+            format!("Remove \"{original}\".")
+        } else {
+            format!("Replace \"{original}\" with \"{replacement}\".")
+        }
+    }
+
+    /// Encodes this suggestion payload for the NSH host channel.
+    pub fn to_json(&self) -> JsonValue {
+        json!({
+            "kind": "suggestion",
+            "paragraph_index": self.paragraph_index,
+            "span_index": self.span_index,
+            "start_utf16": self.start_utf16,
+            "end_utf16": self.end_utf16,
+            "original": self.original,
+            "replacement": self.replacement,
+            "explanation": self.explanation,
+            "detail": self.detail,
+        })
+    }
+
+    /// Decodes a suggestion payload received over the NSH host channel.
+    pub fn from_json(value: &JsonValue) -> Option<Self> {
+        let paragraph_index = value
+            .get("paragraph_index")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())?;
+        let span_index = value
+            .get("span_index")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())?;
+        let start_utf16 = value
+            .get("start_utf16")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())?;
+        let end_utf16 = value
+            .get("end_utf16")
+            .and_then(JsonValue::as_u64)
+            .and_then(|n| usize::try_from(n).ok())?;
+        if end_utf16 < start_utf16 {
+            return None;
+        }
+        let original = value
+            .get("original")
+            .and_then(JsonValue::as_str)?
+            .to_owned();
+        let replacement = value
+            .get("replacement")
+            .and_then(JsonValue::as_str)?
+            .to_owned();
+        let explanation = value
+            .get("explanation")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || Self::default_explanation(&original, &replacement),
+                ToOwned::to_owned,
+            );
+        let detail = value
+            .get("detail")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Some(Self {
+            paragraph_index,
+            span_index,
+            start_utf16,
+            end_utf16,
+            original,
+            replacement,
+            explanation,
+            detail,
+        })
+    }
+}
+
+/// Mode-tagged payload rendered by [`FixPanelView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixPanelPayload {
+    /// Per-issue suggestion card with Apply and Dismiss actions (ADR 0009).
+    Suggestion(SuggestionContent),
+    /// Fallback/review panel with Copy and Dismiss actions (ADR 0006).
+    Fallback(FixPanelContent),
+}
+
+impl Default for FixPanelPayload {
+    fn default() -> Self {
+        Self::Fallback(FixPanelContent::default())
+    }
+}
+
+impl FixPanelPayload {
+    /// Returns `true` when displaying a per-issue suggestion card.
+    pub const fn is_suggestion(&self) -> bool {
+        matches!(self, Self::Suggestion(_))
+    }
+
+    /// Short heading displayed at the top of the panel.
+    pub const fn title(&self) -> &'static str {
+        match self {
+            Self::Suggestion(_) => "Suggested fix",
+            Self::Fallback(content) => content.reason.title(),
+        }
+    }
+
+    /// Short status badge displayed next to the heading.
+    pub const fn badge(&self) -> &'static str {
+        match self {
+            Self::Suggestion(_) => "Suggestion",
+            Self::Fallback(content) => content.reason.badge(),
+        }
+    }
+
+    /// Primary explanation shown beneath the heading.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Suggestion(suggestion) => suggestion.explanation.clone(),
+            Self::Fallback(content) => content.reason.message(),
+        }
+    }
+
+    /// Optional secondary detail line.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Suggestion(suggestion) => suggestion.detail.as_deref(),
+            Self::Fallback(content) => content.detail.as_deref(),
+        }
+    }
+
+    /// Encodes this payload for the NSH host channel.
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Suggestion(suggestion) => suggestion.to_json(),
+            Self::Fallback(content) => content.to_json(),
+        }
+    }
+
+    /// Decodes either a `"kind": "suggestion"` payload or a legacy [`FixPanelContent`] payload.
+    pub fn from_json(value: &JsonValue) -> Option<Self> {
+        if value.get("kind").and_then(JsonValue::as_str) == Some("suggestion") {
+            return SuggestionContent::from_json(value).map(Self::Suggestion);
+        }
+        FixPanelContent::from_json(value).map(Self::Fallback)
+    }
+}
+
+fn suggestion_original_display(payload: &FixPanelPayload) -> String {
+    match payload {
+        FixPanelPayload::Suggestion(suggestion) if suggestion.original.is_empty() => {
+            String::from("(none)")
+        }
+        FixPanelPayload::Suggestion(suggestion) => suggestion.original.clone(),
+        FixPanelPayload::Fallback(_) => String::new(),
+    }
+}
+
+fn suggestion_replacement_display(payload: &FixPanelPayload) -> String {
+    match payload {
+        FixPanelPayload::Suggestion(suggestion) if suggestion.replacement.is_empty() => {
+            String::from("(delete)")
+        }
+        FixPanelPayload::Suggestion(suggestion) => suggestion.replacement.clone(),
+        FixPanelPayload::Fallback(_) => String::new(),
+    }
+}
+
+fn fallback_suggested_text(payload: &FixPanelPayload) -> String {
+    match payload {
+        FixPanelPayload::Fallback(content) => content.suggested_text.clone(),
+        FixPanelPayload::Suggestion(_) => String::new(),
+    }
+}
+
 /// Rust-only NSH component rendered inside the non-activating floating fix panel.
 #[component]
 pub fn FixPanelView() -> impl IntoElement {
-    let state = signal(FixPanelContent::default());
+    let state = signal(FixPanelPayload::default());
     let content_for_event = state;
     on_host_event(FIX_PANEL_EVENT_SHOW, move |payload| {
-        if let Some(next) = FixPanelContent::from_json(payload) {
+        if let Some(next) = FixPanelPayload::from_json(payload) {
             content_for_event.set(next);
         }
     });
 
+    let dismiss_state = state;
+    let apply_state = state;
     let copy_state = state;
     view()
         .test_id("fix-panel-root")
@@ -257,7 +492,7 @@ pub fn FixPanelView() -> impl IntoElement {
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    text(move || state.get().reason.title())
+                    text(move || state.get().title())
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().popover_foreground),
@@ -269,7 +504,7 @@ pub fn FixPanelView() -> impl IntoElement {
                         .px(px(8.0))
                         .py(px(2.0))
                         .child(
-                            text(move || state.get().reason.badge())
+                            text(move || state.get().badge())
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().secondary_foreground),
@@ -281,14 +516,14 @@ pub fn FixPanelView() -> impl IntoElement {
                 .accessibility_live_region(|| LiveRegion::Polite)
                 .gap(px(2.0))
                 .child(
-                    text(move || state.get().reason.message())
+                    text(move || state.get().message())
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(when(
-                    move || state.get().detail.is_some(),
+                    move || state.get().detail().is_some(),
                     move || {
-                        text(move || state.get().detail.unwrap_or_default())
+                        text(move || state.get().detail().unwrap_or_default().to_owned())
                             .text_size(px(11.0))
                             .text_color(move || theme().muted_foreground)
                     },
@@ -305,11 +540,61 @@ pub fn FixPanelView() -> impl IntoElement {
                 .bg(move || theme().muted)
                 .overflow_hidden()
                 .child(
-                    scroll().flex_1().p(px(10.0)).child(
-                        text(move || state.get().suggested_text)
-                            .text_size(px(13.0))
-                            .text_color(move || theme().foreground),
-                    ),
+                    scroll()
+                        .flex_1()
+                        .p(px(10.0))
+                        .child(when(
+                            move || state.get().is_suggestion(),
+                            move || {
+                                view()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .test_id("fix-panel-original")
+                                            .gap(px(2.0))
+                                            .child(
+                                                text("Original")
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    suggestion_original_display(&state.get())
+                                                })
+                                                .text_size(px(13.0))
+                                                .text_color(move || theme().foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .test_id("fix-panel-replacement")
+                                            .gap(px(2.0))
+                                            .child(
+                                                text("Suggested")
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    suggestion_replacement_display(&state.get())
+                                                })
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().foreground),
+                                            ),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || !state.get().is_suggestion(),
+                            move || {
+                                text(move || fallback_suggested_text(&state.get()))
+                                    .text_size(px(13.0))
+                                    .text_color(move || theme().foreground)
+                            },
+                        )),
                 ),
         )
         .child(
@@ -327,20 +612,52 @@ pub fn FixPanelView() -> impl IntoElement {
                 .child(panel_button(
                     "Dismiss",
                     "Dismiss",
-                    "Closes the fix panel without copying",
+                    "Closes the panel without making changes",
                     "fix-panel-dismiss",
                     ButtonVariant::Secondary,
-                    || host_post(FIX_PANEL_POST_DISMISS, JsonValue::Null),
-                ))
-                .child(panel_button(
-                    "Copy",
-                    "Copy suggested fix",
-                    "Copies the suggested text to the clipboard and closes the panel",
-                    "fix-panel-copy",
-                    ButtonVariant::Primary,
                     move || {
-                        let suggested = copy_state.get().suggested_text;
-                        host_post(FIX_PANEL_POST_COPY, json!({ "text": suggested }));
+                        let payload = match dismiss_state.get() {
+                            FixPanelPayload::Suggestion(suggestion) => suggestion.to_json(),
+                            FixPanelPayload::Fallback(_) => JsonValue::Null,
+                        };
+                        host_post(FIX_PANEL_POST_DISMISS, payload);
+                    },
+                ))
+                .child(when(
+                    move || state.get().is_suggestion(),
+                    move || {
+                        panel_button(
+                            "Apply",
+                            "Apply suggested fix",
+                            "Applies the suggested fix in place and closes the panel",
+                            "fix-panel-apply",
+                            ButtonVariant::Primary,
+                            move || {
+                                if let FixPanelPayload::Suggestion(suggestion) = apply_state.get() {
+                                    host_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
+                                }
+                            },
+                        )
+                    },
+                ))
+                .child(when(
+                    move || !state.get().is_suggestion(),
+                    move || {
+                        panel_button(
+                            "Copy",
+                            "Copy suggested fix",
+                            "Copies the suggested text to the clipboard and closes the panel",
+                            "fix-panel-copy",
+                            ButtonVariant::Primary,
+                            move || {
+                                if let FixPanelPayload::Fallback(content) = copy_state.get() {
+                                    host_post(
+                                        FIX_PANEL_POST_COPY,
+                                        json!({ "text": content.suggested_text }),
+                                    );
+                                }
+                            },
+                        )
                     },
                 )),
         )
@@ -406,7 +723,8 @@ fn panel_button(
 #[cfg(test)]
 mod tests {
     use super::{
-        FallbackReason, FixPanelContent, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, estimate_panel_height,
+        FallbackReason, FixPanelContent, FixPanelPayload, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT,
+        SuggestionContent, estimate_panel_height, estimate_payload_height,
     };
 
     #[test]
@@ -422,6 +740,90 @@ mod tests {
         assert!(
             (long - MAX_PANEL_HEIGHT).abs() < f64::EPSILON,
             "expected long text clamped to MAX_PANEL_HEIGHT, got {long}"
+        );
+
+        let short_suggestion = FixPanelPayload::Suggestion(SuggestionContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 3,
+            original: String::from("teh"),
+            replacement: String::from("the"),
+            explanation: SuggestionContent::default_explanation("teh", "the"),
+            detail: None,
+        });
+        let short_suggestion_h = estimate_payload_height(&short_suggestion);
+        assert!(
+            (MIN_PANEL_HEIGHT..=MAX_PANEL_HEIGHT).contains(&short_suggestion_h),
+            "expected short suggestion height within [{MIN_PANEL_HEIGHT}, {MAX_PANEL_HEIGHT}], got {short_suggestion_h}"
+        );
+        let long_suggestion = FixPanelPayload::Suggestion(SuggestionContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 1200,
+            original: "original word ".repeat(120),
+            replacement: "suggested word ".repeat(120),
+            explanation: String::from("Long rewrite suggestion."),
+            detail: Some(String::from("Multi-paragraph edit.")),
+        });
+        assert!(
+            (estimate_payload_height(&long_suggestion) - MAX_PANEL_HEIGHT).abs() < f64::EPSILON,
+            "expected long suggestion clamped to MAX_PANEL_HEIGHT"
+        );
+    }
+
+    #[test]
+    fn round_trips_suggestion_and_legacy_fallback_payloads() {
+        let suggestion = FixPanelPayload::Suggestion(SuggestionContent {
+            paragraph_index: 1,
+            span_index: 3,
+            start_utf16: 12,
+            end_utf16: 15,
+            original: String::from("teh"),
+            replacement: String::from("the"),
+            explanation: String::from("Spelling fix."),
+            detail: Some(String::from("Word in paragraph 2.")),
+        });
+        let encoded = suggestion.to_json();
+        assert_eq!(
+            FixPanelPayload::from_json(&encoded),
+            Some(suggestion),
+            "expected suggestion payload JSON round-trip"
+        );
+
+        let legacy = FixPanelContent {
+            reason: FallbackReason::StaleText,
+            suggested_text: String::from("Legacy payload text."),
+            detail: None,
+        };
+        assert_eq!(
+            FixPanelPayload::from_json(&legacy.to_json()),
+            Some(FixPanelPayload::Fallback(legacy)),
+            "expected legacy FixPanelContent JSON to decode as Fallback"
+        );
+
+        assert_eq!(
+            SuggestionContent::default_explanation("", "the"),
+            "Insert \"the\"."
+        );
+        assert_eq!(
+            SuggestionContent::default_explanation("very", ""),
+            "Remove \"very\"."
+        );
+        let invalid_range = serde_json::json!({
+            "kind": "suggestion",
+            "paragraph_index": 0,
+            "span_index": 0,
+            "start_utf16": 10,
+            "end_utf16": 5,
+            "original": "bad",
+            "replacement": "good",
+        });
+        assert_eq!(
+            FixPanelPayload::from_json(&invalid_range),
+            None,
+            "expected inverted UTF-16 span to be rejected"
         );
     }
 

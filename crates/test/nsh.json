@@ -1,0 +1,16 @@
+{
+  "name": "Slacker Visual Harness",
+  "id": "com.slacker.visual-harness",
+  "version": "0.1.0",
+  "rust": ".",
+  "root": "VisualHarness",
+  "capabilities": {
+    "windows": { "max": 1 },
+    "host": [
+      "fix_panel.apply",
+      "fix_panel.copy",
+      "fix_panel.dismiss",
+      "settings.section_changed"
+    ]
+  }
+}

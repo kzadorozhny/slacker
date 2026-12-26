@@ -36,8 +36,9 @@ use nsh_platform_macos::{
 };
 use serde_json::Value as JsonValue;
 use slacker_ui::{
-    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FixPanelContent,
-    FixPanelView, MIN_PANEL_HEIGHT, PANEL_WIDTH, estimate_panel_height, fix_panel_capabilities,
+    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
+    FixPanelContent, FixPanelPayload, FixPanelView, MIN_PANEL_HEIGHT, PANEL_WIDTH,
+    SuggestionContent, estimate_payload_height, fix_panel_capabilities,
 };
 
 /// Initial panel width in integer points (shared with [`AppOptions`]).
@@ -262,6 +263,27 @@ fn remove_monitors(monitors: [Option<Retained<AnyObject>>; 3]) {
     }
 }
 
+/// Target editor context bound to a visible suggestion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PopupTarget {
+    pub(crate) field_id: u64,
+    pub(crate) checked_text: String,
+}
+
+/// Returns `true` when a popup bound to `bound` must dismiss because focus moved
+/// to another field or app, or because the target field's text changed.
+pub(crate) fn should_dismiss_for_target_change(
+    bound: Option<&PopupTarget>,
+    live_field_id: Option<u64>,
+    live_text: Option<&str>,
+) -> bool {
+    let Some(bound) = bound else {
+        return false;
+    };
+    live_field_id != Some(bound.field_id) || live_text != Some(bound.checked_text.as_str())
+}
+
+type ApplyCallback = Rc<dyn Fn(&SuggestionContent)>;
 type CopyCallback = Rc<dyn Fn(&str)>;
 type DismissCallback = Rc<dyn Fn()>;
 
@@ -269,7 +291,9 @@ struct PanelState {
     panel: Retained<NonActivatingPanel>,
     app_view: Rc<AppView>,
     monitors: RefCell<EventMonitors>,
-    content: RefCell<Option<FixPanelContent>>,
+    payload: RefCell<Option<FixPanelPayload>>,
+    target: RefCell<Option<PopupTarget>>,
+    on_apply: RefCell<Option<ApplyCallback>>,
     on_copy: RefCell<Option<CopyCallback>>,
     on_dismiss: RefCell<Option<DismissCallback>>,
 }
@@ -278,6 +302,7 @@ impl PanelState {
     fn hide(&self) {
         let monitors = self.monitors.borrow_mut().take_all();
         remove_monitors(monitors);
+        *self.target.borrow_mut() = None;
         self.panel.orderOut(None);
     }
 
@@ -285,12 +310,22 @@ impl PanelState {
         is_point_inside(Rect::from_ns_rect(self.panel.frame()), x, y)
     }
 
+    fn handle_apply(&self, payload_suggestion: Option<SuggestionContent>) {
+        let suggestion = payload_suggestion.or_else(|| match self.payload.borrow().as_ref() {
+            Some(FixPanelPayload::Suggestion(current)) => Some(current.clone()),
+            _ => None,
+        });
+        self.hide();
+        if let (Some(suggestion), Some(cb)) = (suggestion, self.on_apply.borrow().clone()) {
+            cb(&suggestion);
+        }
+    }
+
     fn handle_copy(&self, text_override: Option<String>) {
-        let text = text_override.or_else(|| {
-            self.content
-                .borrow()
-                .as_ref()
-                .map(|c| c.suggested_text.clone())
+        let text = text_override.or_else(|| match self.payload.borrow().as_ref() {
+            Some(FixPanelPayload::Fallback(c)) => Some(c.suggested_text.clone()),
+            Some(FixPanelPayload::Suggestion(s)) => Some(s.replacement.clone()),
+            None => None,
         });
         let Some(text) = text else {
             self.hide();
@@ -435,6 +470,12 @@ impl FixPanel {
         );
         let id = NEXT_PANEL_ID.fetch_add(1, Ordering::Relaxed);
         let channel = app_view.host();
+        channel.handle(FIX_PANEL_POST_APPLY, move |call| {
+            let suggestion = SuggestionContent::from_json(call.data());
+            DispatchQueue::main().exec_async(move || {
+                with_panel_state(id, |state| state.handle_apply(suggestion));
+            });
+        });
         channel.handle(FIX_PANEL_POST_COPY, move |call| {
             let text_override = call
                 .data()
@@ -458,7 +499,9 @@ impl FixPanel {
             panel,
             app_view,
             monitors: RefCell::new(EventMonitors::default()),
-            content: RefCell::new(None),
+            payload: RefCell::new(None),
+            target: RefCell::new(None),
+            on_apply: RefCell::new(None),
             on_copy: RefCell::new(None),
             on_dismiss: RefCell::new(None),
         });
@@ -469,38 +512,106 @@ impl FixPanel {
         Self { id, mtm, state }
     }
 
+    /// Sets an optional callback run on the main thread after Apply hides the panel.
+    pub(crate) fn on_apply(&self, callback: impl Fn(&SuggestionContent) + 'static) {
+        *self.state.on_apply.borrow_mut() = Some(Rc::new(callback));
+    }
+
     /// Sets an optional callback run on the main thread after Copy copies text and hides the panel.
     pub(crate) fn on_copy(&self, callback: impl Fn(&str) + 'static) {
         *self.state.on_copy.borrow_mut() = Some(Rc::new(callback));
     }
 
-    /// Sets an optional callback run on the main thread after Dismiss, outside click, or Escape hides the panel.
+    /// Sets an optional callback run on the main thread after Dismiss, outside click, Escape,
+    /// or target text/focus change hides the panel.
     pub(crate) fn on_dismiss(&self, callback: impl Fn() + 'static) {
         *self.state.on_dismiss.borrow_mut() = Some(Rc::new(callback));
     }
 
-    /// Shows or updates the floating panel anchored near `anchor` (`AppKit` screen coordinates).
+    /// Shows or updates the floating panel in fallback mode anchored near `anchor`.
     ///
     /// Does not activate Slacker or steal key status from the target app.
     pub(crate) fn show(&self, anchor: Rect, content: FixPanelContent) {
-        let height = estimate_panel_height(&content.suggested_text, content.detail.as_deref());
+        self.show_payload_inner(anchor, FixPanelPayload::Fallback(content), None);
+    }
+
+    /// Shows or updates the floating panel in per-issue suggestion mode anchored near `anchor`.
+    pub(crate) fn show_suggestion(&self, anchor: Rect, suggestion: SuggestionContent) {
+        self.show_payload_inner(anchor, FixPanelPayload::Suggestion(suggestion), None);
+    }
+
+    /// Shows a per-issue suggestion card bound to `target` so subsequent text or focus
+    /// changes dismiss the popup automatically.
+    pub(crate) fn show_suggestion_for_target(
+        &self,
+        anchor: Rect,
+        suggestion: SuggestionContent,
+        target: PopupTarget,
+    ) {
+        self.show_payload_inner(
+            anchor,
+            FixPanelPayload::Suggestion(suggestion),
+            Some(target),
+        );
+    }
+
+    /// Shows or updates the floating panel with either a suggestion card or fallback payload.
+    pub(crate) fn show_payload(&self, anchor: Rect, payload: FixPanelPayload) {
+        self.show_payload_inner(anchor, payload, None);
+    }
+
+    fn show_payload_inner(
+        &self,
+        anchor: Rect,
+        payload: FixPanelPayload,
+        target: Option<PopupTarget>,
+    ) {
+        let height = estimate_payload_height(&payload);
         let screens = self.screen_visible_frames();
         let screen = select_screen_frame(anchor, &screens)
             .unwrap_or_else(|| Rect::new(0.0, 0.0, 1440.0, 900.0));
         let (frame, _placement) = position_panel(anchor, (PANEL_WIDTH, height), screen);
 
-        let payload = content.to_json();
-        *self.state.content.borrow_mut() = Some(content);
+        let json = payload.to_json();
+        *self.state.payload.borrow_mut() = Some(payload);
+        *self.state.target.borrow_mut() = target;
         // Best effort: the engine channel only rejects after shutdown or >256 queued events.
-        let _ = self
-            .state
-            .app_view
-            .host()
-            .send(FIX_PANEL_EVENT_SHOW, payload);
+        let _ = self.state.app_view.host().send(FIX_PANEL_EVENT_SHOW, json);
 
         self.state.panel.setFrame_display(frame.to_ns_rect(), true);
         self.state.panel.orderFrontRegardless();
         self.state.install_monitors();
+    }
+
+    /// Dismisses a target-bound popup immediately if the target field's text changed.
+    pub(crate) fn on_target_text_changed(&self, field_id: u64, live_text: &str) {
+        if !self.is_visible() {
+            return;
+        }
+        let should_dismiss = should_dismiss_for_target_change(
+            self.state.target.borrow().as_ref(),
+            Some(field_id),
+            Some(live_text),
+        );
+        if should_dismiss {
+            self.state.handle_dismiss();
+        }
+    }
+
+    /// Dismisses a target-bound popup immediately when focus moves away or clears.
+    pub(crate) fn on_target_focus_changed(&self, live_field_id: Option<u64>) {
+        if !self.is_visible() {
+            return;
+        }
+        let should_dismiss = self
+            .state
+            .target
+            .borrow()
+            .as_ref()
+            .is_some_and(|bound| Some(bound.field_id) != live_field_id);
+        if should_dismiss {
+            self.state.handle_dismiss();
+        }
     }
 
     /// Hides the panel and removes its event monitors.
@@ -513,9 +624,17 @@ impl FixPanel {
         self.state.panel.isVisible()
     }
 
-    /// Returns the content last passed to [`Self::show`], if any.
+    /// Returns the fallback content last passed to [`Self::show`], if active.
     pub(crate) fn current_content(&self) -> Option<FixPanelContent> {
-        self.state.content.borrow().clone()
+        match self.state.payload.borrow().as_ref() {
+            Some(FixPanelPayload::Fallback(content)) => Some(content.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns the active suggestion or fallback payload last shown, if any.
+    pub(crate) fn current_payload(&self) -> Option<FixPanelPayload> {
+        self.state.payload.borrow().clone()
     }
 
     fn screen_visible_frames(&self) -> Vec<Rect> {
@@ -562,8 +681,8 @@ fn copy_to_clipboard(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ANCHOR_GAP, PANEL_WIDTH, Placement, Rect, SCREEN_MARGIN, is_escape_key, is_point_inside,
-        position_panel, select_screen_frame,
+        ANCHOR_GAP, PANEL_WIDTH, Placement, PopupTarget, Rect, SCREEN_MARGIN, is_escape_key,
+        is_point_inside, position_panel, select_screen_frame, should_dismiss_for_target_change,
     };
 
     const PRIMARY: Rect = Rect::new(0.0, 0.0, 1440.0, 875.0);
@@ -669,6 +788,35 @@ mod tests {
         assert!(
             !is_point_inside(rect, 250.0, 381.0),
             "expected point above panel outside"
+        );
+    }
+
+    #[test]
+    fn dismisses_only_when_bound_target_text_or_focus_changes() {
+        let target = PopupTarget {
+            field_id: 7,
+            checked_text: String::from("teh cat"),
+        };
+
+        assert!(
+            !should_dismiss_for_target_change(None, Some(99), Some("other")),
+            "expected unbound fallback panel not to dismiss"
+        );
+        assert!(
+            !should_dismiss_for_target_change(Some(&target), Some(7), Some("teh cat")),
+            "expected unchanged target not to dismiss"
+        );
+        assert!(
+            should_dismiss_for_target_change(Some(&target), Some(7), Some("the cat")),
+            "expected text edit to dismiss suggestion popup"
+        );
+        assert!(
+            should_dismiss_for_target_change(Some(&target), Some(8), Some("teh cat")),
+            "expected focus switch to another field to dismiss suggestion popup"
+        );
+        assert!(
+            should_dismiss_for_target_change(Some(&target), None, None),
+            "expected focus loss to dismiss suggestion popup"
         );
     }
 }

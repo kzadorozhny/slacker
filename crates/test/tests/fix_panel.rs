@@ -16,9 +16,10 @@ use slacker_test::{
     trace_batches, viewport,
 };
 use slacker_ui::{
-    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FallbackReason,
-    FixPanelContent, FixPanelView, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH,
-    estimate_panel_height, fix_panel_capabilities,
+    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
+    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_PANEL_HEIGHT,
+    MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionContent, estimate_panel_height,
+    estimate_payload_height, fix_panel_capabilities,
 };
 
 #[expect(
@@ -486,5 +487,292 @@ fn print_batch_trace_helper_formats_coretext_batches() {
     assert!(
         formatted.contains("step-check: 1 items"),
         "expected formatted print_batch header, got {formatted:?}"
+    );
+}
+
+fn sample_suggestion() -> SuggestionContent {
+    SuggestionContent {
+        paragraph_index: 1,
+        span_index: 2,
+        start_utf16: 10,
+        end_utf16: 13,
+        original: String::from("teh"),
+        replacement: String::from("the"),
+        explanation: String::from("Replace \"teh\" with \"the\"."),
+        detail: Some(String::from("Spelling error in paragraph 2.")),
+    }
+}
+
+struct RecordedPosts {
+    applied: Arc<Mutex<Vec<SuggestionContent>>>,
+    copied: Arc<Mutex<Vec<String>>>,
+    dismissed: Arc<Mutex<usize>>,
+}
+
+fn record_channel_posts(channel: &HostChannel) -> RecordedPosts {
+    let applied = Arc::new(Mutex::new(Vec::<SuggestionContent>::new()));
+    let copied = Arc::new(Mutex::new(Vec::<String>::new()));
+    let dismissed = Arc::new(Mutex::new(0usize));
+
+    let applied_slot = Arc::clone(&applied);
+    channel.handle(FIX_PANEL_POST_APPLY, move |call| {
+        if let Some(suggestion) = SuggestionContent::from_json(call.data()) {
+            applied_slot.lock().expect("applied lock").push(suggestion);
+        }
+    });
+    let copied_slot = Arc::clone(&copied);
+    channel.handle(FIX_PANEL_POST_COPY, move |call| {
+        if let Some(value) = call.data().get("text").and_then(serde_json::Value::as_str) {
+            copied_slot
+                .lock()
+                .expect("copied lock")
+                .push(value.to_owned());
+        }
+    });
+    let dismissed_slot = Arc::clone(&dismissed);
+    channel.handle(FIX_PANEL_POST_DISMISS, move |_call| {
+        *dismissed_slot.lock().expect("dismissed lock") += 1;
+    });
+
+    RecordedPosts {
+        applied,
+        copied,
+        dismissed,
+    }
+}
+
+#[test]
+fn headless_suggestion_mode_emits_apply_dismiss_and_switches_with_fallback() {
+    let channel = HostChannel::new();
+    let posts = record_channel_posts(&channel);
+
+    let suggestion = sample_suggestion();
+    let payload = FixPanelPayload::Suggestion(suggestion.clone());
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
+        .expect("send initial suggestion payload");
+
+    let mut app = start_core_text(
+        fix_panel_root(),
+        panel_viewport(estimate_payload_height(&payload)),
+        ColorScheme::Light,
+        channel,
+    );
+    app.wait_for("Suggested fix")
+        .expect("expected Suggested fix heading");
+    assert!(app.shows("Suggestion"), "expected Suggestion badge");
+    assert!(app.shows("Original"), "expected Original label");
+    assert!(app.shows("Suggested"), "expected Suggested label");
+    assert!(app.shows("teh"), "expected original snippet");
+    assert!(app.shows("the"), "expected replacement snippet");
+    assert!(app.shows("Apply"), "expected Apply button");
+    assert!(app.shows("Dismiss"), "expected Dismiss button");
+    assert!(
+        !app.shows("Copy"),
+        "expected Copy hidden in suggestion mode"
+    );
+
+    app.press("role:button[Apply suggested fix]")
+        .expect("Apply button should be accessible by role and label");
+    app.wait_until(
+        "Apply post arrives on HostChannel",
+        Duration::from_secs(1),
+        |_| !posts.applied.lock().expect("applied lock").is_empty(),
+    )
+    .expect("Apply post should arrive on HostChannel");
+    assert_eq!(
+        *posts.applied.lock().expect("applied lock"),
+        vec![suggestion],
+        "expected Apply post to carry full SuggestionContent"
+    );
+
+    app.press("role:button[Dismiss]")
+        .expect("Dismiss button should be accessible by role and label");
+    app.wait_until(
+        "Dismiss post arrives on HostChannel",
+        Duration::from_secs(1),
+        |_| *posts.dismissed.lock().expect("dismissed lock") == 1,
+    )
+    .expect("Dismiss post should arrive on HostChannel");
+
+    let fallback = FixPanelContent {
+        reason: FallbackReason::RichDraftMentionGuard,
+        suggested_text: String::from("Hi @alice, ready to ship."),
+        detail: Some(String::from("Overlaps mention node.")),
+    };
+    show_payload(&mut app, &fallback);
+    assert!(app.shows("Copy"), "expected Copy button in fallback mode");
+    assert!(
+        !app.shows("Apply"),
+        "expected Apply hidden in fallback mode"
+    );
+
+    app.press("role:button[Copy suggested fix]")
+        .expect("Copy button should be accessible after mode switch");
+    app.wait_until(
+        "Copy post arrives after mode switch",
+        Duration::from_secs(1),
+        |_| !posts.copied.lock().expect("copied lock").is_empty(),
+    )
+    .expect("Copy post should arrive on HostChannel");
+    assert_eq!(
+        *posts.copied.lock().expect("copied lock"),
+        vec![String::from("Hi @alice, ready to ship.")],
+        "expected Copy post to carry fallback suggested text"
+    );
+
+    let insertion = FixPanelPayload::Suggestion(SuggestionContent {
+        paragraph_index: 0,
+        span_index: 0,
+        start_utf16: 5,
+        end_utf16: 5,
+        original: String::new(),
+        replacement: String::from("very"),
+        explanation: SuggestionContent::default_explanation("", "very"),
+        detail: None,
+    });
+    app.send_host_event(FIX_PANEL_EVENT_SHOW, insertion.to_json())
+        .expect("send insertion suggestion payload");
+    app.wait_for("(none)")
+        .expect("expected insertion placeholder for empty original");
+    assert!(app.shows("very"), "expected replacement snippet");
+    assert!(app.shows("Apply"), "expected Apply restored");
+}
+
+fn assert_suggestion_layout_a11y_and_contrast(scheme: ColorScheme, suggestion: &SuggestionContent) {
+    let payload = FixPanelPayload::Suggestion(suggestion.clone());
+    let size = panel_viewport(estimate_payload_height(&payload));
+    let channel = HostChannel::new();
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
+        .expect("send suggestion payload");
+    let mut app = start_core_text(fix_panel_root(), size, scheme, channel);
+    app.wait_for("Suggested fix")
+        .expect("expected Suggested fix rendered");
+
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    let root_a11y =
+        accessibility_tree(app.screen(), None).expect("accessibility root should exist");
+    assert_labeled_controls(&root_a11y);
+    assert!(
+        find_accessibility_node(
+            &root_a11y,
+            AccessibilityRole::Dialog,
+            "Slacker fix suggestion"
+        )
+        .is_some(),
+        "{scheme:?}: expected Dialog role with label"
+    );
+    assert!(
+        find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Dismiss").is_some(),
+        "{scheme:?}: expected Dismiss button in a11y tree"
+    );
+    assert!(
+        find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Apply suggested fix")
+            .is_some(),
+        "{scheme:?}: expected Apply button in a11y tree"
+    );
+
+    assert_text_contrast(
+        app.screen(),
+        "text:Suggested fix",
+        "id:fix-panel-root",
+        WCAG_AA_NORMAL,
+        &format!("{scheme:?} suggestion title"),
+    );
+    let expected_orig = if suggestion.original.is_empty() {
+        "(none)"
+    } else {
+        &suggestion.original
+    };
+    let expected_repl = if suggestion.replacement.is_empty() {
+        "(delete)"
+    } else {
+        &suggestion.replacement
+    };
+    assert_text_contrast(
+        app.screen(),
+        &format!("id:fix-panel-original >> text:{expected_orig}"),
+        "id:fix-panel-body",
+        WCAG_AA_NORMAL,
+        &format!("{scheme:?} suggestion original text"),
+    );
+    assert_text_contrast(
+        app.screen(),
+        &format!("id:fix-panel-replacement >> text:{expected_repl}"),
+        "id:fix-panel-body",
+        WCAG_AA_NORMAL,
+        &format!("{scheme:?} suggestion replacement text"),
+    );
+    assert_text_contrast(
+        app.screen(),
+        "id:fix-panel-apply >> text:Apply",
+        "id:fix-panel-apply",
+        WCAG_AA_NORMAL,
+        &format!("{scheme:?} Apply button"),
+    );
+    assert_text_contrast(
+        app.screen(),
+        "id:fix-panel-dismiss >> text:Dismiss",
+        "id:fix-panel-dismiss",
+        WCAG_AA_NORMAL,
+        &format!("{scheme:?} Dismiss button"),
+    );
+}
+
+#[test]
+fn fix_panel_suggestion_mode_passes_layout_a11y_and_contrast() {
+    let cases = [
+        sample_suggestion(),
+        SuggestionContent {
+            paragraph_index: 0,
+            span_index: 1,
+            start_utf16: 4,
+            end_utf16: 9,
+            original: String::from("extra"),
+            replacement: String::new(),
+            explanation: SuggestionContent::default_explanation("extra", ""),
+            detail: None,
+        },
+    ];
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        for suggestion in &cases {
+            assert_suggestion_layout_a11y_and_contrast(scheme, suggestion);
+        }
+    }
+}
+
+#[test]
+fn fix_panel_suggestion_mode_theme_switch_and_dedup_stay_bounded() {
+    let payload = FixPanelPayload::Suggestion(sample_suggestion());
+    let size = panel_viewport(estimate_payload_height(&payload));
+    let channel = HostChannel::new();
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
+        .expect("send initial suggestion payload");
+    let mut app = start_core_text(fix_panel_root(), size, ColorScheme::Light, channel);
+    app.wait_for("Suggested fix")
+        .expect("expected initial suggestion");
+
+    let ((), switch_work) = measure_work(&mut app, |app| {
+        set_color_scheme(app, ColorScheme::Dark);
+    });
+    assert!(
+        switch_work.commits > 0,
+        "expected Light->Dark switch to commit updates: {switch_work:?}"
+    );
+    assert_eq!(
+        switch_work.text_measures, 0,
+        "expected Light->Dark switch not to re-measure unchanged text: {switch_work:?}"
+    );
+
+    let ((), dup_work) = measure_work(&mut app, |app| {
+        app.send_host_event(FIX_PANEL_EVENT_SHOW, payload.to_json())
+            .expect("resend identical suggestion payload");
+    });
+    assert_eq!(
+        dup_work.commits, 0,
+        "expected resending identical suggestion payload to skip commits: {dup_work:?}"
     );
 }

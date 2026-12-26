@@ -8,13 +8,114 @@ use std::{collections::HashMap, io::Write, time::Duration};
 
 use nsh_core::{
     AccessibilityRole, MountBatch, NodeId, WorkCounts,
-    element::Component,
+    access::Capabilities,
+    element::{Component, Registry, desktop::window, native_module},
     geometry::{Bounds, Points, Size},
-    platform::{ColorScheme, Os},
+    platform::{ColorScheme, Idiom, Os},
+    prelude::{
+        Interactive, IntoElement, ParentElement, Styled, component, dynamic, idiom, on_host_event,
+        os, signal, view,
+    },
 };
 use nsh_engine::{EngineConfig, HostChannel, Root};
 use nsh_platform_macos::CoreTextEngine;
 use nsh_testing::{Headless, LayoutNode, Screen, print_batch, windowed_root};
+use serde_json::{Value as JsonValue, json};
+use slacker_ui::{
+    EditorView, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FixPanelView,
+    SETTINGS_POST_SECTION_CHANGED, SettingsView,
+};
+
+/// Host-to-NSH event instructing [`VisualHarness`] which view to mount.
+pub const HARNESS_EVENT_SHOW: &str = "harness.show";
+
+/// Views exposed by [`VisualHarness`] for Tier 2 off-screen macOS testing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HarnessView {
+    /// Standalone editor window root (`slacker_ui::EditorView`).
+    #[default]
+    Editor,
+    /// Non-activating floating fix panel (`slacker_ui::FixPanelView`).
+    FixPanel,
+    /// Settings window shell (`slacker_ui::SettingsView`).
+    Settings,
+}
+
+impl HarnessView {
+    /// Parses a view identifier from a `harness.show` event payload.
+    ///
+    /// Expects a JSON object `{ "view": "editor" | "fix_panel" | "settings" }`.
+    pub fn from_json(payload: &JsonValue) -> Option<Self> {
+        match payload.get("view").and_then(JsonValue::as_str)? {
+            "editor" => Some(Self::Editor),
+            "fix_panel" => Some(Self::FixPanel),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+}
+
+/// Builds least-privilege NSH host capabilities for [`VisualHarness`].
+///
+/// Grants only the host post names emitted by [`FixPanelView`] and [`SettingsView`].
+///
+/// # Panics
+///
+/// Panics if the static capability grant JSON is rejected by `nsh_core`.
+pub fn harness_capabilities() -> Capabilities {
+    let grants = json!({
+        "windows": { "max": 1 },
+        "host": [
+            FIX_PANEL_POST_APPLY,
+            FIX_PANEL_POST_COPY,
+            FIX_PANEL_POST_DISMISS,
+            SETTINGS_POST_SECTION_CHANGED,
+        ]
+    });
+    Capabilities::from_json(&grants)
+        .expect("static visual-harness host capability grant JSON must be valid")
+}
+
+/// Registers [`VisualHarness`] as this crate's NSH UI set for `nsh test`.
+#[native_module("slacker-test/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<VisualHarness>();
+}
+
+/// Root NSH component for Tier 2 off-screen macOS visual tests (`nsh test --target macos --headless`).
+///
+/// Switches between [`EditorView`], [`FixPanelView`], and [`SettingsView`] when the
+/// host sends [`HARNESS_EVENT_SHOW`] with `{ "view": "editor" | "fix_panel" | "settings" }`.
+/// Defaults to [`EditorView`].
+#[component]
+pub fn VisualHarness() -> impl IntoElement {
+    let active = signal(HarnessView::default());
+    on_host_event(HARNESS_EVENT_SHOW, move |payload| {
+        if let Some(next) = HarnessView::from_json(payload) {
+            active.set(next);
+        }
+    });
+
+    let content = move || {
+        view()
+            .test_id("visual-harness-root")
+            .flex_1()
+            .w_full()
+            .h_full()
+            .child(dynamic(move || match active.get() {
+                HarnessView::Editor => EditorView::element(()).into_element(),
+                HarnessView::FixPanel => FixPanelView::element(()).into_element(),
+                HarnessView::Settings => SettingsView::element(()).into_element(),
+            }))
+            .into_element()
+    };
+
+    if os().is_desktop() && idiom() != Idiom::Terminal {
+        window().id("main").content(content).into_element()
+    } else {
+        content()
+    }
+}
 
 /// Subpixel rounding tolerance in points for CoreText layout checks.
 pub const LAYOUT_TOLERANCE: f32 = 0.5;
@@ -539,4 +640,105 @@ pub fn trace_batches(
         count += 1;
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::platform::ColorScheme;
+    use nsh_engine::{HostChannel, Root};
+    use serde_json::json;
+    use slacker_ui::{
+        FIX_PANEL_EVENT_SHOW, FallbackReason, FixPanelContent, SETTINGS_EVENT_SELECT_SECTION,
+        SettingsSection,
+    };
+
+    use super::{
+        HARNESS_EVENT_SHOW, HarnessView, VisualHarness, harness_capabilities, start_core_text,
+        viewport,
+    };
+
+    #[test]
+    fn harness_view_parses_known_names_and_rejects_unknown() {
+        assert_eq!(
+            HarnessView::from_json(&json!({ "view": "editor" })),
+            Some(HarnessView::Editor),
+            "expected editor view payload to parse"
+        );
+        assert_eq!(
+            HarnessView::from_json(&json!({ "view": "fix_panel" })),
+            Some(HarnessView::FixPanel),
+            "expected fix_panel view payload to parse"
+        );
+        assert_eq!(
+            HarnessView::from_json(&json!({ "view": "settings" })),
+            Some(HarnessView::Settings),
+            "expected settings view payload to parse"
+        );
+        assert_eq!(
+            HarnessView::from_json(&json!({ "view": "unknown" })),
+            None,
+            "expected unknown view name to be ignored"
+        );
+        assert_eq!(
+            HarnessView::from_json(&json!({})),
+            None,
+            "expected missing view field to be ignored"
+        );
+    }
+
+    #[test]
+    fn visual_harness_switches_between_views_via_host_event() {
+        let root = Root::of::<VisualHarness>().capabilities(harness_capabilities());
+        let mut app = start_core_text(
+            root,
+            viewport(680.0, 460.0),
+            ColorScheme::Light,
+            HostChannel::new(),
+        );
+
+        assert!(
+            app.shows("Ready — press ⌃⌥G in an enabled app"),
+            "expected VisualHarness to default to EditorView"
+        );
+
+        app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "fix_panel" }))
+            .expect("send harness.show for fix_panel");
+        let payload = FixPanelContent {
+            reason: FallbackReason::LargeRewrite {
+                distance_percent: Some(42),
+            },
+            suggested_text: String::from("Updated fix text."),
+            detail: None,
+        };
+        app.send_host_event(FIX_PANEL_EVENT_SHOW, payload.to_json())
+            .expect("send fix_panel.show payload");
+        app.wait_for("Large rewrite")
+            .expect("expected FixPanelView heading after switching via harness.show");
+        assert!(
+            app.shows("Updated fix text."),
+            "expected FixPanelView body text after switching"
+        );
+
+        app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "settings" }))
+            .expect("send harness.show for settings");
+        app.send_host_event(
+            SETTINGS_EVENT_SELECT_SECTION,
+            SettingsSection::ModelBackend.to_json(),
+        )
+        .expect("send settings.select_section payload");
+        app.wait_for(SettingsSection::ModelBackend.placeholder_heading())
+            .expect("expected SettingsView pane after switching via harness.show");
+
+        app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "nonexistent" }))
+            .expect("send ignored harness.show event");
+        assert!(
+            app.shows(SettingsSection::ModelBackend.placeholder_heading()),
+            "expected unknown harness.show view to leave current view mounted"
+        );
+
+        app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "editor" }))
+            .expect("send harness.show back to editor");
+        app.wait_for("Ready — press ⌃⌥G in an enabled app")
+            .expect("expected EditorView after switching back");
+    }
 }

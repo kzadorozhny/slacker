@@ -27,6 +27,14 @@ run = "cargo build"
 description = "Run all checks (format, lint, test)"
 depends = ["fmt --check", "lint", "test"]
 
+[tasks.visual-test]
+description = "Run Tier 2 off-screen macOS visual tests via NSH"
+run = '''
+set -o pipefail
+mkdir -p crates/test/artifacts
+cd crates/test && nsh test --target macos --headless 2>&1 | cat
+'''
+
 [tasks.init-signing]
 description = "Create and trust the local self-signed code-signing certificate"
 run = "cargo run -p slacker-build -- init-signing"

@@ -9,9 +9,10 @@ mod settings;
 
 pub use editor::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView};
 pub use fix_panel::{
-    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FallbackReason,
-    FixPanelContent, FixPanelView, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH,
-    estimate_panel_height, fix_panel_capabilities,
+    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
+    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_PANEL_HEIGHT,
+    MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionContent, estimate_panel_height,
+    estimate_payload_height, fix_panel_capabilities,
 };
 pub use settings::{
     SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,

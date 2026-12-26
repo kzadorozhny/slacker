@@ -4,20 +4,24 @@
 //! the target field's clipped visible frame (ADR 0009). Explicitly renders no
 //! floating field button, badge, background card, or hit-testable chrome.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, ptr::NonNull, rc::Rc};
 
+use block2::RcBlock;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-    runtime::NSObjectProtocol,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, NSObjectProtocol},
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezierPath, NSColor, NSPanel, NSPopUpMenuWindowLevel, NSResponder,
-    NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSEventMask, NSPanel,
+    NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_application_services::AXUIElement;
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
 
 use crate::active_editor::engine::{DraftKind, SuggestionSnapshot, SuggestionSpan};
+use crate::active_editor::hit_test::{HitTestEvent, HitTestState, UnderlineHit, hit_test_segments};
 use crate::ax::{
     AppInstance, BoundsOffsetMode, BoundsStrategy, RangeSpan, Rect, ResolvedSpanBounds,
     SpanBoundsResult, SpanKind, resolve_span_bounds,
@@ -98,6 +102,29 @@ impl OverlayState {
         self.active
             .as_ref()
             .map(|overlay| overlay.checked_text.as_str())
+    }
+
+    pub(crate) fn active_visible_frame(&self) -> Option<Rect> {
+        self.active.as_ref().map(|overlay| overlay.visible_frame)
+    }
+
+    pub(crate) fn active_suggestion_for(&self, span_index: usize) -> Option<&SuggestionSpan> {
+        self.active_suggestions().get(span_index)
+    }
+
+    /// Hit-tests `AppKit` screen point `(x, y)` against currently visible underline segments.
+    pub(crate) fn hit_test(&self, x: f64, y: f64) -> Option<UnderlineHit> {
+        let active = self.active.as_ref()?;
+        if active.segments.is_empty() {
+            return None;
+        }
+        hit_test_segments(
+            &active.segments,
+            active.visible_frame,
+            active.field_id,
+            x,
+            y,
+        )
     }
 
     pub(crate) fn is_visible(&self) -> bool {
@@ -385,12 +412,71 @@ impl UnderlineView {
     }
 }
 
-/// Manages the transparent click-through underline overlay panel and its lifecycle state.
+type HoverCallback = Rc<dyn Fn(Option<UnderlineHit>)>;
+type ClickCallback = Rc<dyn Fn(UnderlineHit)>;
+
+#[derive(Default)]
+struct HitContextInner {
+    field_id: Option<u64>,
+    visible_frame: Option<Rect>,
+    segments: Vec<UnderlineSegment>,
+    hit_state: HitTestState,
+    on_hover: Option<HoverCallback>,
+    on_click: Option<ClickCallback>,
+    mouse_move_monitor: Option<Retained<AnyObject>>,
+    mouse_down_monitor: Option<Retained<AnyObject>>,
+}
+
+impl HitContextInner {
+    fn has_callbacks(&self) -> bool {
+        self.on_hover.is_some() || self.on_click.is_some()
+    }
+
+    fn take_monitors(&mut self) -> [Option<Retained<AnyObject>>; 2] {
+        [
+            self.mouse_move_monitor.take(),
+            self.mouse_down_monitor.take(),
+        ]
+    }
+}
+
+fn remove_hit_monitors(monitors: [Option<Retained<AnyObject>>; 2]) {
+    for monitor in monitors.into_iter().flatten() {
+        // SAFETY: each monitor token was returned by `NSEvent::addGlobalMonitorForEventsMatchingMask_handler`
+        // and is removed exactly once.
+        unsafe {
+            NSEvent::removeMonitor(&monitor);
+        }
+    }
+}
+
+fn dispatch_hit_event(
+    event: HitTestEvent,
+    on_hover: Option<HoverCallback>,
+    on_click: Option<ClickCallback>,
+) {
+    match event {
+        HitTestEvent::HoverChanged(hit) => {
+            if let Some(cb) = on_hover {
+                cb(hit);
+            }
+        }
+        HitTestEvent::Clicked(hit) => {
+            if let Some(cb) = on_click {
+                cb(hit);
+            }
+        }
+    }
+}
+
+/// Manages the transparent click-through underline overlay panel, its lifecycle state,
+/// and optional global pointer hit-testing without requiring Input Monitoring.
 pub(crate) struct UnderlineOverlay {
     mtm: MainThreadMarker,
     panel: Retained<UnderlinePanelWindow>,
     view: Retained<UnderlineView>,
     state: OverlayState,
+    hit_ctx: Rc<RefCell<HitContextInner>>,
 }
 
 impl std::fmt::Debug for UnderlineOverlay {
@@ -441,6 +527,28 @@ impl UnderlineOverlay {
             panel,
             view,
             state: OverlayState::new(),
+            hit_ctx: Rc::new(RefCell::new(HitContextInner::default())),
+        }
+    }
+
+    /// Registers a callback invoked when the hovered underline span changes.
+    ///
+    /// Uses `NSEvent` global mouse monitors (`MouseMoved`), which never steal focus
+    /// and do not require macOS Input Monitoring permission.
+    pub(crate) fn on_hover(&self, callback: impl Fn(Option<UnderlineHit>) + 'static) {
+        self.hit_ctx.borrow_mut().on_hover = Some(Rc::new(callback));
+        if self.state.is_visible() {
+            self.install_hit_monitors();
+        }
+    }
+
+    /// Registers a callback invoked when the user clicks an active underline span.
+    ///
+    /// Clicks pass through unmodified to the target app so focus and selection remain untouched.
+    pub(crate) fn on_click(&self, callback: impl Fn(UnderlineHit) + 'static) {
+        self.hit_ctx.borrow_mut().on_click = Some(Rc::new(callback));
+        if self.state.is_visible() {
+            self.install_hit_monitors();
         }
     }
 
@@ -530,8 +638,99 @@ impl UnderlineOverlay {
         self.state.active_suggestions()
     }
 
+    /// Returns the suggestion span matching `span_index`, if active.
+    pub(crate) fn active_suggestion_for(&self, span_index: usize) -> Option<&SuggestionSpan> {
+        self.state.active_suggestion_for(span_index)
+    }
+
+    /// Current clipped visible frame of the underlined field in `AppKit` coordinates.
+    pub(crate) fn active_visible_frame(&self) -> Option<Rect> {
+        self.state.active_visible_frame()
+    }
+
+    /// Hit-tests `AppKit` screen point `(x, y)` against rendered underline segments.
+    pub(crate) fn hit_test(&self, x: f64, y: f64) -> Option<UnderlineHit> {
+        self.state.hit_test(x, y)
+    }
+
     pub(crate) fn is_visible(&self) -> bool {
         self.state.is_visible()
+    }
+
+    fn install_hit_monitors(&self) {
+        let should_install = {
+            let ctx = self.hit_ctx.borrow();
+            ctx.has_callbacks()
+                && ctx.mouse_move_monitor.is_none()
+                && ctx.mouse_down_monitor.is_none()
+        };
+        if !should_install {
+            return;
+        }
+
+        let weak_move = Rc::downgrade(&self.hit_ctx);
+        let move_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
+            let Some(ctx_rc) = weak_move.upgrade() else {
+                return;
+            };
+            let loc = NSEvent::mouseLocation();
+            let (event, on_hover) = {
+                let mut ctx = ctx_rc.borrow_mut();
+                let ctx = &mut *ctx;
+                let event = ctx.hit_state.on_mouse_moved(
+                    &ctx.segments,
+                    ctx.visible_frame,
+                    ctx.field_id,
+                    loc.x,
+                    loc.y,
+                );
+                let cb = event
+                    .as_ref()
+                    .and_then(|_| ctx.on_hover.as_ref().map(Rc::clone));
+                (event, cb)
+            };
+            if let Some(event) = event {
+                dispatch_hit_event(event, on_hover, None);
+            }
+        });
+        let mouse_move_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+            NSEventMask::MouseMoved,
+            &move_block,
+        );
+
+        let weak_down = Rc::downgrade(&self.hit_ctx);
+        let down_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
+            let Some(ctx_rc) = weak_down.upgrade() else {
+                return;
+            };
+            let loc = NSEvent::mouseLocation();
+            let (event, on_click) = {
+                let mut ctx = ctx_rc.borrow_mut();
+                let ctx = &mut *ctx;
+                let event = ctx.hit_state.on_mouse_down(
+                    &ctx.segments,
+                    ctx.visible_frame,
+                    ctx.field_id,
+                    loc.x,
+                    loc.y,
+                );
+                let cb = event
+                    .as_ref()
+                    .and_then(|_| ctx.on_click.as_ref().map(Rc::clone));
+                (event, cb)
+            };
+            if let Some(event) = event {
+                dispatch_hit_event(event, None, on_click);
+            }
+        });
+        let mouse_down_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+            NSEventMask::LeftMouseDown,
+            &down_block,
+        );
+
+        let mut ctx = self.hit_ctx.borrow_mut();
+        ctx.mouse_move_monitor = mouse_move_monitor;
+        ctx.mouse_down_monitor = mouse_down_monitor;
     }
 
     fn apply_action(&self, action: OverlayAction) {
@@ -541,13 +740,52 @@ impl UnderlineOverlay {
                     .iter()
                     .map(|seg| to_panel_local_rect(seg.draw_rect, frame))
                     .collect();
+                let (stale_hover_event, on_hover) = {
+                    let mut ctx = self.hit_ctx.borrow_mut();
+                    let next_field_id = self.state.active_field_id();
+                    ctx.field_id = next_field_id;
+                    ctx.visible_frame = self.state.active_visible_frame();
+                    let stale = ctx.hit_state.hovered().is_some_and(|hovered| {
+                        Some(hovered.field_id) != next_field_id
+                            || !segments.iter().any(|s| s.span_index == hovered.span_index)
+                    });
+                    ctx.segments = segments;
+                    if stale {
+                        let event = ctx.hit_state.clear();
+                        let cb = event
+                            .as_ref()
+                            .and_then(|_| ctx.on_hover.as_ref().map(Rc::clone));
+                        (event, cb)
+                    } else {
+                        (None, None)
+                    }
+                };
                 self.view.set_draw_rects(local_rects);
                 self.panel.setFrame_display(frame.to_ns_rect(), true);
                 self.panel.orderFrontRegardless();
+                self.install_hit_monitors();
+                if let Some(event) = stale_hover_event {
+                    dispatch_hit_event(event, on_hover, None);
+                }
             }
             OverlayAction::Hide => {
+                let (monitors, clear_event, on_hover) = {
+                    let mut ctx = self.hit_ctx.borrow_mut();
+                    ctx.field_id = None;
+                    ctx.visible_frame = None;
+                    ctx.segments.clear();
+                    let event = ctx.hit_state.clear();
+                    let cb = event
+                        .as_ref()
+                        .and_then(|_| ctx.on_hover.as_ref().map(Rc::clone));
+                    (ctx.take_monitors(), event, cb)
+                };
+                remove_hit_monitors(monitors);
                 self.view.set_draw_rects(Vec::new());
                 self.panel.orderOut(None);
+                if let Some(event) = clear_event {
+                    dispatch_hit_event(event, on_hover, None);
+                }
             }
             OverlayAction::NoChange => {}
         }
@@ -557,6 +795,8 @@ impl UnderlineOverlay {
 impl Drop for UnderlineOverlay {
     fn drop(&mut self) {
         self.clear();
+        let monitors = self.hit_ctx.borrow_mut().take_monitors();
+        remove_hit_monitors(monitors);
     }
 }
 
@@ -736,6 +976,43 @@ mod tests {
         assert_eq!(
             offset_mode_for_snapshot(DraftKind::Plain, "com.apple.Notes", "hi\nbye"),
             BoundsOffsetMode::Utf16
+        );
+    }
+
+    #[test]
+    fn overlay_state_hit_tests_visible_underlines_and_resolves_suggestion() {
+        let mut state = OverlayState::new();
+        let visible = rect(100.0, 200.0, 300.0, 80.0);
+        let snap = snapshot(7, "teh cat");
+
+        assert_eq!(
+            state.hit_test(115.0, 224.0),
+            None,
+            "expected no hit before underlines are shown"
+        );
+
+        let _ = state.apply_suggestions(
+            &snap,
+            &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]),
+        );
+        let hit = state
+            .hit_test(115.0, 221.0)
+            .expect("expected hit on visible underline");
+        assert_eq!(hit.field_id, 7, "expected hit field_id to match snapshot");
+        assert_eq!(hit.span_index, 0, "expected hit span_index 0");
+        assert_eq!(
+            state
+                .active_suggestion_for(hit.span_index)
+                .map(|s| s.replacement.as_str()),
+            Some("the"),
+            "expected matching suggestion replacement"
+        );
+
+        let _ = state.on_text_changed(7, "the cat");
+        assert_eq!(
+            state.hit_test(115.0, 221.0),
+            None,
+            "expected no hit after text change clears overlay"
         );
     }
 }

@@ -12,12 +12,17 @@
 )]
 
 mod engine;
+mod hit_test;
 mod observer;
 mod overlay;
 
 pub(crate) use engine::{
     ActiveEditorEngine, DEFAULT_DEBOUNCE, DraftKind, DraftSnapshot, ObserverEvent, ParagraphCache,
     SuggestionSnapshot, SuggestionSpan, TextChecker, diff_paragraph_suggestions,
+};
+pub(crate) use hit_test::{
+    HIT_PADDING_X, HIT_PADDING_Y, HitTestEvent, HitTestState, UnderlineHit, expand_hit_rect,
+    hit_test_segments, segment_anchor_rect,
 };
 pub(crate) use observer::ActiveEditorObserver;
 pub(crate) use overlay::{
