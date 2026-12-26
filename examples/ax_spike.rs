@@ -48,12 +48,13 @@
 //!   and option can be held. Default 0.
 //! - `--pump <cf|carbon>`: event pump `hotkey` runs while it waits. Default `cf`.
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::c_void;
 use std::process::ExitCode;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,12 +69,13 @@ use objc2_application_services::{
     kAXTrustedCheckOptionPrompt,
 };
 use objc2_core_foundation::{
-    CFArray, CFAttributedString, CFBoolean, CFData, CFDictionary, CFNumber, CFRange, CFRetained,
-    CFRunLoop, CFString, CFType, Type, kCFRunLoopDefaultMode,
+    CFArray, CFAttributedString, CFBoolean, CFData, CFDictionary, CFMachPort, CFNumber, CFRange,
+    CFRetained, CFRunLoop, CFString, CFType, Type, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGKeyCode,
-    CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
+    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGKeyCode, CGPreflightPostEventAccess, CGRequestPostEventAccess,
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 use serde_json::Value;
@@ -255,6 +257,9 @@ fn main() -> ExitCode {
         ["caret", location] => caret(location),
         ["replace-range", start, length, text] => replace_range(start, length, text),
         ["structure"] => structure(),
+        ["ax-caps"] => ax_caps(),
+        ["child-write", idx, text] => child_write(idx, "AXValue", text),
+        ["child-write", idx, attr, text] => child_write(idx, attr, text),
         ["rtf"] => rtf(),
         ["write-value", corrected] => write_value(corrected),
         ["delta"] => delta(Scope::Composer),
@@ -271,12 +276,20 @@ fn main() -> ExitCode {
         ["patch-markers-paste", corrected] => {
             patch(corrected, SpanWrite::Paste, Addressing::Marker)
         }
+        ["patch-caret-keys", corrected] => {
+            patch(corrected, SpanWrite::CaretKeys, Addressing::Marker)
+        }
         ["delta-edit", corrected] => delta_edit(corrected, Scope::Composer),
         ["delta-edit-selection", corrected] => delta_edit(corrected, Scope::Selection),
         ["menu"] => menu(MenuRun::Inspect),
         ["menu", "paste"] => menu(MenuRun::PressPaste),
         ["menu", "background"] => menu(MenuRun::Background),
-        _ => Err("usage: [--app <slack|claude|grok|bundle-id>] [--dry] [--marker-cache] [--pass-one select|verify|skip] [--delay-ms <n>] [--paste-gap-ms <n>] [--countdown <secs>] [--stay-front] [--hold-secs <n>] [--pump cf|carbon] <command>; commands: probe | inspect | read | write <ax-value|selection|select-all|splice> <text> | hotkey [combo] [seconds] | structure | rtf | write-value <corrected> | delta | offsets | markers | patch <corrected> | patch-keys <corrected> | patch-ax <corrected> | patch-markers <corrected> | patch-markers-paste <corrected> | replace-range <start> <length> <text> | delta-edit <corrected> | delta-selection | delta-edit-selection <corrected> | menu [paste]".into()),
+        ["watch"] => watch(15),
+        ["watch", secs] => secs
+            .parse()
+            .map_err(|err| format!("seconds: {err}"))
+            .and_then(watch),
+        _ => Err("usage: [--app <slack|claude|grok|bundle-id>] [--dry] [--marker-cache] [--pass-one select|verify|skip] [--delay-ms <n>] [--paste-gap-ms <n>] [--countdown <secs>] [--stay-front] [--hold-secs <n>] [--pump cf|carbon] <command>; commands: probe | inspect | read | write <ax-value|selection|select-all|splice> <text> | hotkey [combo] [seconds] | structure | ax-caps | child-write <idx> [attr] <text> | rtf | write-value <corrected> | delta | offsets | markers | patch <corrected> | patch-keys <corrected> | patch-ax <corrected> | patch-markers <corrected> | patch-markers-paste <corrected> | patch-caret-keys <corrected> | replace-range <start> <length> <text> | delta-edit <corrected> | delta-selection | delta-edit-selection <corrected> | menu [paste] | watch [seconds]".into()),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -596,6 +609,294 @@ fn structure() -> Result<()> {
     Ok(())
 }
 
+/// Read-only: enumerates every node in the composer subtree, its settable attributes and actions,
+/// and the full attribute/parameterized-attribute lists once per distinct `(AXRole, AXSubrole)`.
+fn ax_caps() -> Result<()> {
+    let composer = open_composer()?;
+    let mut budget = TREE_BUDGET;
+    let mut nodes = Vec::new();
+    collect_subtree(&composer, 0, &mut budget, &mut nodes);
+
+    let mut seen_roles: HashSet<(String, String)> = HashSet::new();
+    for (idx, (depth, node)) in nodes.iter().enumerate() {
+        let role = text_attr(node, "AXRole").unwrap_or_else(|| "<no role>".into());
+        let subrole = text_attr(node, "AXSubrole").unwrap_or_default();
+        let subrole_suffix = if subrole.is_empty() {
+            String::new()
+        } else {
+            format!("/{subrole}")
+        };
+        let value = text_attr(node, "AXValue").map_or_else(
+            || "<none>".into(),
+            |text| format!("{:?}", truncate(&text, 60)),
+        );
+        let class = copy_attr(node, "AXDOMClassList").map_or_else(
+            |_| String::new(),
+            |val| format!(" class={}", truncate(&format!("{val:?}"), 60)),
+        );
+        let indent = "  ".repeat(*depth);
+        println!("[{idx}] {indent}{role}{subrole_suffix} value={value}{class}");
+
+        let plain = name_list(node, NameList::Plain);
+        let settable: Vec<&str> = match &plain {
+            Ok(attrs) => attrs
+                .iter()
+                .filter(|attr| is_settable_bool(node, attr) == Ok(true))
+                .map(String::as_str)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let settable_str = if settable.is_empty() {
+            "none".into()
+        } else {
+            settable.join(", ")
+        };
+        println!("{indent}  settable: [{settable_str}]");
+
+        if let Ok(actions) = name_list(node, NameList::Actions)
+            && !actions.is_empty()
+        {
+            println!("{indent}  actions: [{}]", actions.join(", "));
+        }
+
+        if idx == 0 || seen_roles.insert((role, subrole)) {
+            let plain_str = match &plain {
+                Ok(attrs) => attrs.join(", "),
+                Err(err) => error_name(*err),
+            };
+            println!("{indent}  attrs: {plain_str}");
+            println!(
+                "{indent}  param_attrs: {}",
+                names(node, NameList::Parameterized)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Attempts to write `text` to `attr` on subtree node `idx` (from `ax-caps`) and polls for 500 ms
+/// to see whether the node or composer updates and whether rich siblings survive.
+fn child_write(idx_str: &str, attr: &str, text: &str) -> Result<()> {
+    let idx: usize = idx_str
+        .parse()
+        .map_err(|err| format!("index {idx_str:?}: {err}"))?;
+    let composer = open_composer()?;
+    let mut budget = TREE_BUDGET;
+    let mut nodes = Vec::new();
+    collect_subtree(&composer, 0, &mut budget, &mut nodes);
+
+    let (_, target) = nodes
+        .get(idx)
+        .ok_or_else(|| format!("index {idx} out of range (0..{})", nodes.len()))?;
+
+    let role = text_attr(target, "AXRole").unwrap_or_else(|| "<no role>".into());
+    let subrole = text_attr(target, "AXSubrole").unwrap_or_default();
+    let target_before = text_attr(target, "AXValue");
+    let composer_before = text_attr(&composer, "AXValue");
+    let images_before = count_role(&composer, "AXImage", TREE_DEPTH);
+
+    println!(
+        "target [{idx}]: {role}{} settable({attr})={}",
+        if subrole.is_empty() {
+            String::new()
+        } else {
+            format!("/{subrole}")
+        },
+        is_settable(target, attr)
+    );
+    println!("target AXValue before: {target_before:?}");
+    println!("composer AXValue before: {composer_before:?}");
+    println!("composer AXImage count before: {images_before}");
+
+    if options().dry {
+        println!("dry run: would set {attr} on [{idx}] to {text:?}");
+        return Ok(());
+    }
+
+    let started = Instant::now();
+    report(
+        &format!("set {attr} on [{idx}]"),
+        set_attr(target, attr, &CFString::from_str(text)),
+    );
+
+    let deadline = started + Duration::from_millis(500);
+    let mut changed_at = None;
+    while Instant::now() < deadline {
+        let target_now = text_attr(target, "AXValue");
+        let composer_now = text_attr(&composer, "AXValue");
+        if target_now != target_before || composer_now != composer_before {
+            changed_at = Some(started.elapsed());
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    match changed_at {
+        Some(elapsed) => println!("changed after {elapsed:.2?}"),
+        None => println!("unchanged after 500ms"),
+    }
+
+    println!("target AXValue after: {:?}", text_attr(target, "AXValue"));
+    println!(
+        "composer AXValue after: {:?}",
+        text_attr(&composer, "AXValue")
+    );
+    println!(
+        "composer AXImage count after: {}",
+        count_role(&composer, "AXImage", TREE_DEPTH)
+    );
+    println!("-- composer subtree after");
+    let mut post_budget = TREE_BUDGET;
+    dump_tree(&composer, 0, &mut post_budget);
+    Ok(())
+}
+
+static WATCH_START: OnceLock<Instant> = OnceLock::new();
+static WATCH_STOP: AtomicBool = AtomicBool::new(false);
+
+fn watch_elapsed_ms() -> u128 {
+    WATCH_START
+        .get()
+        .map_or(0, |start| start.elapsed().as_millis())
+}
+
+extern "C-unwind" fn watch_tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: NonNull<CGEvent>,
+    _user_info: *mut c_void,
+) -> *mut CGEvent {
+    let kind = match event_type {
+        CGEventType::KeyDown => "KeyDown",
+        CGEventType::KeyUp => "KeyUp",
+        CGEventType::FlagsChanged => "FlagsChanged",
+        _ => return event.as_ptr(),
+    };
+    // SAFETY: `event` is a live CGEvent passed by the system tap for the duration of this callback.
+    let ev = unsafe { event.as_ref() };
+    let keycode = CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode);
+    let pid = CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUnixProcessID);
+    let flags = CGEvent::flags(Some(ev)).0;
+    let mut buf = [0u16; 16];
+    let mut actual_len: u64 = 0;
+    // SAFETY: `buf` holds 16 UTF-16 code units and `actual_len` is a valid out-pointer.
+    unsafe {
+        CGEvent::keyboard_get_unicode_string(Some(ev), 16, &raw mut actual_len, buf.as_mut_ptr());
+    }
+    let count = usize::try_from(actual_len).unwrap_or(0).min(buf.len());
+    let unicode = String::from_utf16_lossy(&buf[..count]);
+    println!(
+        "[+{}ms] CGEvent {kind} key={keycode} flags=0x{flags:x} pid={pid} unicode={unicode:?}",
+        watch_elapsed_ms()
+    );
+    event.as_ptr()
+}
+
+/// Passively logs `CGEvent` keystrokes, pasteboard changes, and composer AX selection/value
+/// changes for `seconds` seconds (useful for observing Grammarly or other tools).
+fn watch(seconds: u64) -> Result<()> {
+    let composer = open_composer()?;
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let mut last_pb = pasteboard.changeCount();
+    let mut last_range = selected_range(&composer);
+    let mut last_sel = text_attr(&composer, "AXSelectedText");
+    let mut last_val = text_attr(&composer, "AXValue");
+
+    println!("watching for {seconds}s...");
+    println!("initial AXValue: {last_val:?}");
+    println!("initial AXSelectedTextRange: {last_range:?}, AXSelectedText: {last_sel:?}");
+    println!("initial pasteboard changeCount: {last_pb}");
+
+    let _ = WATCH_START.set(Instant::now());
+    WATCH_STOP.store(false, Ordering::Relaxed);
+
+    let tap_handle = thread::spawn(|| {
+        let mask: CGEventMask = (1u64 << CGEventType::KeyDown.0)
+            | (1u64 << CGEventType::KeyUp.0)
+            | (1u64 << CGEventType::FlagsChanged.0);
+        // SAFETY: `watch_tap_callback` is a valid `CGEventTapCallBack` and `user_info` is null.
+        let port = unsafe {
+            CGEvent::tap_create(
+                CGEventTapLocation::SessionEventTap,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::ListenOnly,
+                mask,
+                Some(watch_tap_callback),
+                ptr::null_mut(),
+            )
+        };
+        let Some(port) = port else {
+            println!(
+                "CGEventTap failed (Input Monitoring / Accessibility needed); continuing with AX + pasteboard watch"
+            );
+            return;
+        };
+        let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
+            println!("CFMachPort::new_run_loop_source failed");
+            return;
+        };
+        let Some(run_loop) = CFRunLoop::current() else {
+            println!("CFRunLoop::current failed");
+            return;
+        };
+        // SAFETY: reading the extern static mode constant.
+        let mode = unsafe { kCFRunLoopDefaultMode };
+        run_loop.add_source(Some(&source), mode);
+        while !WATCH_STOP.load(Ordering::Relaxed) {
+            CFRunLoop::run_in_mode(mode, 0.1, false);
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
+        let pb_now = pasteboard.changeCount();
+        if pb_now != last_pb {
+            last_pb = pb_now;
+            let items = save_pasteboard(&pasteboard);
+            let summary: Vec<String> = items
+                .items
+                .iter()
+                .flat_map(|item| {
+                    item.iter()
+                        .map(|(kind, bytes)| format!("{kind} ({}B)", bytes.len()))
+                })
+                .collect();
+            println!(
+                "[+{}ms] PASTEBOARD count={pb_now} types=[{}]",
+                watch_elapsed_ms(),
+                summary.join(", ")
+            );
+        }
+
+        let range_now = selected_range(&composer);
+        let sel_now = text_attr(&composer, "AXSelectedText");
+        if range_now != last_range || sel_now != last_sel {
+            last_range = range_now;
+            last_sel.clone_from(&sel_now);
+            println!(
+                "[+{}ms] AX range={range_now:?} selected={sel_now:?}",
+                watch_elapsed_ms()
+            );
+        }
+
+        let val_now = text_attr(&composer, "AXValue");
+        if val_now != last_val {
+            last_val.clone_from(&val_now);
+            let shown = val_now.as_deref().map_or_else(
+                || "<none>".into(),
+                |text| format!("{:?}", truncate(text, 120)),
+            );
+            println!("[+{}ms] AX value={shown}", watch_elapsed_ms());
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    WATCH_STOP.store(true, Ordering::Relaxed);
+    let _ = tap_handle.join();
+    println!("watch finished");
+    Ok(())
+}
+
 /// Read-only: copies the whole composer with cmd-A, cmd-C, lists every pasteboard type, decodes
 /// the Chromium custom data and prints the `slack/texty` ops. Restores the clipboard and selection.
 /// With `Scope::Selection` it copies the existing selection instead of selecting everything.
@@ -683,6 +984,8 @@ enum SpanWrite {
     Keys,
     /// Set `AXSelectedText` on the composer, the way Grammarly is reported to write.
     SelectedText,
+    /// Collapsed marker caret at span end, then Backspace and chunked Unicode key events.
+    CaretKeys,
 }
 
 /// How a span is addressed and selected.
@@ -746,6 +1049,10 @@ const SELECTION_WAIT: Duration = Duration::from_millis(500);
 /// selects. Pass two pastes, types or sets `AXSelectedText`, and only if every span matched.
 fn patch(corrected: &str, write: SpanWrite, addressing: Addressing) -> Result<()> {
     let mut pass_one = options().pass_one;
+    if write == SpanWrite::CaretKeys && pass_one == PassOne::Select {
+        println!("--pass-one select would flash; using verify for patch-caret-keys");
+        pass_one = PassOne::Verify;
+    }
     if pass_one == PassOne::Verify && addressing == Addressing::Range {
         println!("--pass-one verify needs marker addressing; ran select instead");
         pass_one = PassOne::Select;
@@ -782,22 +1089,9 @@ fn patch(corrected: &str, write: SpanWrite, addressing: Addressing) -> Result<()
         protected.len(),
         count_role(&composer, "AXImage", TREE_DEPTH)
     );
-    let edits: Vec<Edit> = word_edits(&original, corrected)
-        .into_iter()
-        .filter(|edit| {
-            let blocked = touches(edit.start, edit.end, &protected);
-            println!(
-                "{} {}..{} {:?}",
-                if blocked { "drop" } else { "keep" },
-                edit.start,
-                edit.end,
-                edit.replacement
-            );
-            !blocked
-        })
-        .collect();
-
     let units: Vec<u16> = original.encode_utf16().collect();
+    let edits = build_edits(&original, corrected, &units, &protected, write);
+
     println!("pass one mode: {pass_one:?}");
     let pass_one_started = Instant::now();
     let pass_one_ok = run_pass_one(
@@ -889,6 +1183,61 @@ fn paste_gap() -> Duration {
     gap
 }
 
+fn select_and_write_span(
+    composer: &AXUIElement,
+    edit: &Edit,
+    expected_slice: &str,
+    write: SpanWrite,
+    addressing: Addressing,
+    table: Option<&Markers>,
+    pasteboard: &NSPasteboard,
+) -> Result<Option<Instant>> {
+    let started = Instant::now();
+    report(
+        "select span",
+        select_span(composer, addressing, table, edit.start, edit.end),
+    );
+    let selected = wait_for_selection(composer, expected_slice);
+    if selected != expected_slice {
+        println!("stop: selection reads {selected:?}, expected {expected_slice:?}");
+        return Ok(None);
+    }
+    println!(
+        "selection settled after {:.2?} (frontmost: {})",
+        started.elapsed(),
+        frontmost_bundle_id()
+    );
+    let shown = Instant::now();
+    match write {
+        SpanWrite::Keys => post_unicode(&edit.replacement)?,
+        SpanWrite::SelectedText => report(
+            "set AXSelectedText",
+            set_attr(
+                composer,
+                "AXSelectedText",
+                &CFString::from_str(&edit.replacement),
+            ),
+        ),
+        SpanWrite::Paste => {
+            let count_before = pasteboard.changeCount();
+            let placed = write_text(pasteboard, &edit.replacement);
+            println!(
+                "pasteboard write: {placed} (took {:.2?})",
+                started.elapsed()
+            );
+            if pasteboard.changeCount() == count_before {
+                println!("stop: pasteboard did not change");
+                return Ok(None);
+            }
+            let posted = Instant::now();
+            post_command_key(KEY_V)?;
+            println!("cmd-V posted after {:.2?}", posted.elapsed());
+        }
+        SpanWrite::CaretKeys => unreachable!("handled in write_spans"),
+    }
+    Ok(Some(shown))
+}
+
 fn write_spans(
     composer: &AXUIElement,
     edits: &[Edit],
@@ -900,6 +1249,9 @@ fn write_spans(
     let paste_gap = paste_gap();
     let pasteboard = NSPasteboard::generalPasteboard();
     let saved = (write == SpanWrite::Paste).then(|| save_pasteboard(&pasteboard));
+    let initial_caret = (write == SpanWrite::CaretKeys)
+        .then(|| current_marker_caret(composer, table))
+        .flatten();
     let mut expected_units = units.to_vec();
     let mut applied = 0;
     let run_started = Instant::now();
@@ -915,55 +1267,41 @@ fn write_spans(
             println!("stop: focus is {front} or the text changed before this span");
             break;
         }
-        let count_before = pasteboard.changeCount();
         let started = Instant::now();
         let expected_slice = utf16_slice(&expected_units, edit.start, edit.end);
-        report(
-            "select span",
-            select_span(composer, addressing, table, edit.start, edit.end),
-        );
-        let selected = wait_for_selection(composer, &expected_slice);
-        if selected != expected_slice {
-            println!("stop: selection reads {selected:?}, expected {expected_slice:?}");
-            break;
-        }
-        println!(
-            "selection settled after {:.2?} (frontmost: {front})",
-            started.elapsed()
-        );
-        let shown = Instant::now();
-        match write {
-            SpanWrite::Keys => post_unicode(&edit.replacement)?,
-            SpanWrite::SelectedText => report(
-                "set AXSelectedText",
-                set_attr(
-                    composer,
-                    "AXSelectedText",
-                    &CFString::from_str(&edit.replacement),
-                ),
-            ),
-            SpanWrite::Paste => {
-                let placed = write_text(pasteboard.as_ref(), &edit.replacement);
-                println!(
-                    "pasteboard write: {placed} (took {:.2?})",
-                    started.elapsed()
-                );
-                if pasteboard.changeCount() == count_before {
-                    println!("stop: pasteboard did not change");
-                    break;
-                }
-                let posted = Instant::now();
-                post_command_key(KEY_V)?;
-                println!("cmd-V posted after {:.2?}", posted.elapsed());
-            }
-        }
+        let shown = if write == SpanWrite::CaretKeys {
+            let settled = set_collapsed_caret(composer, table, edit.end)?;
+            let delete_count = expected_slice.chars().count();
+            println!(
+                "collapsed caret settled after {settled:.2?} (frontmost: {front}, del={delete_count}, ins={:?})",
+                edit.replacement
+            );
+            post_backspaces_and_unicode(delete_count, &edit.replacement)?;
+            None
+        } else {
+            let Some(shown) = select_and_write_span(
+                composer,
+                edit,
+                &expected_slice,
+                write,
+                addressing,
+                table,
+                &pasteboard,
+            )?
+            else {
+                break;
+            };
+            Some(shown)
+        };
         let replacement: Vec<u16> = edit.replacement.encode_utf16().collect();
         let end = edit.end.min(expected_units.len());
         let start = edit.start.min(end);
         expected_units.splice(start..end, replacement);
         let expected_after = String::from_utf16_lossy(&expected_units);
         let arrived = poll_text(composer, addressing, &expected_after, PASTEBOARD_WAIT);
-        on_screen += shown.elapsed();
+        if let Some(shown) = shown {
+            on_screen += shown.elapsed();
+        }
         println!(
             "{} span {}..{} -> {:?} ({:.2?})",
             if arrived { "ok " } else { "BAD" },
@@ -993,6 +1331,18 @@ fn write_spans(
         let restore_started = Instant::now();
         restore_pasteboard(&pasteboard, saved, pasteboard.changeCount());
         println!("clipboard restore took {:.2?}", restore_started.elapsed());
+    }
+    if write == SpanWrite::CaretKeys
+        && applied == edits.len()
+        && let Some(orig_caret) = initial_caret
+    {
+        let target_caret = adjust_caret_offset(orig_caret, edits);
+        match set_collapsed_caret(composer, None, target_caret) {
+            Ok(elapsed) => {
+                println!("restored caret {orig_caret} -> {target_caret} in {elapsed:.2?}");
+            }
+            Err(err) => println!("warn: could not restore caret to {target_caret}: {err}"),
+        }
     }
     println!("applied {applied} of {} span(s)", edits.len());
     print_final_state(composer, addressing);
@@ -2216,13 +2566,30 @@ fn dump_tree(element: &AXUIElement, depth: usize, budget: &mut usize) {
     }
 }
 
+fn collect_subtree(
+    element: &AXUIElement,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<(usize, CFRetained<AXUIElement>)>,
+) {
+    if *budget == 0 || depth > TREE_DEPTH {
+        return;
+    }
+    *budget -= 1;
+    out.push((depth, CFRetained::from(element)));
+    for child in children(element) {
+        collect_subtree(&child, depth + 1, budget, out);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum NameList {
     Plain,
     Parameterized,
+    Actions,
 }
 
-fn names(element: &AXUIElement, list: NameList) -> String {
+fn name_list(element: &AXUIElement, list: NameList) -> std::result::Result<Vec<String>, AXError> {
     let mut out: *const CFArray = ptr::null();
     let status = match list {
         // SAFETY: `out` is a valid out-pointer for the duration of the call.
@@ -2231,17 +2598,25 @@ fn names(element: &AXUIElement, list: NameList) -> String {
         NameList::Parameterized => unsafe {
             element.copy_parameterized_attribute_names(NonNull::from(&mut out))
         },
+        // SAFETY: `out` is a valid out-pointer for the duration of the call.
+        NameList::Actions => unsafe { element.copy_action_names(NonNull::from(&mut out)) },
     };
     let Some(raw) = NonNull::new(out.cast_mut()).filter(|_| status == AXError::Success) else {
-        return error_name(status);
+        return Err(status);
     };
     // SAFETY: the Copy rule hands back a retained array of CFString that we now own.
     let array: CFRetained<CFArray<CFString>> = unsafe { CFRetained::from_raw(raw.cast()) };
-    (0..array.len())
+    Ok((0..array.len())
         .filter_map(|index| array.get(index))
         .map(|name| name.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect())
+}
+
+fn names(element: &AXUIElement, list: NameList) -> String {
+    match name_list(element, list) {
+        Ok(items) => items.join(", "),
+        Err(err) => error_name(err),
+    }
 }
 
 fn copy_param(
@@ -2368,11 +2743,13 @@ fn truncate(text: &str, max: usize) -> String {
 
 /// Word ranges in UTF-16 units, split on whitespace.
 fn word_ranges(units: &[u16]) -> Vec<(usize, usize)> {
-    let is_space = |unit: u16| char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace);
+    let is_break = |unit: u16| {
+        unit == 0xFFFC || char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace)
+    };
     let mut words = Vec::new();
     let mut start = None;
     for (index, &unit) in units.iter().enumerate() {
-        match (start, is_space(unit)) {
+        match (start, is_break(unit)) {
             (None, false) => start = Some(index),
             (Some(from), true) => {
                 words.push((from, index));
@@ -2391,6 +2768,102 @@ struct Edit {
     start: usize,
     end: usize,
     replacement: String,
+}
+
+/// Trims any common UTF-16 prefix and suffix between `orig_units[edit.start..edit.end]` and
+/// `edit.replacement`, without splitting UTF-16 surrogate pairs. Returns `None` if identical.
+fn build_edits(
+    original: &str,
+    corrected: &str,
+    units: &[u16],
+    protected: &[(usize, usize)],
+    write: SpanWrite,
+) -> Vec<Edit> {
+    word_edits(original, corrected)
+        .into_iter()
+        .filter(|edit| {
+            let blocked = if write == SpanWrite::CaretKeys {
+                overlaps_any(edit.start, edit.end, protected)
+            } else {
+                touches(edit.start, edit.end, protected)
+            };
+            println!(
+                "{} {}..{} {:?}",
+                if blocked { "drop" } else { "keep" },
+                edit.start,
+                edit.end,
+                edit.replacement
+            );
+            !blocked
+        })
+        .filter_map(|edit| {
+            if write == SpanWrite::CaretKeys {
+                let (old_start, old_end) = (edit.start, edit.end);
+                let trimmed = trim_edit(units, &edit);
+                if let Some(ref next) = trimmed {
+                    let del = utf16_slice(units, next.start, next.end).chars().count();
+                    println!(
+                        "trim {old_start}..{old_end} -> {}..{} (del {del}, ins {:?})",
+                        next.start, next.end, next.replacement
+                    );
+                }
+                trimmed
+            } else {
+                Some(edit)
+            }
+        })
+        .collect()
+}
+
+fn trim_edit(orig_units: &[u16], edit: &Edit) -> Option<Edit> {
+    let orig = orig_units.get(edit.start..edit.end)?;
+    let repl: Vec<u16> = edit.replacement.encode_utf16().collect();
+
+    let mut prefix = 0;
+    while prefix < orig.len() && prefix < repl.len() && orig[prefix] == repl[prefix] {
+        prefix += 1;
+    }
+    if prefix > 0 && (0xD800..=0xDBFF).contains(&orig[prefix - 1]) {
+        prefix -= 1;
+    }
+
+    let mut suffix = 0;
+    while suffix < (orig.len() - prefix)
+        && suffix < (repl.len() - prefix)
+        && orig[orig.len() - 1 - suffix] == repl[repl.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    if suffix > 0 && (0xDC00..=0xDFFF).contains(&orig[orig.len() - suffix]) {
+        suffix -= 1;
+    }
+
+    let start = edit.start + prefix;
+    let end = edit.end - suffix;
+    let replacement = String::from_utf16_lossy(&repl[prefix..repl.len() - suffix]);
+    if start == end && replacement.is_empty() {
+        None
+    } else {
+        Some(Edit {
+            start,
+            end,
+            replacement,
+        })
+    }
+}
+
+/// Adjusts a pre-edit UTF-16 caret offset for `edits` (sorted ascending, non-overlapping)
+/// as they are applied from last to first.
+fn adjust_caret_offset(mut caret: usize, edits: &[Edit]) -> usize {
+    for edit in edits.iter().rev() {
+        let repl_len = edit.replacement.encode_utf16().count();
+        if caret >= edit.end {
+            caret = caret.saturating_sub(edit.end.saturating_sub(edit.start)) + repl_len;
+        } else if caret > edit.start {
+            caret = edit.start + repl_len;
+        }
+    }
+    caret
 }
 
 /// Word-level edits that turn `original` into `corrected`, in UTF-16 offsets of `original`.
@@ -2486,6 +2959,10 @@ fn lcs_pairs(left: &[String], right: &[String]) -> Vec<(usize, usize)> {
 }
 
 /// A span overlaps a protected range, or shares an edge with one.
+fn overlaps_any(start: usize, end: usize, protected: &[(usize, usize)]) -> bool {
+    protected.iter().any(|&(from, to)| start < to && from < end)
+}
+
 fn touches(start: usize, end: usize, protected: &[(usize, usize)]) -> bool {
     protected.iter().any(|&(from, to)| {
         let overlaps = start < to && from < end;
@@ -2729,6 +3206,7 @@ impl PickleReader<'_> {
 const KEY_A: CGKeyCode = 0;
 const KEY_C: CGKeyCode = 8;
 const KEY_V: CGKeyCode = 9;
+const KEY_BACKSPACE: CGKeyCode = 0x33;
 /// Tells clipboard managers to skip a short-lived pasteboard write.
 const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
 /// How many cmd-A presses `post_command_key` has posted.
@@ -2879,6 +3357,127 @@ fn post_unicode(text: &str) -> Result<()> {
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         }
         thread::sleep(Duration::from_millis(12));
+    }
+    Ok(())
+}
+
+fn marker_offset(composer: &AXUIElement, doc_start: &CFType, marker: &CFType) -> Option<usize> {
+    let pair = CFArray::<CFType>::from_objects(&[doc_start, marker]);
+    let range = copy_param(composer, "AXTextMarkerRangeForUnorderedTextMarkers", &pair).ok()?;
+    let text = copy_param(composer, "AXStringForTextMarkerRange", &range).ok()?;
+    let string = text.downcast::<CFString>().ok()?;
+    Some(string.to_string().encode_utf16().count())
+}
+
+fn doc_start_marker(
+    composer: &AXUIElement,
+    table: Option<&Markers>,
+) -> std::result::Result<CFRetained<CFType>, AXError> {
+    if let Some(start) = table.and_then(|t| t.first()).and_then(Option::as_ref) {
+        return Ok(start.clone());
+    }
+    let whole = copy_param(composer, "AXTextMarkerRangeForUIElement", composer)?
+        .downcast::<AXTextMarkerRange>()
+        .map_err(|_| AXError::IllegalArgument)?;
+    // SAFETY: `whole` is a live AXTextMarkerRange.
+    let start = unsafe { whole.start_marker() };
+    Ok(start.into())
+}
+
+fn current_marker_caret(composer: &AXUIElement, table: Option<&Markers>) -> Option<usize> {
+    let doc_start = doc_start_marker(composer, table).ok()?;
+    let current = copy_attr(composer, "AXSelectedTextMarkerRange")
+        .ok()?
+        .downcast::<AXTextMarkerRange>()
+        .ok()?;
+    // SAFETY: `current` is a live AXTextMarkerRange.
+    let cur_start: CFRetained<CFType> = unsafe { current.start_marker() }.into();
+    // SAFETY: `current` is a live AXTextMarkerRange.
+    let cur_end: CFRetained<CFType> = unsafe { current.end_marker() }.into();
+    let start_off = marker_offset(composer, &doc_start, &cur_start)?;
+    let end_off = marker_offset(composer, &doc_start, &cur_end)?;
+    (start_off == end_off).then_some(start_off)
+}
+
+/// Sets a collapsed (`pos..pos`) marker caret and waits up to 500 ms for
+/// `AXSelectedTextMarkerRange` to settle at `pos..pos` in marker offsets.
+fn set_collapsed_caret(
+    composer: &AXUIElement,
+    table: Option<&Markers>,
+    pos: usize,
+) -> Result<Duration> {
+    let doc_start = doc_start_marker(composer, table)
+        .map_err(|status| format!("AXTextMarkerRangeForUIElement: {}", error_name(status)))?;
+    let target = span_marker_range(composer, table, pos, pos)
+        .map_err(|status| format!("collapsed marker {pos}..{pos}: {}", error_name(status)))?;
+    let started = Instant::now();
+    let status = set_attr(composer, "AXSelectedTextMarkerRange", &target);
+    report(&format!("set collapsed caret {pos}..{pos}"), status);
+    if status != AXError::Success {
+        return Err(format!("set collapsed caret: {}", error_name(status)));
+    }
+    let deadline = started + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if let Ok(current) = copy_attr(composer, "AXSelectedTextMarkerRange")
+            && let Ok(range) = current.downcast::<AXTextMarkerRange>()
+        {
+            // SAFETY: `range` is a live AXTextMarkerRange.
+            let cur_start: CFRetained<CFType> = unsafe { range.start_marker() }.into();
+            // SAFETY: `range` is a live AXTextMarkerRange.
+            let cur_end: CFRetained<CFType> = unsafe { range.end_marker() }.into();
+            if marker_offset(composer, &doc_start, &cur_start) == Some(pos)
+                && marker_offset(composer, &doc_start, &cur_end) == Some(pos)
+            {
+                return Ok(started.elapsed());
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    println!(
+        "collapsed caret timeout: AXSelectedTextRange={:?}, AXSelectedText={:?}",
+        selected_range(composer),
+        text_attr(composer, "AXSelectedText")
+    );
+    Err("collapsed caret did not settle at expected marker".into())
+}
+
+/// Sends `delete_count` Backspaces followed by `text` in chunks of up to 20 UTF-16 units
+/// via a Private `CGEventSource` on the HID event tap, with no modifiers.
+fn post_backspaces_and_unicode(delete_count: usize, text: &str) -> Result<()> {
+    wait_for_modifiers_released()?;
+    let frontmost = frontmost_bundle_id();
+    if frontmost != target_bundle_id() {
+        return Err(format!("{frontmost} is frontmost, not Slack; not typing"));
+    }
+    let source = CGEventSource::new(CGEventSourceStateID::Private);
+    for _ in 0..delete_count {
+        for key_down in [true, false] {
+            let event = CGEvent::new_keyboard_event(source.as_deref(), KEY_BACKSPACE, key_down)
+                .ok_or("CGEventCreateKeyboardEvent failed for Backspace")?;
+            CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        }
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut offset = 0;
+    while offset < units.len() {
+        let mut end = (offset + 20).min(units.len());
+        if end < units.len() && (0xD800..=0xDBFF).contains(&units[end - 1]) {
+            end -= 1;
+        }
+        let chunk = &units[offset..end];
+        let len = u64::try_from(chunk.len()).map_err(|err| err.to_string())?;
+        for key_down in [true, false] {
+            let event = CGEvent::new_keyboard_event(source.as_deref(), 0, key_down)
+                .ok_or("CGEventCreateKeyboardEvent failed for Unicode")?;
+            CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+            // SAFETY: `chunk` holds `len` valid UTF-16 code units for the duration of the call.
+            unsafe {
+                CGEvent::keyboard_set_unicode_string(Some(&event), len, chunk.as_ptr());
+            }
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        }
+        offset = end;
     }
     Ok(())
 }
@@ -3128,15 +3727,22 @@ fn set_attr(element: &AXUIElement, name: &str, value: &CFType) -> AXError {
     unsafe { element.set_attribute_value(&attribute, value) }
 }
 
-fn is_settable(element: &AXUIElement, name: &str) -> String {
+fn is_settable_bool(element: &AXUIElement, name: &str) -> std::result::Result<bool, AXError> {
     let attribute = CFString::from_str(name);
     let mut settable = 0;
     // SAFETY: `settable` outlives the call.
     let status = unsafe { element.is_attribute_settable(&attribute, NonNull::from(&mut settable)) };
     if status == AXError::Success {
-        (settable != 0).to_string()
+        Ok(settable != 0)
     } else {
-        error_name(status)
+        Err(status)
+    }
+}
+
+fn is_settable(element: &AXUIElement, name: &str) -> String {
+    match is_settable_bool(element, name) {
+        Ok(val) => val.to_string(),
+        Err(status) => error_name(status),
     }
 }
 
@@ -3490,6 +4096,53 @@ mod tests {
         ];
         let parsed = parse_custom_data(&pack_pickle(&entries)).unwrap();
         assert_eq!(parsed, entries);
+    }
+
+    #[test]
+    fn trim_edit_shrinks_insertions_transpositions_and_deletions() {
+        let trim = |orig: &str, repl: &str| {
+            let units: Vec<u16> = orig.encode_utf16().collect();
+            super::trim_edit(
+                &units,
+                &super::Edit {
+                    start: 0,
+                    end: units.len(),
+                    replacement: repl.into(),
+                },
+            )
+            .map(|e| (e.start, e.end, e.replacement))
+        };
+
+        assert_eq!(
+            trim("acommodation", "accommodation"),
+            Some((2, 2, "c".into()))
+        );
+        assert_eq!(trim("enviroment", "environment"), Some((6, 6, "n".into())));
+        assert_eq!(trim("wrold", "world"), Some((1, 3, "or".into())));
+        assert_eq!(trim("teh", "the"), Some((1, 3, "he".into())));
+        assert_eq!(trim("helllo", "hello"), Some((4, 5, String::new())));
+        assert_eq!(trim("same", "same"), None);
+    }
+
+    #[test]
+    fn adjust_caret_offset_tracks_multi_span_edits() {
+        // Two edits: 2..2 insert "c" (+1) and 10..13 replace "rob" -> "orld" (+1).
+        let edits = vec![
+            super::Edit {
+                start: 2,
+                end: 2,
+                replacement: "c".into(),
+            },
+            super::Edit {
+                start: 10,
+                end: 13,
+                replacement: "orld".into(),
+            },
+        ];
+        assert_eq!(super::adjust_caret_offset(0, &edits), 0);
+        assert_eq!(super::adjust_caret_offset(6, &edits), 7);
+        assert_eq!(super::adjust_caret_offset(11, &edits), 15);
+        assert_eq!(super::adjust_caret_offset(20, &edits), 22);
     }
 }
 
