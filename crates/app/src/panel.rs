@@ -20,7 +20,6 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use nsh_core::access::Capabilities;
 use nsh_platform_macos::{
     AppOptions, AppView, Root,
     objc2::{
@@ -35,10 +34,10 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString},
 };
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
 use slacker_ui::{
     FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FixPanelContent,
-    FixPanelView,
+    FixPanelView, MIN_PANEL_HEIGHT, PANEL_WIDTH, estimate_panel_height, fix_panel_capabilities,
 };
 
 #[cfg(test)]
@@ -48,27 +47,12 @@ use slacker_ui::FallbackReason;
 const PANEL_WIDTH_PT: i32 = 420;
 /// Minimum panel height in integer points (shared with [`AppOptions`]).
 const MIN_PANEL_HEIGHT_PT: i32 = 156;
-/// Default panel width in `AppKit` points.
-pub(crate) const PANEL_WIDTH: f64 = 420.0;
-/// Minimum panel height in `AppKit` points.
-pub(crate) const MIN_PANEL_HEIGHT: f64 = 156.0;
-/// Maximum panel height in `AppKit` points.
-pub(crate) const MAX_PANEL_HEIGHT: f64 = 320.0;
 /// Gap between the anchored text field frame and the panel.
 pub(crate) const ANCHOR_GAP: f64 = 8.0;
 /// Minimum inset from screen visible frame edges.
 pub(crate) const SCREEN_MARGIN: f64 = 8.0;
 /// macOS virtual key code for Escape (`kVK_Escape`).
 const ESCAPE_KEY_CODE: u16 = 53;
-
-/// Estimated characters per wrapped line inside the suggested-text body.
-const APPROX_CHARS_PER_LINE: usize = 54;
-/// Vertical chrome (header, message, footer, padding, gaps) excluding body text.
-const BASE_CHROME_HEIGHT: f64 = 112.0;
-/// Vertical padding added when a secondary detail line is present.
-const DETAIL_EXTRA_HEIGHT: f64 = 20.0;
-/// Estimated line height of the body text in points.
-const BODY_LINE_HEIGHT: f64 = 19.0;
 
 static NEXT_PANEL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -147,26 +131,6 @@ pub(crate) enum Placement {
     Above,
 }
 
-/// Estimates panel height in points from the suggested text and optional detail line.
-pub(crate) fn estimate_panel_height(suggested_text: &str, detail: Option<&str>) -> f64 {
-    let lines: usize = suggested_text
-        .split('\n')
-        .map(|line| {
-            let chars = line.chars().count();
-            chars.max(1).div_ceil(APPROX_CHARS_PER_LINE)
-        })
-        .sum::<usize>()
-        .max(1);
-    let lines_f = f64::from(u32::try_from(lines).unwrap_or(u32::MAX));
-    let detail_height = if detail.is_some_and(|s| !s.is_empty()) {
-        DETAIL_EXTRA_HEIGHT
-    } else {
-        0.0
-    };
-    let raw = BASE_CHROME_HEIGHT + detail_height + lines_f * BODY_LINE_HEIGHT;
-    raw.clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
-}
-
 /// Picks the target screen visible frame for `anchor` across all connected displays.
 pub(crate) fn select_screen_frame(anchor: Rect, screens: &[Rect]) -> Option<Rect> {
     let (cx, cy) = anchor.center();
@@ -242,10 +206,7 @@ pub(crate) const fn is_point_inside(rect: Rect, x: f64, y: f64) -> bool {
 
 /// Builds the NSH [`Root`] for [`FixPanelView`] with least-privilege host capabilities.
 fn fix_panel_root() -> Root {
-    let grants = json!({ "host": [FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS] });
-    let caps = Capabilities::from_json(&grants)
-        .expect("static fix-panel host capability grant JSON must be valid");
-    Root::of::<FixPanelView>().capabilities(caps)
+    Root::of::<FixPanelView>().capabilities(fix_panel_capabilities())
 }
 
 define_class!(
@@ -610,9 +571,8 @@ mod tests {
 
     use super::{
         ANCHOR_GAP, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-        FallbackReason, FixPanelContent, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH,
-        Placement, Rect, SCREEN_MARGIN, estimate_panel_height, fix_panel_root, is_escape_key,
-        is_point_inside, position_panel, select_screen_frame,
+        FallbackReason, FixPanelContent, PANEL_WIDTH, Placement, Rect, SCREEN_MARGIN,
+        fix_panel_root, is_escape_key, is_point_inside, position_panel, select_screen_frame,
     };
 
     const PRIMARY: Rect = Rect::new(0.0, 0.0, 1440.0, 875.0);
@@ -718,22 +678,6 @@ mod tests {
         assert!(
             !is_point_inside(rect, 250.0, 381.0),
             "expected point above panel outside"
-        );
-    }
-
-    #[test]
-    fn estimates_height_within_bounds() {
-        let short = estimate_panel_height("Hello world", None);
-        assert!(
-            (short - MIN_PANEL_HEIGHT).abs() < f64::EPSILON,
-            "expected short text clamped to MIN_PANEL_HEIGHT, got {short}"
-        );
-
-        let long_text = "word ".repeat(300);
-        let long = estimate_panel_height(&long_text, Some("Guard detail"));
-        assert!(
-            (long - MAX_PANEL_HEIGHT).abs() < f64::EPSILON,
-            "expected long text clamped to MAX_PANEL_HEIGHT, got {long}"
         );
     }
 

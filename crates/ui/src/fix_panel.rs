@@ -3,6 +3,7 @@
 use nsh_base::{button, theme};
 use nsh_core::{
     LiveRegion,
+    access::Capabilities,
     prelude::{
         AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
         Length, ParentElement, Styled, component, host_post, on_host_event, px, scroll, signal,
@@ -11,12 +12,59 @@ use nsh_core::{
 };
 use serde_json::{Value as JsonValue, json};
 
+/// Default panel width in `AppKit` points.
+pub const PANEL_WIDTH: f64 = 420.0;
+/// Minimum panel height in `AppKit` points.
+pub const MIN_PANEL_HEIGHT: f64 = 156.0;
+/// Maximum panel height in `AppKit` points.
+pub const MAX_PANEL_HEIGHT: f64 = 320.0;
+
+/// Estimated characters per wrapped line inside the suggested-text body.
+const APPROX_CHARS_PER_LINE: usize = 54;
+/// Vertical chrome (header, message, footer, padding, gaps) excluding body text.
+const BASE_CHROME_HEIGHT: f64 = 112.0;
+/// Vertical padding added when a secondary detail line is present.
+const DETAIL_EXTRA_HEIGHT: f64 = 20.0;
+/// Estimated line height of the body text in points.
+const BODY_LINE_HEIGHT: f64 = 19.0;
+
 /// Host-to-NSH event updating the displayed fallback/review payload.
 pub const FIX_PANEL_EVENT_SHOW: &str = "fix_panel.show";
 /// NSH-to-host post fired when the user presses Copy.
 pub const FIX_PANEL_POST_COPY: &str = "fix_panel.copy";
 /// NSH-to-host post fired when the user presses Dismiss.
 pub const FIX_PANEL_POST_DISMISS: &str = "fix_panel.dismiss";
+
+/// Estimates panel height in points from the suggested text and optional detail line.
+pub fn estimate_panel_height(suggested_text: &str, detail: Option<&str>) -> f64 {
+    let lines: usize = suggested_text
+        .split('\n')
+        .map(|line| {
+            let chars = line.chars().count();
+            chars.max(1).div_ceil(APPROX_CHARS_PER_LINE)
+        })
+        .sum::<usize>()
+        .max(1);
+    let lines_f = f64::from(u32::try_from(lines).unwrap_or(u32::MAX));
+    let detail_height = if detail.is_some_and(|s| !s.is_empty()) {
+        DETAIL_EXTRA_HEIGHT
+    } else {
+        0.0
+    };
+    let raw = BASE_CHROME_HEIGHT + detail_height + lines_f * BODY_LINE_HEIGHT;
+    raw.clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+}
+
+/// Builds least-privilege NSH host capabilities for [`FixPanelView`].
+///
+/// # Panics
+///
+/// Panics if the static capability grant JSON is rejected by `nsh_core`.
+pub fn fix_panel_capabilities() -> Capabilities {
+    let grants = json!({ "host": [FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS] });
+    Capabilities::from_json(&grants)
+        .expect("static fix-panel host capability grant JSON must be valid")
+}
 
 /// Why a check result was routed to the floating fix panel instead of written in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,7 +405,25 @@ fn panel_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{FallbackReason, FixPanelContent};
+    use super::{
+        FallbackReason, FixPanelContent, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, estimate_panel_height,
+    };
+
+    #[test]
+    fn estimates_height_within_bounds() {
+        let short = estimate_panel_height("Hello world", None);
+        assert!(
+            (short - MIN_PANEL_HEIGHT).abs() < f64::EPSILON,
+            "expected short text clamped to MIN_PANEL_HEIGHT, got {short}"
+        );
+
+        let long_text = "word ".repeat(300);
+        let long = estimate_panel_height(&long_text, Some("Guard detail"));
+        assert!(
+            (long - MAX_PANEL_HEIGHT).abs() < f64::EPSILON,
+            "expected long text clamped to MAX_PANEL_HEIGHT, got {long}"
+        );
+    }
 
     #[test]
     fn round_trips_all_fallback_reasons_through_json() {

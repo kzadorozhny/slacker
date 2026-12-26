@@ -5,6 +5,11 @@ use nsh_core::prelude::{
     FontWeight, Interactive, IntoElement, ParentElement, Styled, component, px, text, view,
 };
 
+/// Default standalone editor window width in points.
+pub const EDITOR_DEFAULT_WIDTH: u16 = 420;
+/// Default standalone editor window height in points.
+pub const EDITOR_DEFAULT_HEIGHT: u16 = 220;
+
 /// Root NSH component rendered inside Slacker's `AppKit` window.
 #[component]
 pub fn App() -> impl IntoElement {

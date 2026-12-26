@@ -2,6 +2,7 @@
 
 use nsh_base::{tab, tabs, theme};
 use nsh_core::{
+    access::Capabilities,
     element::Signal,
     geometry::Axis,
     prelude::{
@@ -12,6 +13,15 @@ use nsh_core::{
 };
 use serde_json::{Value as JsonValue, json};
 
+/// Default Settings window width in points.
+pub const SETTINGS_DEFAULT_WIDTH: u16 = 680;
+/// Default Settings window height in points.
+pub const SETTINGS_DEFAULT_HEIGHT: u16 = 460;
+/// Minimum Settings window content width in points.
+pub const SETTINGS_MIN_WIDTH: u16 = 560;
+/// Minimum Settings window content height in points.
+pub const SETTINGS_MIN_HEIGHT: u16 = 380;
+
 /// Fixed navigation sidebar width in points.
 const SIDEBAR_WIDTH: f32 = 200.0;
 
@@ -19,6 +29,17 @@ const SIDEBAR_WIDTH: f32 = 200.0;
 pub const SETTINGS_EVENT_SELECT_SECTION: &str = "settings.select_section";
 /// NSH-to-host post emitted when the user selects a section in the sidebar.
 pub const SETTINGS_POST_SECTION_CHANGED: &str = "settings.section_changed";
+
+/// Builds least-privilege NSH host capabilities for [`SettingsView`].
+///
+/// # Panics
+///
+/// Panics if the static capability grant JSON is rejected by `nsh_core`.
+pub fn settings_capabilities() -> Capabilities {
+    let grants = json!({ "host": [SETTINGS_POST_SECTION_CHANGED] });
+    Capabilities::from_json(&grants)
+        .expect("static settings host capability grant JSON must be valid")
+}
 
 /// Top-level navigation sections in the Settings window shell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

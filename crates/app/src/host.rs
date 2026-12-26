@@ -12,6 +12,7 @@ use nsh_platform_macos::{
     objc2_foundation::{NSPoint, NSRect, NSSize, NSString},
     set_ui_sets,
 };
+use slacker_ui::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH};
 
 use crate::{
     hotkey::{GlobalHotkey, HotkeySpec},
@@ -20,8 +21,6 @@ use crate::{
     settings_window::SettingsWindow,
 };
 
-const WINDOW_WIDTH: i32 = 420;
-const WINDOW_HEIGHT: i32 = 220;
 const EDITOR_TITLE: &str = "Slacker";
 
 struct LiveEditor {
@@ -49,7 +48,10 @@ impl EditorWindow {
         }
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(f64::from(WINDOW_WIDTH), f64::from(WINDOW_HEIGHT)),
+            NSSize::new(
+                f64::from(EDITOR_DEFAULT_WIDTH),
+                f64::from(EDITOR_DEFAULT_HEIGHT),
+            ),
         );
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -80,7 +82,10 @@ impl EditorWindow {
             self.mtm,
             AppOptions {
                 title: String::from(EDITOR_TITLE),
-                size: (WINDOW_WIDTH, WINDOW_HEIGHT),
+                size: (
+                    i32::from(EDITOR_DEFAULT_WIDTH),
+                    i32::from(EDITOR_DEFAULT_HEIGHT),
+                ),
                 ..AppOptions::default()
             },
         );

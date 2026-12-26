@@ -13,7 +13,6 @@ use std::{
 };
 
 use dispatch2::DispatchQueue;
-use nsh_core::access::Capabilities;
 use nsh_platform_macos::{
     AppOptions, AppView, Root,
     objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained},
@@ -22,19 +21,12 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSPoint, NSRect, NSSize, NSString},
 };
-use serde_json::json;
 use slacker_ui::{
-    SETTINGS_EVENT_SELECT_SECTION, SETTINGS_POST_SECTION_CHANGED, SettingsSection, SettingsView,
+    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
+    SettingsView, settings_capabilities,
 };
 
-/// Initial Settings window width in integer points (shared with [`AppOptions`]).
-const WINDOW_WIDTH_PT: i16 = 680;
-/// Initial Settings window height in integer points (shared with [`AppOptions`]).
-const WINDOW_HEIGHT_PT: i16 = 460;
-/// Minimum content width in `AppKit` points.
-const MIN_WINDOW_WIDTH: f64 = 560.0;
-/// Minimum content height in `AppKit` points.
-const MIN_WINDOW_HEIGHT: f64 = 380.0;
 /// Window title shown in the macOS title bar.
 const WINDOW_TITLE: &str = "Slacker Settings";
 /// `NSWindow` autosave name for persisting window frame across launches.
@@ -51,10 +43,7 @@ thread_local! {
 
 /// Builds the NSH [`Root`] for [`SettingsView`] with least-privilege host capabilities.
 fn settings_root() -> Root {
-    let grants = json!({ "host": [SETTINGS_POST_SECTION_CHANGED] });
-    let caps = Capabilities::from_json(&grants)
-        .expect("static settings host capability grant JSON must be valid");
-    Root::of::<SettingsView>().capabilities(caps)
+    Root::of::<SettingsView>().capabilities(settings_capabilities())
 }
 
 /// Callback invoked on the main thread when the user selects a section in the UI.
@@ -83,7 +72,10 @@ impl SettingsState {
             self.mtm,
             AppOptions {
                 title: String::from(WINDOW_TITLE),
-                size: (i32::from(WINDOW_WIDTH_PT), i32::from(WINDOW_HEIGHT_PT)),
+                size: (
+                    i32::from(SETTINGS_DEFAULT_WIDTH),
+                    i32::from(SETTINGS_DEFAULT_HEIGHT),
+                ),
                 ..AppOptions::default()
             },
         );
@@ -252,7 +244,10 @@ impl Drop for SettingsWindow {
 fn create_settings_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let rect = NSRect::new(
         NSPoint::new(0.0, 0.0),
-        NSSize::new(f64::from(WINDOW_WIDTH_PT), f64::from(WINDOW_HEIGHT_PT)),
+        NSSize::new(
+            f64::from(SETTINGS_DEFAULT_WIDTH),
+            f64::from(SETTINGS_DEFAULT_HEIGHT),
+        ),
     );
     let style =
         NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable;
@@ -274,7 +269,10 @@ fn create_settings_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
         window.setReleasedWhenClosed(false);
     }
     window.setTitle(&NSString::from_str(WINDOW_TITLE));
-    window.setContentMinSize(NSSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT));
+    window.setContentMinSize(NSSize::new(
+        f64::from(SETTINGS_MIN_WIDTH),
+        f64::from(SETTINGS_MIN_HEIGHT),
+    ));
     window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
 
     let autosave_name = NSString::from_str(FRAME_AUTOSAVE_NAME);
@@ -307,8 +305,8 @@ mod tests {
     use nsh_testing::Headless;
 
     use super::{
-        SETTINGS_EVENT_SELECT_SECTION, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
-        SettingsView, WINDOW_HEIGHT_PT, WINDOW_WIDTH_PT, settings_root,
+        SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
+        SETTINGS_POST_SECTION_CHANGED, SettingsSection, SettingsView, settings_root,
     };
 
     fn start_headless_settings(channel: HostChannel) -> Headless {
@@ -317,8 +315,8 @@ mod tests {
         config.ui_sets = vec![nsh_base::registry()];
         let mut app = Headless::start(config).expect("headless NSH engine should start");
         let viewport = Size::new(
-            Points(f32::from(WINDOW_WIDTH_PT)),
-            Points(f32::from(WINDOW_HEIGHT_PT)),
+            Points(f32::from(SETTINGS_DEFAULT_WIDTH)),
+            Points(f32::from(SETTINGS_DEFAULT_HEIGHT)),
         );
         app.set_viewport(viewport)
             .expect("viewport should update to Settings window size");
@@ -463,8 +461,8 @@ mod tests {
         config.ui_sets = vec![nsh_base::registry()];
         config.environment.os = Os::MacOs;
         config.viewport = Size::new(
-            Points(f32::from(WINDOW_WIDTH_PT)),
-            Points(f32::from(WINDOW_HEIGHT_PT)),
+            Points(f32::from(SETTINGS_DEFAULT_WIDTH)),
+            Points(f32::from(SETTINGS_DEFAULT_HEIGHT)),
         );
         let mut app = Headless::start(config).expect("headless NSH engine should start");
         app.first_render().expect("initial render should complete");

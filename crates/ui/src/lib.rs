@@ -7,11 +7,14 @@ mod app;
 mod fix_panel;
 mod settings;
 
-pub use app::App;
+pub use app::{App, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH};
 pub use fix_panel::{
     FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FallbackReason,
-    FixPanelContent, FixPanelView,
+    FixPanelContent, FixPanelView, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH,
+    estimate_panel_height, fix_panel_capabilities,
 };
 pub use settings::{
-    SETTINGS_EVENT_SELECT_SECTION, SETTINGS_POST_SECTION_CHANGED, SettingsSection, SettingsView,
+    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
+    SettingsView, settings_capabilities,
 };
