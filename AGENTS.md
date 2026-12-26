@@ -29,6 +29,20 @@ Rust style follows the `beautiful-rust:rust-best-practices` skill.
 When the current structure makes a change awkward, propose a preparatory refactor and wait for
 approval. It lands as its own `refactor:` commit. File a declined or out-of-scope refactor in Beads.
 
+### Workspace layout
+
+Follow the workspace crate naming convention:
+
+- Folder paths under `crates/` are short, lowercase, unprefixed nouns (`crates/app`, `crates/ui`,
+  `crates/test`, `crates/build`; future `crates/ax`, `crates/llm`, `crates/core` only when
+  justified).
+- `Cargo.toml` package names are `slacker-<folder>`, except `crates/app` (`name = "slacker"`).
+- Only `crates/app` (`slacker`) and `crates/build` (`slacker-build`) are runnable binaries; library
+  crates never depend on `crates/app`; `crates/test` (`slacker-test`) is `[dev-dependencies]` only.
+- Register every crate explicitly in root `Cargo.toml` `[workspace].members` (and library crates in
+  `[workspace.dependencies]`), keeping `default-members = ["crates/app"]`, and always reference
+  crates by package name (`cargo -p slacker-...`).
+
 ## Workflow
 
 ### Maintain `docs/`

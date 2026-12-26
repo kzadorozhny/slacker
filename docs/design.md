@@ -43,7 +43,7 @@ All providers sit behind a single backend abstraction that shares copy-editing r
 
 ### Platform & Tooling
 
-Slacker is built as a native Rust/macOS application with native UI bindings ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)), orchestrated via declarative Cargo and `mise` tasks rather than ad-hoc shell scripts ([0005](decisions/0005-mise-and-cargo-build-tooling.md)).
+Slacker is built as a native Rust/macOS application with native UI bindings ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)), orchestrated via declarative Cargo and `mise` tasks rather than ad-hoc shell scripts ([0005](decisions/0005-mise-and-cargo-build-tooling.md)). Workspace crates live under short, unprefixed folders in `crates/` with `slacker-`-prefixed package names (except `crates/app` as `slacker`) and explicit `[workspace].members` registration ([0011](decisions/0011-workspace-crate-naming.md)).
 
 ### Testing & Verification
 

@@ -18,7 +18,7 @@ const LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LAUNCH_POLL_ATTEMPTS: usize = 40;
 const FORWARDED_ENV_VARS: &[&str] = &["NSH_FPS", "RUST_LOG"];
 
-/// How `multitool run` launches the freshly bundled app.
+/// How `slacker-build run` launches the freshly bundled app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaunchMode {
     /// Launch via `LaunchServices` (`open -n`), forwarding debug env vars.

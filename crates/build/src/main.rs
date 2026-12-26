@@ -19,7 +19,7 @@ use crate::signing::SigningMode;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "multitool",
+    name = "slacker-build",
     about = "Repository build, packaging, signing, launch, and log tooling for Slacker"
 )]
 struct Cli {
@@ -133,15 +133,16 @@ mod tests {
 
     #[test]
     fn parses_init_signing_defaults_and_override() {
-        let cli = Cli::try_parse_from(["multitool", "init-signing"])
+        let cli = Cli::try_parse_from(["slacker-build", "init-signing"])
             .expect("default init-signing should parse");
         assert!(
             matches!(cli.command, Command::InitSigning { identity } if identity == SIGNING_IDENTITY),
             "expected default signing identity"
         );
 
-        let cli = Cli::try_parse_from(["multitool", "init-signing", "--identity", "Custom Cert"])
-            .expect("custom init-signing should parse");
+        let cli =
+            Cli::try_parse_from(["slacker-build", "init-signing", "--identity", "Custom Cert"])
+                .expect("custom init-signing should parse");
         assert!(
             matches!(cli.command, Command::InitSigning { identity } if identity == "Custom Cert"),
             "expected custom signing identity"
@@ -150,7 +151,7 @@ mod tests {
 
     #[test]
     fn parses_bundle_and_run_flags() {
-        let cli = Cli::try_parse_from(["multitool", "bundle"]).expect("default bundle parses");
+        let cli = Cli::try_parse_from(["slacker-build", "bundle"]).expect("default bundle parses");
         match cli.command {
             Command::Bundle(args) => {
                 assert_eq!(
@@ -162,7 +163,7 @@ mod tests {
             other => panic!("expected Bundle, got {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["multitool", "run", "--release", "--ad-hoc"])
+        let cli = Cli::try_parse_from(["slacker-build", "run", "--release", "--ad-hoc"])
             .expect("release ad-hoc run parses");
         match cli.command {
             Command::Run(args) => {
@@ -180,7 +181,8 @@ mod tests {
             other => panic!("expected Run, got {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["multitool", "run", "--direct"]).expect("direct run parses");
+        let cli =
+            Cli::try_parse_from(["slacker-build", "run", "--direct"]).expect("direct run parses");
         match cli.command {
             Command::Run(args) => {
                 assert_eq!(args.launch_mode(), LaunchMode::Direct, "--direct mode");
@@ -188,7 +190,7 @@ mod tests {
             other => panic!("expected Run, got {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["multitool", "run", "--foreground"])
+        let cli = Cli::try_parse_from(["slacker-build", "run", "--foreground"])
             .expect("foreground run alias parses");
         match cli.command {
             Command::Run(args) => {
@@ -201,7 +203,7 @@ mod tests {
             other => panic!("expected Run, got {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["multitool", "bundle", "--sign", "My ID"])
+        let cli = Cli::try_parse_from(["slacker-build", "bundle", "--sign", "My ID"])
             .expect("signed bundle parses");
         match cli.command {
             Command::Bundle(args) => {
@@ -221,32 +223,33 @@ mod tests {
     #[test]
     fn rejects_conflicting_and_invalid_flags() {
         assert!(
-            Cli::try_parse_from(["multitool", "bundle", "--ad-hoc", "--sign", "My ID"]).is_err(),
+            Cli::try_parse_from(["slacker-build", "bundle", "--ad-hoc", "--sign", "My ID"])
+                .is_err(),
             "conflicting signing flags should fail"
         );
         assert!(
-            Cli::try_parse_from(["multitool", "bundle", "--sign"]).is_err(),
+            Cli::try_parse_from(["slacker-build", "bundle", "--sign"]).is_err(),
             "missing --sign value should fail"
         );
         assert!(
-            Cli::try_parse_from(["multitool", "logs", "--last"]).is_err(),
+            Cli::try_parse_from(["slacker-build", "logs", "--last"]).is_err(),
             "missing --last value should fail"
         );
         assert!(
-            Cli::try_parse_from(["multitool", "unknown"]).is_err(),
+            Cli::try_parse_from(["slacker-build", "unknown"]).is_err(),
             "unknown subcommand should fail"
         );
     }
 
     #[test]
     fn parses_logs_modes() {
-        let cli = Cli::try_parse_from(["multitool", "logs"]).expect("default logs parses");
+        let cli = Cli::try_parse_from(["slacker-build", "logs"]).expect("default logs parses");
         assert!(
             matches!(cli.command, Command::Logs { last: None }),
             "expected streaming logs mode"
         );
 
-        let cli = Cli::try_parse_from(["multitool", "logs", "--last", "10m"])
+        let cli = Cli::try_parse_from(["slacker-build", "logs", "--last", "10m"])
             .expect("logs --last parses");
         assert!(
             matches!(cli.command, Command::Logs { last: Some(d) } if d == "10m"),

@@ -1,4 +1,4 @@
-//! Shared workspace paths and app bundle constants for multitool.
+//! Shared workspace paths and app bundle constants for slacker-build.
 
 use std::env;
 use std::ffi::OsStr;

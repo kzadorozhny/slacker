@@ -1391,14 +1391,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "multitool"
-version = "0.1.0"
-dependencies = [
- "clap",
- "duct",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2579,6 +2571,14 @@ dependencies = [
  "slacker-ui",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "slacker-build"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "duct",
 ]
 
 [[package]]

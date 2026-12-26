@@ -26,25 +26,25 @@ depends = ["fmt-check", "lint", "test"]
 
 [tasks.init-signing]
 description = "Create and trust the local self-signed code-signing certificate"
-run = "cargo run -p multitool -- init-signing"
+run = "cargo run -p slacker-build -- init-signing"
 
 [tasks.bundle]
 description = "Build and sign dist/Slacker.app"
 usage = '''
 flag "--release" help="Build with the release profile"
 '''
-run = 'cargo run -p multitool -- bundle ${usage_release:+--release}'
+run = 'cargo run -p slacker-build -- bundle ${usage_release:+--release}'
 
 [tasks.app]
 description = "Rebuild, sign, and launch dist/Slacker.app"
 usage = '''
 flag "--release" help="Build with the release profile"
 '''
-run = 'cargo run -p multitool -- run ${usage_release:+--release}'
+run = 'cargo run -p slacker-build -- run ${usage_release:+--release}'
 
 [tasks.logs]
 description = "Stream Slacker logs from the unified macOS log"
-run = "cargo run -p multitool -- logs"
+run = "cargo run -p slacker-build -- logs"
 
 [tasks.bd-sync]
 description = "Push Beads issues to GitHub Issues (one-way)"

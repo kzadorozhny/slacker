@@ -1,7 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-default-members = ["crates/slacker"]
+members = [
+    "crates/app",
+    "crates/build",
+    "crates/ui",
+]
+default-members = ["crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,7 +34,7 @@ objc2-core-graphics = { version = "0.3", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 oslog = "0.2"
 serde_json = "1"
-slacker-ui = { path = "crates/slacker-ui" }
+slacker-ui = { path = "crates/ui" }
 tokio = { version = "1", default-features = false }
 zeroize = "1"
 

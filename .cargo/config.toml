@@ -1,4 +1,4 @@
-# Match `LSMinimumSystemVersion = "26.0"` in `crates/multitool/src/plist.rs` so
+# Match `LSMinimumSystemVersion = "26.0"` in `crates/build/src/plist.rs` so
 # macOS links `/usr/lib/swift/libswift_Concurrency.dylib` directly instead of
 # `@rpath/libswift_Concurrency.dylib` (needed by `foundation-models`).
 [env]

@@ -7,7 +7,7 @@ use log::{LevelFilter, Log as _};
 use nsh_engine::logging::{LogOptions, install, log_dir};
 use oslog::OsLogger;
 
-/// Unified logging (`os_log`) subsystem matching `crates/multitool/src/logs.rs`.
+/// Unified logging (`os_log`) subsystem matching `crates/build/src/logs.rs`.
 pub(crate) const LOG_SUBSYSTEM: &str = "com.kzadorozhny.slacker";
 
 /// Whether log records are also written to stderr alongside `os_log` and `app.log`.
@@ -67,7 +67,7 @@ mod tests {
     fn subsystem_matches_bundle_identifier() {
         assert_eq!(
             LOG_SUBSYSTEM, "com.kzadorozhny.slacker",
-            "log subsystem must match multitool LOG_SUBSYSTEM"
+            "log subsystem must match slacker-build LOG_SUBSYSTEM"
         );
     }
 
