@@ -21,7 +21,7 @@ mod backend;
     not(test),
     expect(dead_code, reason = "wired into hotkey flow in slacker-y9x")
 )]
-mod gateway;
+mod claude;
 mod host;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod menu;

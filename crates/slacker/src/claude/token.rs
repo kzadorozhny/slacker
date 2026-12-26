@@ -27,7 +27,7 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
-/// Validated gateway credential.
+/// Validated Claude API credential.
 ///
 /// Intentionally omits `Display` and `Clone`, prints `<redacted>` in `Debug`,
 /// and zeroizes its backing storage when dropped.

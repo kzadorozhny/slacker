@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
-use super::error::GatewayError;
+use super::error::ClaudeError;
 use super::token::Token;
 
 /// Default execution timeout for `apiKeyHelper`.
@@ -72,11 +72,11 @@ fn kill_process_group(pgid: u32) {
 /// `/etc/paths.d/*`, sets `HOME` and cwd to `$HOME`, detaches stdin, drains
 /// stdout/stderr with bounded buffers, and kills the entire process group on
 /// timeout or cancellation.
-pub(crate) async fn run_helper(command: &str, timeout: Duration) -> Result<Token, GatewayError> {
+pub(crate) async fn run_helper(command: &str, timeout: Duration) -> Result<Token, ClaudeError> {
     let home = std::env::var_os("HOME")
         .filter(|val| !val.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| GatewayError::HelperFailed("HOME is not set".into()))?;
+        .ok_or_else(|| ClaudeError::HelperFailed("HOME is not set".into()))?;
     run_helper_with_home(command, &home, timeout).await
 }
 
@@ -84,7 +84,7 @@ pub(crate) async fn run_helper_with_home(
     command: &str,
     home: &Path,
     timeout: Duration,
-) -> Result<Token, GatewayError> {
+) -> Result<Token, ClaudeError> {
     let path_env = build_helper_path(home);
     let mut child = Command::new("/bin/sh")
         .args(["-c", command])
@@ -97,7 +97,7 @@ pub(crate) async fn run_helper_with_home(
         .process_group(0)
         .kill_on_drop(false)
         .spawn()
-        .map_err(|err| GatewayError::HelperFailed(format!("failed to spawn /bin/sh: {err}")))?;
+        .map_err(|err| ClaudeError::HelperFailed(format!("failed to spawn /bin/sh: {err}")))?;
 
     let mut group_guard = ProcessGroupGuard::new(child.id());
     let stdout = child.stdout.take();
@@ -117,7 +117,7 @@ pub(crate) async fn run_helper_with_home(
         // Kill the entire process group (including grandchildren) and reap the shell.
         group_guard.kill_now();
         let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-        return Err(GatewayError::HelperFailed(format!(
+        return Err(ClaudeError::HelperFailed(format!(
             "timed out after {}s",
             timeout.as_secs()
         )));
@@ -128,19 +128,19 @@ pub(crate) async fn run_helper_with_home(
     group_guard.disarm();
 
     let status = status_res
-        .map_err(|err| GatewayError::HelperFailed(format!("failed waiting on helper: {err}")))?;
+        .map_err(|err| ClaudeError::HelperFailed(format!("failed waiting on helper: {err}")))?;
     if !status.success() {
         let detail = status.code().map_or_else(
             || String::from("terminated by signal"),
             |code| format!("exited with status {code}"),
         );
-        return Err(GatewayError::HelperFailed(detail));
+        return Err(ClaudeError::HelperFailed(detail));
     }
 
     let mut stdout_bytes = stdout_res
-        .map_err(|err| GatewayError::HelperFailed(format!("failed reading stdout: {err}")))?;
+        .map_err(|err| ClaudeError::HelperFailed(format!("failed reading stdout: {err}")))?;
     if u64::try_from(stdout_bytes.len()).is_ok_and(|len| len > MAX_OUTPUT_BYTES) {
-        return Err(GatewayError::HelperFailed(
+        return Err(ClaudeError::HelperFailed(
             "stdout exceeded 64 KiB limit".into(),
         ));
     }
@@ -148,10 +148,10 @@ pub(crate) async fn run_helper_with_home(
     let stdout_str = String::from_utf8(stdout_vec).map_err(|err| {
         let mut bytes = err.into_bytes();
         zeroize::Zeroize::zeroize(&mut bytes);
-        GatewayError::HelperFailed("stdout was not valid UTF-8".into())
+        ClaudeError::HelperFailed("stdout was not valid UTF-8".into())
     })?;
 
-    Token::from_raw(stdout_str).map_err(|err| GatewayError::HelperFailed(err.to_string()))
+    Token::from_raw(stdout_str).map_err(|err| ClaudeError::HelperFailed(err.to_string()))
 }
 
 async fn drain_bounded<R>(stream: Option<R>, limit: u64) -> std::io::Result<Zeroizing<Vec<u8>>>
@@ -306,7 +306,7 @@ mod tests {
             .await
             .expect_err("space in token should fail");
         assert!(
-            matches!(bad, GatewayError::HelperFailed(_)),
+            matches!(bad, ClaudeError::HelperFailed(_)),
             "expected HelperFailed, got {bad:?}"
         );
         assert!(
@@ -327,7 +327,7 @@ mod tests {
             .await
             .expect_err("helper should time out");
         assert!(
-            matches!(err, GatewayError::HelperFailed(_)),
+            matches!(err, ClaudeError::HelperFailed(_)),
             "expected HelperFailed on timeout, got {err:?}"
         );
 
@@ -355,7 +355,7 @@ mod tests {
             .await
             .expect_err("oversized stdout should fail");
         assert!(
-            matches!(err, GatewayError::HelperFailed(ref msg) if msg.contains("64 KiB")),
+            matches!(err, ClaudeError::HelperFailed(ref msg) if msg.contains("64 KiB")),
             "expected size limit error, got {err:?}"
         );
         let _ = fs::remove_dir_all(&home);

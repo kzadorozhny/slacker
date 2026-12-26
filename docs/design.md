@@ -38,7 +38,7 @@ UI surfaces stay decoupled from Accessibility and model-backend internals, inter
 
 All providers sit behind a single backend abstraction that shares copy-editing rules, structured correction results (including rewrite-size signaling), and user-facing error reporting ([0008](decisions/0008-model-backend-abstraction.md)):
 
-- **Cloud gateway (default):** Reuses user-level Claude Code configuration and credentials over ephemeral async requests with bounded input size and retries ([0003](decisions/0003-nsurlsession-gateway.md), [0007](decisions/0007-tokio-async-gateway.md)).
+- **Claude (default):** Reuses user-level Claude Code configuration and credentials over ephemeral async requests with bounded input size and retries ([0003](decisions/0003-nsurlsession-gateway.md), [0007](decisions/0007-tokio-async-gateway.md)).
 - **On-device Apple Intelligence (optional):** Local inference on supported macOS versions with live availability checks, chunking for long drafts, and best-effort prewarming ([0008](decisions/0008-model-backend-abstraction.md)).
 
 ### Platform & Tooling

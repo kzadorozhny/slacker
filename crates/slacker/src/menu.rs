@@ -28,7 +28,7 @@ use crate::prefs::{AppEnabled, AppPrefs};
 pub(crate) enum AppState {
     Ready,
     AccessibilityNeeded,
-    GatewayNotConfigured,
+    ClaudeNotConfigured,
     Preparing,
     HotkeyUnavailable,
     Waiting,
@@ -40,7 +40,7 @@ impl AppState {
         match self {
             Self::Ready => "Ready",
             Self::AccessibilityNeeded => "Accessibility permission needed",
-            Self::GatewayNotConfigured => "Gateway not configured",
+            Self::ClaudeNotConfigured => "Claude not configured",
             Self::Preparing => "Preparing",
             Self::HotkeyUnavailable => "Hotkey unavailable",
             Self::Waiting => "Waiting",
@@ -147,7 +147,7 @@ pub(crate) const fn effective_state(requested: AppState, trust: TrustStatus) -> 
     }
 }
 
-/// Formats a decoupled last-failure label (e.g. from `GatewayError::label()`).
+/// Formats a decoupled last-failure label (e.g. from `FixError::label()` / `ClaudeError::label()`).
 pub(crate) fn format_last_failure(last_failure: Option<&str>) -> Option<String> {
     let trimmed = last_failure?.trim();
     if trimmed.is_empty() {
@@ -488,7 +488,7 @@ impl StatusMenu {
         effective_state(controller.requested_state, controller.trust)
     }
 
-    /// Sets or clears the last-failure label (e.g. from `GatewayError::label()`).
+    /// Sets or clears the last-failure label (e.g. from `FixError::label()` / `ClaudeError::label()`).
     pub(crate) fn set_last_failure(&self, failure: Option<String>) {
         self.controller.borrow_mut().last_failure = failure;
         self.rebuild_now();
@@ -770,8 +770,8 @@ mod tests {
             "Accessibility permission needed"
         );
         assert_eq!(
-            AppState::GatewayNotConfigured.label(),
-            "Gateway not configured"
+            AppState::ClaudeNotConfigured.label(),
+            "Claude not configured"
         );
         assert_eq!(AppState::Preparing.label(), "Preparing");
         assert_eq!(AppState::HotkeyUnavailable.label(), "Hotkey unavailable");
@@ -789,7 +789,7 @@ mod tests {
             AppState::AccessibilityNeeded
         );
         assert_eq!(
-            effective_state(AppState::GatewayNotConfigured, TrustStatus::Untrusted),
+            effective_state(AppState::ClaudeNotConfigured, TrustStatus::Untrusted),
             AppState::AccessibilityNeeded
         );
         assert_eq!(
@@ -890,7 +890,7 @@ mod tests {
         let running = vec![app("com.apple.TextEdit", "TextEdit")];
         let enabled_set = enabled(&["com.apple.TextEdit"]);
         let snapshot = build_snapshot(&SnapshotInput {
-            requested_state: AppState::GatewayNotConfigured,
+            requested_state: AppState::ClaudeNotConfigured,
             trust: TrustStatus::Untrusted,
             last_failure: Some("helper failed"),
             frontmost: Some(&running[0]),

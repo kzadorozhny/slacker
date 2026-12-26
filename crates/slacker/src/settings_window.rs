@@ -124,7 +124,7 @@ impl SettingsSection {
                 "Global hotkey, launch-at-login, and feedback cues stay decoupled from the window shell."
             }
             Self::ModelBackend => {
-                "Switch between Claude Code Gateway and Apple Intelligence and review provider readiness."
+                "Switch between Claude and Apple Intelligence and review provider readiness."
             }
             Self::AppsAndPermissions => {
                 "Review per-app opt-in toggles and macOS Accessibility permission state."

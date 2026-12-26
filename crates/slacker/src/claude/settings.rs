@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use super::error::GatewayError;
+use super::error::ClaudeError;
 use super::token::Token;
 
 /// Compiled-in default Haiku model when `env.ANTHROPIC_DEFAULT_HAIKU_MODEL` is unset.
@@ -26,7 +26,7 @@ pub(crate) enum CredentialSource {
     Static(Token),
 }
 
-/// Parsed gateway settings.
+/// Parsed Claude API settings.
 #[derive(Debug)]
 pub(crate) struct Settings {
     pub(crate) endpoint: String,
@@ -73,12 +73,12 @@ impl SettingsStore {
     ///
     /// Returns the cached [`Settings`] alongside a monotonic generation number that
     /// increments whenever the file is re-parsed.
-    pub(crate) fn load(&mut self) -> Result<(&Settings, u64), GatewayError> {
+    pub(crate) fn load(&mut self) -> Result<(&Settings, u64), ClaudeError> {
         let meta = fs::metadata(&self.path).map_err(|err| {
-            GatewayError::NotConfigured(format!("cannot stat {}: {err}", self.path.display()))
+            ClaudeError::NotConfigured(format!("cannot stat {}: {err}", self.path.display()))
         })?;
         let modified = meta.modified().map_err(|err| {
-            GatewayError::NotConfigured(format!(
+            ClaudeError::NotConfigured(format!(
                 "cannot read mtime for {}: {err}",
                 self.path.display()
             ))
@@ -103,25 +103,25 @@ impl SettingsStore {
     }
 }
 
-fn read_and_parse(path: &Path) -> Result<Settings, GatewayError> {
+fn read_and_parse(path: &Path) -> Result<Settings, ClaudeError> {
     let bytes = fs::read(path).map_err(|err| {
-        GatewayError::NotConfigured(format!("cannot read {}: {err}", path.display()))
+        ClaudeError::NotConfigured(format!("cannot read {}: {err}", path.display()))
     })?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
-        GatewayError::NotConfigured(format!("invalid JSON in {}: {err}", path.display()))
+        ClaudeError::NotConfigured(format!("invalid JSON in {}: {err}", path.display()))
     })?;
     parse_settings(&value)
 }
 
-fn parse_settings(root: &Value) -> Result<Settings, GatewayError> {
+fn parse_settings(root: &Value) -> Result<Settings, ClaudeError> {
     let obj = root
         .as_object()
-        .ok_or_else(|| GatewayError::NotConfigured("settings root must be a JSON object".into()))?;
+        .ok_or_else(|| ClaudeError::NotConfigured("settings root must be a JSON object".into()))?;
     let env = obj.get("env").and_then(Value::as_object);
 
     let base_url = env
         .and_then(|map| non_empty_str(map.get("ANTHROPIC_BASE_URL")))
-        .ok_or_else(|| GatewayError::NotConfigured("missing env.ANTHROPIC_BASE_URL".into()))?;
+        .ok_or_else(|| ClaudeError::NotConfigured("missing env.ANTHROPIC_BASE_URL".into()))?;
     let endpoint = build_endpoint(base_url)?;
 
     let model = env
@@ -141,7 +141,7 @@ fn parse_settings(root: &Value) -> Result<Settings, GatewayError> {
 fn parse_credential(
     obj: &serde_json::Map<String, Value>,
     env: Option<&serde_json::Map<String, Value>>,
-) -> Result<CredentialSource, GatewayError> {
+) -> Result<CredentialSource, ClaudeError> {
     if let Some(command) = non_empty_str(obj.get("apiKeyHelper")) {
         let ttl = env
             .and_then(|map| map.get("CLAUDE_CODE_API_KEY_HELPER_TTL_MS"))
@@ -155,32 +155,32 @@ fn parse_credential(
 
     if let Some(raw) = env.and_then(|map| non_empty_str(map.get("ANTHROPIC_AUTH_TOKEN"))) {
         let token = Token::from_raw(raw.to_owned()).map_err(|err| {
-            GatewayError::NotConfigured(format!("invalid ANTHROPIC_AUTH_TOKEN: {err}"))
+            ClaudeError::NotConfigured(format!("invalid ANTHROPIC_AUTH_TOKEN: {err}"))
         })?;
         return Ok(CredentialSource::Static(token));
     }
 
     if let Some(raw) = env.and_then(|map| non_empty_str(map.get("ANTHROPIC_API_KEY"))) {
         let token = Token::from_raw(raw.to_owned()).map_err(|err| {
-            GatewayError::NotConfigured(format!("invalid ANTHROPIC_API_KEY: {err}"))
+            ClaudeError::NotConfigured(format!("invalid ANTHROPIC_API_KEY: {err}"))
         })?;
         return Ok(CredentialSource::Static(token));
     }
 
-    Err(GatewayError::NotConfigured(
+    Err(ClaudeError::NotConfigured(
         "missing apiKeyHelper, env.ANTHROPIC_AUTH_TOKEN, or env.ANTHROPIC_API_KEY".into(),
     ))
 }
 
-fn build_endpoint(base_url: &str) -> Result<String, GatewayError> {
+fn build_endpoint(base_url: &str) -> Result<String, ClaudeError> {
     if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-        return Err(GatewayError::NotConfigured(
+        return Err(ClaudeError::NotConfigured(
             "env.ANTHROPIC_BASE_URL must start with http:// or https://".into(),
         ));
     }
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err(GatewayError::NotConfigured(
+        return Err(ClaudeError::NotConfigured(
             "env.ANTHROPIC_BASE_URL is empty".into(),
         ));
     }
@@ -300,7 +300,7 @@ mod tests {
         let no_url = json!({ "apiKeyHelper": "echo tok" });
         assert!(matches!(
             parse_settings(&no_url),
-            Err(GatewayError::NotConfigured(_))
+            Err(ClaudeError::NotConfigured(_))
         ));
 
         let bad_scheme = json!({
@@ -309,7 +309,7 @@ mod tests {
         });
         assert!(matches!(
             parse_settings(&bad_scheme),
-            Err(GatewayError::NotConfigured(_))
+            Err(ClaudeError::NotConfigured(_))
         ));
 
         let no_cred = json!({
@@ -317,7 +317,7 @@ mod tests {
         });
         assert!(matches!(
             parse_settings(&no_cred),
-            Err(GatewayError::NotConfigured(_))
+            Err(ClaudeError::NotConfigured(_))
         ));
     }
 

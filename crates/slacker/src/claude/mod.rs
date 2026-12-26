@@ -1,4 +1,4 @@
-//! Async LLM gateway client using `NSURLSession` on Tokio.
+//! Async Claude API client using `NSURLSession` on Tokio.
 
 mod client;
 mod error;
@@ -13,21 +13,21 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use self::client::{HttpClient, PendingPost};
-pub(crate) use self::error::GatewayError;
+pub(crate) use self::error::ClaudeError;
 use self::helper::{HELPER_TIMEOUT, run_helper, run_helper_with_home};
 use self::settings::{CredentialSource, SettingsStore};
 use self::token::Token;
 use crate::backend::Correction;
 
-/// End-to-end budget for a single [`Gateway::fix`] call (including helper runs and retries).
+/// End-to-end budget for a single [`ClaudeClient::fix`] call (including helper runs and retries).
 pub(crate) const TOTAL_BUDGET: Duration = Duration::from_secs(30);
 
 /// Default backoff before retrying a `429`, `529`, or `5xx` response.
 pub(crate) const RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Runtime configuration for [`Gateway`].
+/// Runtime configuration for [`ClaudeClient`].
 #[derive(Debug, Clone)]
-pub(crate) struct GatewayConfig {
+pub(crate) struct ClaudeConfig {
     pub(crate) settings_path: Option<PathBuf>,
     pub(crate) helper_home: Option<PathBuf>,
     pub(crate) helper_timeout: Duration,
@@ -37,7 +37,7 @@ pub(crate) struct GatewayConfig {
     pub(crate) retry_backoff: Duration,
 }
 
-impl Default for GatewayConfig {
+impl Default for ClaudeConfig {
     fn default() -> Self {
         Self {
             settings_path: SettingsStore::default_path(),
@@ -59,25 +59,25 @@ struct CachedHelperToken {
     generation: u64,
 }
 
-struct GatewayState {
+struct ClaudeState {
     settings: Option<SettingsStore>,
     helper_cache: Option<CachedHelperToken>,
     helper_generation: u64,
 }
 
-/// Async client that sends text to the user's configured Anthropic-compatible gateway.
+/// Async client that sends text to the user's configured Anthropic-compatible Claude API.
 ///
 /// Construction is lazy and performs no filesystem or subprocess I/O; settings
-/// are checked and `apiKeyHelper` runs only when [`Gateway::fix`] is called.
-pub(crate) struct Gateway {
-    config: GatewayConfig,
+/// are checked and `apiKeyHelper` runs only when [`ClaudeClient::fix`] is called.
+pub(crate) struct ClaudeClient {
+    config: ClaudeConfig,
     http: HttpClient,
-    state: Mutex<GatewayState>,
+    state: Mutex<ClaudeState>,
 }
 
-impl std::fmt::Debug for Gateway {
+impl std::fmt::Debug for ClaudeClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Gateway")
+        f.debug_struct("ClaudeClient")
             .field("total_budget", &self.config.total_budget)
             .field("helper_timeout", &self.config.helper_timeout)
             .finish_non_exhaustive()
@@ -90,20 +90,20 @@ struct StartedAttempt {
     helper_generation: u64,
 }
 
-impl Gateway {
-    /// Creates a gateway reading `~/.claude/settings.json` with default timeouts.
+impl ClaudeClient {
+    /// Creates a client reading `~/.claude/settings.json` with default timeouts.
     pub(crate) fn new() -> Self {
-        Self::with_config(GatewayConfig::default())
+        Self::with_config(ClaudeConfig::default())
     }
 
-    /// Creates a gateway with explicit configuration (primarily for tests).
-    pub(crate) fn with_config(config: GatewayConfig) -> Self {
+    /// Creates a client with explicit configuration (primarily for tests).
+    pub(crate) fn with_config(config: ClaudeConfig) -> Self {
         let http = HttpClient::with_timeouts(config.request_timeout, config.resource_timeout);
         let settings = config.settings_path.clone().map(SettingsStore::new);
         Self {
             config,
             http,
-            state: Mutex::new(GatewayState {
+            state: Mutex::new(ClaudeState {
                 settings,
                 helper_cache: None,
                 helper_generation: 0,
@@ -112,16 +112,16 @@ impl Gateway {
     }
 
     /// Sends `text` for typo and grammar correction within the 30 s budget.
-    pub(crate) async fn fix(&self, text: &str) -> Result<Correction, GatewayError> {
+    pub(crate) async fn fix(&self, text: &str) -> Result<Correction, ClaudeError> {
         // Validate input size/emptiness before touching settings or spawning apiKeyHelper.
         prompt::validate_input(text)?;
 
         tokio::time::timeout(self.config.total_budget, self.fix_inner(text))
             .await
-            .map_err(|_| GatewayError::Timeout)?
+            .map_err(|_| ClaudeError::Timeout)?
     }
 
-    async fn fix_inner(&self, text: &str) -> Result<Correction, GatewayError> {
+    async fn fix_inner(&self, text: &str) -> Result<Correction, ClaudeError> {
         let mut auth_retried = false;
         let mut transient_retried = false;
         let mut force_refresh_after: Option<u64> = None;
@@ -139,7 +139,7 @@ impl Gateway {
                         force_refresh_after = Some(attempt.helper_generation);
                         continue;
                     }
-                    return Err(GatewayError::Unauthorized(resp.status));
+                    return Err(ClaudeError::Unauthorized(resp.status));
                 }
                 429 | 529 | 500..=599 => {
                     if !transient_retried {
@@ -147,9 +147,9 @@ impl Gateway {
                         tokio::time::sleep(self.config.retry_backoff).await;
                         continue;
                     }
-                    return Err(GatewayError::Overloaded(resp.status));
+                    return Err(ClaudeError::Overloaded(resp.status));
                 }
-                status => return Err(GatewayError::HttpStatus(status)),
+                status => return Err(ClaudeError::HttpStatus(status)),
             }
         }
     }
@@ -158,12 +158,12 @@ impl Gateway {
         &self,
         text: &str,
         force_refresh_after: Option<u64>,
-    ) -> Result<StartedAttempt, GatewayError> {
+    ) -> Result<StartedAttempt, ClaudeError> {
         let mut state = self.state.lock().await;
         let store = state
             .settings
             .as_mut()
-            .ok_or_else(|| GatewayError::NotConfigured("HOME is not set".into()))?;
+            .ok_or_else(|| ClaudeError::NotConfigured("HOME is not set".into()))?;
         let (settings, _settings_gen) = store.load()?;
         let endpoint = settings.endpoint.clone();
         let body = prompt::build_request_body(&settings.model, text)?;
@@ -223,11 +223,11 @@ impl Gateway {
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    fn assert_fix_future_send(gw: &Gateway) {
+    fn assert_fix_future_send(client: &ClaudeClient) {
         fn check<F: std::future::Future + Send>(_: F) {}
-        check(gw.fix("hello"));
+        check(client.fix("hello"));
     }
-    assert_send_sync::<Gateway>();
+    assert_send_sync::<ClaudeClient>();
     let _ = assert_fix_future_send;
 };
 
@@ -369,7 +369,7 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("slacker-gw-{tag}-{}-{id}", std::process::id()));
+            std::env::temp_dir().join(format!("slacker-claude-{tag}-{}-{id}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -420,18 +420,18 @@ mod tests {
             }),
         );
 
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
             helper_home: Some(dir.clone()),
             retry_backoff: Duration::from_millis(10),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
 
-        let c1 = gw.fix("teh quick cat sat").await.expect("first fix");
+        let c1 = client.fix("teh quick cat sat").await.expect("first fix");
         assert_eq!(c1.text, "the quick cat sat");
         assert!(!c1.large_rewrite);
 
-        let c2 = gw.fix("teh brown dog ran").await.expect("second fix");
+        let c2 = client.fix("teh brown dog ran").await.expect("second fix");
         assert_eq!(c2.text, "the brown dog ran");
 
         let reqs = server.requests();
@@ -475,14 +475,14 @@ mod tests {
             }),
         );
 
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
             helper_home: Some(dir.clone()),
             retry_backoff: Duration::from_millis(10),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
 
-        let corr = gw
+        let corr = client
             .fix("fixd text")
             .await
             .expect("should succeed after refresh");
@@ -518,17 +518,17 @@ mod tests {
                 "env": { "ANTHROPIC_BASE_URL": server.base_url }
             }),
         );
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
             helper_home: Some(dir.clone()),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
 
-        let err = gw
+        let err = client
             .fix("hello")
             .await
             .expect_err("should fail with Unauthorized");
-        assert_eq!(err, GatewayError::Unauthorized(403));
+        assert_eq!(err, ClaudeError::Unauthorized(403));
         assert_eq!(err.label(), "Auth rejected");
 
         let _ = fs::remove_dir_all(&dir);
@@ -551,12 +551,12 @@ mod tests {
                     }
                 }),
             );
-            let gw = Gateway::with_config(GatewayConfig {
+            let client = ClaudeClient::with_config(ClaudeConfig {
                 settings_path: Some(settings_path),
                 retry_backoff: Duration::from_millis(10),
-                ..GatewayConfig::default()
+                ..ClaudeConfig::default()
             });
-            let corr = gw.fix("ok now").await.expect("retry should succeed");
+            let corr = client.fix("ok now").await.expect("retry should succeed");
             assert_eq!(corr.text, "ok now");
             assert_eq!(
                 server.requests().len(),
@@ -580,13 +580,16 @@ mod tests {
                 }
             }),
         );
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
             retry_backoff: Duration::from_millis(10),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
-        let err = gw.fix("hello").await.expect_err("should fail after retry");
-        assert_eq!(err, GatewayError::Overloaded(529));
+        let err = client
+            .fix("hello")
+            .await
+            .expect_err("should fail after retry");
+        assert_eq!(err, ClaudeError::Overloaded(529));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -606,17 +609,17 @@ mod tests {
                 }
             }),
         );
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
             request_timeout: Duration::from_secs(5),
             resource_timeout: Duration::from_secs(5),
             total_budget: Duration::from_millis(150),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
 
         let start = Instant::now();
-        let err = gw.fix("hello").await.expect_err("should time out");
-        assert_eq!(err, GatewayError::Timeout);
+        let err = client.fix("hello").await.expect_err("should time out");
+        assert_eq!(err, ClaudeError::Timeout);
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "budget timeout should cancel promptly"
@@ -635,15 +638,15 @@ mod tests {
                 "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:9" }
             }),
         );
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
             helper_home: Some(dir.clone()),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
 
         let input = "a".repeat(prompt::MAX_INPUT_CHARS + 1);
-        let err = gw.fix(&input).await.expect_err("should reject TooLong");
-        assert!(matches!(err, GatewayError::TooLong { .. }));
+        let err = client.fix(&input).await.expect_err("should reject TooLong");
+        assert!(matches!(err, ClaudeError::TooLong { .. }));
         assert!(!marker.exists(), "helper must not run for invalid input");
 
         let _ = fs::remove_dir_all(&dir);
@@ -672,14 +675,14 @@ mod tests {
                 }
             }),
         );
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
 
-        assert_eq!(gw.fix("hello world").await, Err(GatewayError::Truncated));
-        assert_eq!(gw.fix("hello world").await, Err(GatewayError::Empty));
-        let corr = gw
+        assert_eq!(client.fix("hello world").await, Err(ClaudeError::Truncated));
+        assert_eq!(client.fix("hello world").await, Err(ClaudeError::Empty));
+        let corr = client
             .fix("hello world")
             .await
             .expect("large rewrite returns Ok");
@@ -702,23 +705,23 @@ mod tests {
                 }
             }),
         );
-        let gw = Gateway::with_config(GatewayConfig {
+        let client = ClaudeClient::with_config(ClaudeConfig {
             settings_path: Some(settings_path),
             helper_home: Some(dir.clone()),
-            ..GatewayConfig::default()
+            ..ClaudeConfig::default()
         });
-        let corr = gw.fix("ok").await.expect("huge TTL must not panic");
+        let corr = client.fix("ok").await.expect("huge TTL must not panic");
         assert_eq!(corr.text, "ok");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn new_is_lazy_and_debug_omits_secrets() {
-        let gw = Gateway::new();
-        let debug = format!("{gw:?}");
+        let client = ClaudeClient::new();
+        let debug = format!("{client:?}");
         assert!(
-            debug.contains("Gateway"),
-            "Debug output should identify Gateway: {debug}"
+            debug.contains("ClaudeClient"),
+            "Debug output should identify ClaudeClient: {debug}"
         );
     }
 }

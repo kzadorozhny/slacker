@@ -19,7 +19,7 @@ use objc2_foundation::{
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::error::GatewayError;
+use super::error::ClaudeError;
 use super::token::Token;
 
 /// Default per-request timeout on `NSURLSession`.
@@ -69,10 +69,10 @@ impl HttpClient {
         endpoint: &str,
         token: &Token,
         body: &[u8],
-    ) -> Result<PendingPost, GatewayError> {
+    ) -> Result<PendingPost, ClaudeError> {
         let url_str = NSString::from_str(endpoint);
         let url = NSURL::URLWithString(&url_str)
-            .ok_or_else(|| GatewayError::NotConfigured("invalid gateway endpoint URL".into()))?;
+            .ok_or_else(|| ClaudeError::NotConfigured("invalid Claude API endpoint URL".into()))?;
 
         let request = NSMutableURLRequest::requestWithURL_cachePolicy_timeoutInterval(
             &url,
@@ -103,7 +103,7 @@ impl HttpClient {
         let body_data = NSData::from_vec(body.to_vec());
         request.setHTTPBody(Some(&body_data));
 
-        let (tx, rx) = oneshot::channel::<Result<HttpResponse, GatewayError>>();
+        let (tx, rx) = oneshot::channel::<Result<HttpResponse, ClaudeError>>();
         let sender = Mutex::new(Some(tx));
         let block = RcBlock::new(
             move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
@@ -149,11 +149,11 @@ impl Drop for HttpClient {
 /// the outer 30 s `tokio::time::timeout` elapses).
 pub(crate) struct PendingPost {
     task: CancelOnDrop,
-    rx: oneshot::Receiver<Result<HttpResponse, GatewayError>>,
+    rx: oneshot::Receiver<Result<HttpResponse, ClaudeError>>,
 }
 
 impl Future for PendingPost {
-    type Output = Result<HttpResponse, GatewayError>;
+    type Output = Result<HttpResponse, ClaudeError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match Pin::new(&mut self.rx).poll(cx) {
@@ -163,7 +163,7 @@ impl Future for PendingPost {
             }
             Poll::Ready(Err(_)) => {
                 self.task.disarm();
-                Poll::Ready(Err(GatewayError::Network(
+                Poll::Ready(Err(ClaudeError::Network(
                     "response channel closed unexpectedly".into(),
                 )))
             }
@@ -192,30 +192,28 @@ fn decode_callback(
     data: *mut NSData,
     response: *mut NSURLResponse,
     error: *mut NSError,
-) -> Result<HttpResponse, GatewayError> {
+) -> Result<HttpResponse, ClaudeError> {
     if !error.is_null() {
         // SAFETY: `error` was checked non-null and is valid for the duration of
         // the NSURLSession completion handler invocation.
         let err = unsafe { &*error };
         if err.code() == NSURLErrorTimedOut {
-            return Err(GatewayError::Timeout);
+            return Err(ClaudeError::Timeout);
         }
-        return Err(GatewayError::Network(
-            err.localizedDescription().to_string(),
-        ));
+        return Err(ClaudeError::Network(err.localizedDescription().to_string()));
     }
 
     if response.is_null() {
-        return Err(GatewayError::Network("missing HTTP response".into()));
+        return Err(ClaudeError::Network("missing HTTP response".into()));
     }
     // SAFETY: `response` was checked non-null and is valid for the duration of
     // the NSURLSession completion handler invocation.
     let resp_ref = unsafe { &*response };
     let http_resp = resp_ref
         .downcast_ref::<NSHTTPURLResponse>()
-        .ok_or_else(|| GatewayError::Network("non-HTTP response received".into()))?;
+        .ok_or_else(|| ClaudeError::Network("non-HTTP response received".into()))?;
     let status = u16::try_from(http_resp.statusCode())
-        .map_err(|_| GatewayError::Network("invalid HTTP status code".into()))?;
+        .map_err(|_| ClaudeError::Network("invalid HTTP status code".into()))?;
 
     let body = if data.is_null() {
         Vec::new()

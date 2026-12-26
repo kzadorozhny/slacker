@@ -2,12 +2,12 @@
 
 use serde_json::{Value, json};
 
-use super::error::GatewayError;
+use super::error::ClaudeError;
 #[cfg(test)]
 use crate::backend::is_large_rewrite;
-pub(crate) use crate::backend::{Correction, GATEWAY_SYSTEM_PROMPT as SYSTEM_PROMPT};
+pub(crate) use crate::backend::{CLAUDE_SYSTEM_PROMPT as SYSTEM_PROMPT, Correction};
 
-/// Maximum input length accepted by the gateway (in Unicode scalar values).
+/// Maximum input length accepted by the Claude API (in Unicode scalar values).
 pub(crate) const MAX_INPUT_CHARS: usize = 4_000;
 
 const OUTPUT_TOKEN_BASE: usize = 256;
@@ -22,13 +22,13 @@ pub(crate) fn max_tokens_for(input: &str) -> usize {
 }
 
 /// Validates that `input` is non-empty and within [`MAX_INPUT_CHARS`].
-pub(crate) fn validate_input(input: &str) -> Result<(), GatewayError> {
+pub(crate) fn validate_input(input: &str) -> Result<(), ClaudeError> {
     if input.trim().is_empty() {
-        return Err(GatewayError::EmptyInput);
+        return Err(ClaudeError::EmptyInput);
     }
     let char_len = input.chars().count();
     if char_len > MAX_INPUT_CHARS {
-        return Err(GatewayError::TooLong {
+        return Err(ClaudeError::TooLong {
             len: char_len,
             max: MAX_INPUT_CHARS,
         });
@@ -37,7 +37,7 @@ pub(crate) fn validate_input(input: &str) -> Result<(), GatewayError> {
 }
 
 /// Validates `input` and serializes a non-streaming Anthropic `/v1/messages` request body.
-pub(crate) fn build_request_body(model: &str, input: &str) -> Result<Vec<u8>, GatewayError> {
+pub(crate) fn build_request_body(model: &str, input: &str) -> Result<Vec<u8>, ClaudeError> {
     validate_input(input)?;
 
     let payload = json!({
@@ -54,22 +54,22 @@ pub(crate) fn build_request_body(model: &str, input: &str) -> Result<Vec<u8>, Ga
     });
 
     serde_json::to_vec(&payload)
-        .map_err(|err| GatewayError::InvalidResponse(format!("failed to encode request: {err}")))
+        .map_err(|err| ClaudeError::InvalidResponse(format!("failed to encode request: {err}")))
 }
 
 /// Parses an Anthropic `/v1/messages` JSON response and applies output guardrails.
-pub(crate) fn parse_response_body(input: &str, body: &[u8]) -> Result<Correction, GatewayError> {
+pub(crate) fn parse_response_body(input: &str, body: &[u8]) -> Result<Correction, ClaudeError> {
     let value: Value = serde_json::from_slice(body)
-        .map_err(|err| GatewayError::InvalidResponse(format!("malformed JSON: {err}")))?;
+        .map_err(|err| ClaudeError::InvalidResponse(format!("malformed JSON: {err}")))?;
 
     if value.get("stop_reason").and_then(Value::as_str) == Some("max_tokens") {
-        return Err(GatewayError::Truncated);
+        return Err(ClaudeError::Truncated);
     }
 
     let content = value
         .get("content")
         .and_then(Value::as_array)
-        .ok_or_else(|| GatewayError::InvalidResponse("missing content array".into()))?;
+        .ok_or_else(|| ClaudeError::InvalidResponse("missing content array".into()))?;
 
     let mut text = String::new();
     for block in content {
@@ -81,7 +81,7 @@ pub(crate) fn parse_response_body(input: &str, body: &[u8]) -> Result<Correction
     }
 
     if text.trim().is_empty() {
-        return Err(GatewayError::Empty);
+        return Err(ClaudeError::Empty);
     }
 
     Ok(Correction::from_non_empty(input, text))
@@ -114,12 +114,12 @@ mod tests {
 
         assert_eq!(
             build_request_body("m", "   \n\t "),
-            Err(GatewayError::EmptyInput)
+            Err(ClaudeError::EmptyInput)
         );
         let too_long = "x".repeat(MAX_INPUT_CHARS + 1);
         assert_eq!(
             build_request_body("m", &too_long),
-            Err(GatewayError::TooLong {
+            Err(ClaudeError::TooLong {
                 len: MAX_INPUT_CHARS + 1,
                 max: MAX_INPUT_CHARS
             })
@@ -148,7 +148,7 @@ mod tests {
         });
         assert_eq!(
             parse_response_body("hello", &serde_json::to_vec(&truncated).unwrap()),
-            Err(GatewayError::Truncated)
+            Err(ClaudeError::Truncated)
         );
 
         let empty = json!({
@@ -157,13 +157,13 @@ mod tests {
         });
         assert_eq!(
             parse_response_body("hello", &serde_json::to_vec(&empty).unwrap()),
-            Err(GatewayError::Empty)
+            Err(ClaudeError::Empty)
         );
 
         let missing_content = json!({ "stop_reason": "end_turn" });
         assert!(matches!(
             parse_response_body("hello", &serde_json::to_vec(&missing_content).unwrap()),
-            Err(GatewayError::InvalidResponse(_))
+            Err(ClaudeError::InvalidResponse(_))
         ));
     }
 
