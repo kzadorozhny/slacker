@@ -2513,6 +2513,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slacker"
 version = "0.1.0"
 dependencies = [
+ "block2",
+ "dispatch2",
  "nsh-base",
  "nsh-core",
  "nsh-engine",

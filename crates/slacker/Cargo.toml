@@ -8,15 +8,19 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 nsh-base = { workspace = true }
 nsh-core = { workspace = true }
+nsh-engine = { workspace = true }
 nsh-platform-macos = { workspace = true }
 objc2 = { workspace = true, features = ["std"] }
-objc2-app-kit = { workspace = true, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSCell", "NSControl", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "libc"] }
+objc2-app-kit = { workspace = true, features = ["std", "block2", "NSAccessibility", "NSApplication", "NSButton", "NSCell", "NSColor", "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "libc"] }
 objc2-application-services = { workspace = true, features = ["std", "HIServices", "AXError", "AXUIElement", "AXValue", "libc"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFAttributedString", "CFBase", "CFData", "CFDate", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "libc"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSBundle", "NSData", "NSEnumerator", "NSGeometry", "NSObject", "NSString", "NSURL", "NSUserDefaults"] }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 nsh-engine = { workspace = true }

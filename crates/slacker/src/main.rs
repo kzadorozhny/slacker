@@ -4,6 +4,7 @@ mod ax;
 mod host;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod menu;
+mod panel;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod prefs;
 mod ui;
