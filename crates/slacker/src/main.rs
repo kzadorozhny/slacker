@@ -23,6 +23,7 @@ mod backend;
 )]
 mod claude;
 mod host;
+mod logging;
 #[expect(dead_code, reason = "wired up during host integration")]
 mod menu;
 mod panel;
@@ -38,5 +39,6 @@ mod settings_window;
 mod ui;
 
 fn main() {
+    logging::init();
     host::run();
 }

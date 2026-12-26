@@ -12,6 +12,7 @@ block2 = { workspace = true, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 foundation-models = { workspace = true }
 libc = { workspace = true }
+log = { workspace = true }
 nsh-base = { workspace = true }
 nsh-core = { workspace = true }
 nsh-engine = { workspace = true }
@@ -22,6 +23,7 @@ objc2-application-services = { workspace = true, features = ["std", "HIServices"
 objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFAttributedString", "CFBase", "CFData", "CFDate", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "libc"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLError", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUserDefaults", "block2"] }
+oslog = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 zeroize = { workspace = true }

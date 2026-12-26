@@ -16,6 +16,7 @@ const WINDOW_HEIGHT: i32 = 220;
 
 /// Launches the `AppKit` event loop with an `NSWindow` hosting Slacker's NSH [`AppView`].
 pub(crate) fn run() {
+    log::info!("Launching Slacker AppKit host window");
     let mtm = MainThreadMarker::new().expect("Slacker must run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
