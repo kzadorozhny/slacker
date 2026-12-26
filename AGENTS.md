@@ -52,10 +52,14 @@ Use Conventional Commits: `<type>[optional scope]: <description>`. The `<descrip
 
 ### Review Rust changes as they are made
 
-Run the `beautiful-rust:rust-review` skill on Rust source files as they are created or modified, not as a one-off at the end.
+Every time you create or modify Rust files (`crates/**/*.rs`), run the `beautiful-rust:rust-review` skill on the changed files before handing back — do not wait for the user to ask, and do not treat a clean `clippy` run as a substitute for the review.
 
-- **Why:** idiomatic Rust matters here; the review should be woven into the build.
-- **How:** after writing or editing `src/**/*.rs`, ground the review in `cargo clippy --all-targets --all-features -- -D warnings`, fix what it reports, then confirm `cargo build` and `cargo test` are still green.
+- **Why:** `clippy` only catches mechanical lints; `beautiful-rust:rust-review` catches correctness edge cases, error-handling gaps, API/type smells, and idioms while the code is still fresh.
+- **How:**
+  1. Read the `beautiful-rust:rust-review` skill and walk through its checklist on every created or modified `*.rs` file (correctness/soundness, error handling, API/type design, idioms, docs/tests).
+  2. Run `mise run fmt` and `mise run check` (`fmt-check`, `clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace`).
+  3. Fix all Must-fix and Should-fix findings (and re-run `mise run check`) before handing back.
+  4. In the handoff summary, explicitly report the `rust-review` findings you fixed (or state that the review found none).
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
 
