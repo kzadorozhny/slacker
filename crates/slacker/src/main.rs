@@ -1,5 +1,6 @@
 //! Slacker: a macOS menu bar app that fixes typos and grammar in other apps' text fields.
 
+mod active_editor;
 #[cfg_attr(
     not(test),
     expect(
@@ -23,8 +24,8 @@ mod backend;
 )]
 mod claude;
 mod host;
+mod hotkey;
 mod logging;
-#[expect(dead_code, reason = "wired up during host integration")]
 mod menu;
 mod panel;
 #[expect(
@@ -32,11 +33,8 @@ mod panel;
     reason = "wired into fix panel and hotkey flow in slacker-y9x"
 )]
 mod pasteboard;
-#[expect(dead_code, reason = "wired up during host integration")]
 mod prefs;
-#[expect(dead_code, reason = "wired up during host integration (slacker-y9x)")]
 mod settings_window;
-mod ui;
 
 fn main() {
     logging::init();

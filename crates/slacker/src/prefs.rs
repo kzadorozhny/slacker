@@ -108,6 +108,10 @@ impl AppPrefs {
     }
 
     /// Re-reads the enabled bundle IDs from `NSUserDefaults`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into Settings sync in slacker-3gj")
+    )]
     pub(crate) fn reload(&mut self) {
         self.enabled = load_from_defaults(&self.defaults, ENABLED_APPS_KEY);
     }

@@ -28,9 +28,21 @@ use crate::prefs::{AppEnabled, AppPrefs};
 pub(crate) enum AppState {
     Ready,
     AccessibilityNeeded,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")
+    )]
     ClaudeNotConfigured,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")
+    )]
     Preparing,
     HotkeyUnavailable,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")
+    )]
     Waiting,
 }
 
@@ -113,6 +125,9 @@ pub(crate) type ToggleCallback = Rc<dyn Fn(&str, AppEnabled)>;
 /// Callback invoked when Accessibility trust changes on menu open or refresh.
 pub(crate) type TrustChangeCallback = Rc<dyn Fn(TrustStatus)>;
 
+/// Callback invoked when the user chooses `Open Editor` from the menu.
+pub(crate) type OpenEditorCallback = Rc<dyn Fn()>;
+
 /// Callback invoked when the user chooses `Settings…` from the menu.
 pub(crate) type SettingsCallback = Rc<dyn Fn()>;
 
@@ -125,6 +140,7 @@ pub(crate) type SettingsCallback = Rc<dyn Fn()>;
 pub(crate) struct MenuHooks {
     pub(crate) on_toggle: Option<ToggleCallback>,
     pub(crate) on_trust_change: Option<TrustChangeCallback>,
+    pub(crate) on_open_editor: Option<OpenEditorCallback>,
     pub(crate) on_open_settings: Option<SettingsCallback>,
 }
 
@@ -133,6 +149,7 @@ impl fmt::Debug for MenuHooks {
         f.debug_struct("MenuHooks")
             .field("has_on_toggle", &self.on_toggle.is_some())
             .field("has_on_trust_change", &self.on_trust_change.is_some())
+            .field("has_on_open_editor", &self.on_open_editor.is_some())
             .field("has_on_open_settings", &self.on_open_settings.is_some())
             .finish()
     }
@@ -384,6 +401,21 @@ define_class!(
             }
         }
 
+        #[unsafe(method(openEditor:))]
+        fn open_editor(&self, _sender: &NSMenuItem) {
+            let callback = self
+                .ivars()
+                .controller
+                .borrow()
+                .hooks
+                .on_open_editor
+                .as_ref()
+                .map(Rc::clone);
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: &NSMenuItem) {
             let callback = self
@@ -483,18 +515,21 @@ impl StatusMenu {
     }
 
     /// Returns the effective state after accounting for Accessibility trust.
+    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
     pub(crate) fn state(&self) -> AppState {
         let controller = self.controller.borrow();
         effective_state(controller.requested_state, controller.trust)
     }
 
     /// Sets or clears the last-failure label (e.g. from `FixError::label()` / `ClaudeError::label()`).
+    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
     pub(crate) fn set_last_failure(&self, failure: Option<String>) {
         self.controller.borrow_mut().last_failure = failure;
         self.rebuild_now();
     }
 
     /// Re-checks Accessibility trust immediately and updates the menu.
+    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
     pub(crate) fn refresh_accessibility_trust(&self) -> TrustStatus {
         let (trust, callback) = {
             let mut controller = self.controller.borrow_mut();
@@ -512,11 +547,13 @@ impl StatusMenu {
     }
 
     /// Returns whether `bundle_id` is currently opted in.
+    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
     pub(crate) fn is_app_enabled(&self, bundle_id: &str) -> bool {
         self.controller.borrow().prefs.is_enabled(bundle_id)
     }
 
     /// Returns a snapshot of all currently enabled bundle IDs.
+    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
     pub(crate) fn enabled_bundle_ids(&self) -> BTreeSet<String> {
         self.controller.borrow().prefs.enabled_ids().clone()
     }
@@ -587,6 +624,10 @@ fn populate_menu(
     menu.addItem(&apps_item);
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let open_editor_item = make_item(mtm, "Open Editor", Some(sel!(openEditor:)), "");
+    set_item_target(&open_editor_item, delegate);
+    menu.addItem(&open_editor_item);
 
     let settings_item = make_item(mtm, "Settings…", Some(sel!(openSettings:)), ",");
     settings_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
@@ -909,20 +950,25 @@ mod tests {
     }
 
     #[test]
-    fn menu_hooks_debug_tracks_settings_callback() {
+    fn menu_hooks_debug_tracks_editor_and_settings_callbacks() {
         let empty = super::MenuHooks::default();
+        let empty_debug = format!("{empty:?}");
         assert!(
-            format!("{empty:?}").contains("has_on_open_settings: false"),
-            "expected default MenuHooks to report no settings callback"
+            empty_debug.contains("has_on_open_editor: false")
+                && empty_debug.contains("has_on_open_settings: false"),
+            "expected default MenuHooks to report no editor/settings callbacks: {empty_debug}"
         );
 
         let wired = super::MenuHooks {
+            on_open_editor: Some(std::rc::Rc::new(|| {})),
             on_open_settings: Some(std::rc::Rc::new(|| {})),
             ..super::MenuHooks::default()
         };
+        let wired_debug = format!("{wired:?}");
         assert!(
-            format!("{wired:?}").contains("has_on_open_settings: true"),
-            "expected wired MenuHooks to report settings callback"
+            wired_debug.contains("has_on_open_editor: true")
+                && wired_debug.contains("has_on_open_settings: true"),
+            "expected wired MenuHooks to report editor/settings callbacks: {wired_debug}"
         );
     }
 }

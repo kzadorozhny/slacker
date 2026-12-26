@@ -2576,8 +2576,18 @@ dependencies = [
  "objc2-foundation",
  "oslog",
  "serde_json",
+ "slacker-ui",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "slacker-ui"
+version = "0.1.0"
+dependencies = [
+ "nsh-base",
+ "nsh-core",
+ "serde_json",
 ]
 
 [[package]]

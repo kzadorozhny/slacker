@@ -20,16 +20,7 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use nsh_base::{button, theme};
-use nsh_core::{
-    LiveRegion,
-    access::Capabilities,
-    prelude::{
-        AccessibilityRole, Accessible, ComponentBuilder, FontWeight, IntoElement, Length,
-        ParentElement, Styled, component, host_post, on_host_event, px, scroll, signal, text, view,
-        when,
-    },
-};
+use nsh_core::access::Capabilities;
 use nsh_platform_macos::{
     AppOptions, AppView, Root,
     objc2::{
@@ -45,6 +36,13 @@ use nsh_platform_macos::{
     objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString},
 };
 use serde_json::{Value as JsonValue, json};
+use slacker_ui::{
+    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FixPanelContent,
+    FixPanelView,
+};
+
+#[cfg(test)]
+use slacker_ui::FallbackReason;
 
 /// Initial panel width in integer points (shared with [`AppOptions`]).
 const PANEL_WIDTH_PT: i32 = 420;
@@ -62,13 +60,6 @@ pub(crate) const ANCHOR_GAP: f64 = 8.0;
 pub(crate) const SCREEN_MARGIN: f64 = 8.0;
 /// macOS virtual key code for Escape (`kVK_Escape`).
 const ESCAPE_KEY_CODE: u16 = 53;
-
-/// Host-to-NSH event updating the displayed fallback/review payload.
-const EVENT_SHOW: &str = "fix_panel.show";
-/// NSH-to-host post fired when the user presses Copy.
-const POST_COPY: &str = "fix_panel.copy";
-/// NSH-to-host post fired when the user presses Dismiss.
-const POST_DISMISS: &str = "fix_panel.dismiss";
 
 /// Estimated characters per wrapped line inside the suggested-text body.
 const APPROX_CHARS_PER_LINE: usize = 54;
@@ -154,158 +145,6 @@ impl Rect {
 pub(crate) enum Placement {
     Below,
     Above,
-}
-
-/// Why a check result was routed to the floating fix panel instead of written in place.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FallbackReason {
-    /// A rich-draft edit overlapped a mention node.
-    RichDraftMentionGuard,
-    /// A rich-draft edit overlapped an embedded object (`U+FFFC`).
-    RichDraftEmbeddedObject,
-    /// A rich-draft edit was blocked by structural formatting guards.
-    RichDraftStructureGuard,
-    /// AX text-marker walking or focus verification failed during a rich-draft edit.
-    RichDraftMarkerOrFocusFailed,
-    /// The LLM rewrite exceeded the 30% word-level edit distance guardrail.
-    LargeRewrite { distance_percent: Option<u8> },
-    /// The draft changed while the check was in flight.
-    StaleText,
-}
-
-impl FallbackReason {
-    pub(crate) const fn title(&self) -> &'static str {
-        match self {
-            Self::RichDraftMentionGuard => "Mention protected",
-            Self::RichDraftEmbeddedObject => "Embedded item protected",
-            Self::RichDraftStructureGuard => "Rich draft not edited",
-            Self::RichDraftMarkerOrFocusFailed => "Could not apply in place",
-            Self::LargeRewrite { .. } => "Large rewrite",
-            Self::StaleText => "Draft changed",
-        }
-    }
-
-    pub(crate) const fn badge(&self) -> &'static str {
-        match self {
-            Self::RichDraftMentionGuard
-            | Self::RichDraftEmbeddedObject
-            | Self::RichDraftStructureGuard
-            | Self::RichDraftMarkerOrFocusFailed => "Blocked",
-            Self::LargeRewrite { .. } => "Review",
-            Self::StaleText => "Outdated",
-        }
-    }
-
-    pub(crate) fn message(&self) -> String {
-        match self {
-            Self::RichDraftMentionGuard => {
-                String::from("The fix touched a mention, so nothing was changed in place.")
-            }
-            Self::RichDraftEmbeddedObject => {
-                String::from("The fix touched an inline object or emoji, so nothing was changed.")
-            }
-            Self::RichDraftStructureGuard => {
-                String::from("Rich formatting prevented a safe in-place edit.")
-            }
-            Self::RichDraftMarkerOrFocusFailed => {
-                String::from("Could not safely locate the text in place. Copy the fix instead.")
-            }
-            Self::LargeRewrite {
-                distance_percent: Some(pct),
-            } => format!("Rewrite changed {pct}% of the draft (over 30%). Review before copying."),
-            Self::LargeRewrite {
-                distance_percent: None,
-            } => String::from("Rewrite changed more than 30% of the draft. Review before copying."),
-            Self::StaleText => {
-                String::from("The draft changed during the check, so nothing was overwritten.")
-            }
-        }
-    }
-
-    const fn kind_tag(&self) -> &'static str {
-        match self {
-            Self::RichDraftMentionGuard => "rich_draft_mention",
-            Self::RichDraftEmbeddedObject => "rich_draft_embedded_object",
-            Self::RichDraftStructureGuard => "rich_draft_structure",
-            Self::RichDraftMarkerOrFocusFailed => "rich_draft_marker_or_focus",
-            Self::LargeRewrite { .. } => "large_rewrite",
-            Self::StaleText => "stale_text",
-        }
-    }
-
-    fn from_json(value: &JsonValue) -> Option<Self> {
-        let kind = value.get("kind")?.as_str()?;
-        match kind {
-            "rich_draft_mention" => Some(Self::RichDraftMentionGuard),
-            "rich_draft_embedded_object" => Some(Self::RichDraftEmbeddedObject),
-            "rich_draft_structure" => Some(Self::RichDraftStructureGuard),
-            "rich_draft_marker_or_focus" => Some(Self::RichDraftMarkerOrFocusFailed),
-            "large_rewrite" => {
-                let distance_percent = value
-                    .get("distance_percent")
-                    .and_then(JsonValue::as_u64)
-                    .and_then(|n| u8::try_from(n).ok());
-                Some(Self::LargeRewrite { distance_percent })
-            }
-            "stale_text" => Some(Self::StaleText),
-            _ => None,
-        }
-    }
-}
-
-/// Content rendered inside the floating fix panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FixPanelContent {
-    pub(crate) reason: FallbackReason,
-    pub(crate) suggested_text: String,
-    pub(crate) detail: Option<String>,
-}
-
-impl Default for FixPanelContent {
-    fn default() -> Self {
-        Self {
-            reason: FallbackReason::StaleText,
-            suggested_text: String::new(),
-            detail: None,
-        }
-    }
-}
-
-impl FixPanelContent {
-    pub(crate) fn to_json(&self) -> JsonValue {
-        let distance_percent = match self.reason {
-            FallbackReason::LargeRewrite { distance_percent } => distance_percent,
-            FallbackReason::RichDraftMentionGuard
-            | FallbackReason::RichDraftEmbeddedObject
-            | FallbackReason::RichDraftStructureGuard
-            | FallbackReason::RichDraftMarkerOrFocusFailed
-            | FallbackReason::StaleText => None,
-        };
-        json!({
-            "kind": self.reason.kind_tag(),
-            "distance_percent": distance_percent,
-            "suggested_text": self.suggested_text,
-            "detail": self.detail,
-        })
-    }
-
-    pub(crate) fn from_json(value: &JsonValue) -> Option<Self> {
-        let reason = FallbackReason::from_json(value)?;
-        let suggested_text = value
-            .get("suggested_text")
-            .and_then(JsonValue::as_str)?
-            .to_owned();
-        let detail = value
-            .get("detail")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        Some(Self {
-            reason,
-            suggested_text,
-            detail,
-        })
-    }
 }
 
 /// Estimates panel height in points from the suggested text and optional detail line.
@@ -403,187 +242,10 @@ pub(crate) const fn is_point_inside(rect: Rect, x: f64, y: f64) -> bool {
 
 /// Builds the NSH [`Root`] for [`FixPanelView`] with least-privilege host capabilities.
 fn fix_panel_root() -> Root {
-    let grants = json!({ "host": [POST_COPY, POST_DISMISS] });
+    let grants = json!({ "host": [FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS] });
     let caps = Capabilities::from_json(&grants)
         .expect("static fix-panel host capability grant JSON must be valid");
     Root::of::<FixPanelView>().capabilities(caps)
-}
-
-/// Rust-only NSH component rendered inside the non-activating floating fix panel.
-#[component]
-pub(crate) fn FixPanelView() -> impl IntoElement {
-    let state = signal(FixPanelContent::default());
-    let content_for_event = state;
-    on_host_event(EVENT_SHOW, move |payload| {
-        if let Some(next) = FixPanelContent::from_json(payload) {
-            content_for_event.set(next);
-        }
-    });
-
-    let copy_state = state;
-    view()
-        .role(AccessibilityRole::Dialog)
-        .label("Slacker fix suggestion")
-        .flex_1()
-        .w_full()
-        .h_full()
-        .rounded(px(12.0))
-        .border(px(1.0))
-        .border_color(move || theme().border)
-        .bg(move || theme().popover)
-        .p(px(14.0))
-        .gap(px(10.0))
-        .overflow_hidden()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(move || state.get().reason.title())
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().popover_foreground),
-                )
-                .child(
-                    view()
-                        .rounded(px(6.0))
-                        .bg(move || theme().secondary)
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .child(
-                            text(move || state.get().reason.badge())
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().secondary_foreground),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .accessibility_live_region(|| LiveRegion::Polite)
-                .gap(px(2.0))
-                .child(
-                    text(move || state.get().reason.message())
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(when(
-                    move || state.get().detail.is_some(),
-                    move || {
-                        text(move || state.get().detail.unwrap_or_default())
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground)
-                    },
-                )),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(48.0))
-                .rounded(px(8.0))
-                .border(px(1.0))
-                .border_color(move || theme().border)
-                .bg(move || theme().muted)
-                .overflow_hidden()
-                .child(
-                    scroll().flex_1().p(px(10.0)).child(
-                        text(move || state.get().suggested_text)
-                            .text_size(px(13.0))
-                            .text_color(move || theme().foreground),
-                    ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    text("Esc to close")
-                        .flex_1()
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(panel_button(
-                    "Dismiss",
-                    "Dismiss",
-                    "Closes the fix panel without copying",
-                    "fix-panel-dismiss",
-                    ButtonVariant::Secondary,
-                    || host_post(POST_DISMISS, JsonValue::Null),
-                ))
-                .child(panel_button(
-                    "Copy",
-                    "Copy suggested fix",
-                    "Copies the suggested text to the clipboard and closes the panel",
-                    "fix-panel-copy",
-                    ButtonVariant::Primary,
-                    move || {
-                        let suggested = copy_state.get().suggested_text;
-                        host_post(POST_COPY, json!({ "text": suggested }));
-                    },
-                )),
-        )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonVariant {
-    Primary,
-    Secondary,
-}
-
-fn panel_button(
-    title: &'static str,
-    accessibility_label: &'static str,
-    accessibility_hint: &'static str,
-    test_id: &'static str,
-    variant: ButtonVariant,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    let primary = variant == ButtonVariant::Primary;
-    button()
-        .on_press(on_press)
-        .accessibility_label(accessibility_label)
-        .accessibility_hint(accessibility_hint)
-        .test_id(test_id)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .h(px(28.0))
-        .px(px(14.0))
-        .rounded(move || Length::from(theme().radius))
-        .border(px(1.0))
-        .border_color(move || {
-            if primary {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if primary {
-                theme().primary
-            } else {
-                theme().secondary
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .active(|s| s.opacity(0.8))
-        .child(
-            text(title)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if primary {
-                        theme().primary_foreground
-                    } else {
-                        theme().secondary_foreground
-                    }
-                }),
-        )
 }
 
 define_class!(
@@ -815,7 +477,7 @@ impl FixPanel {
         );
         let id = NEXT_PANEL_ID.fetch_add(1, Ordering::Relaxed);
         let channel = app_view.host();
-        channel.handle(POST_COPY, move |call| {
+        channel.handle(FIX_PANEL_POST_COPY, move |call| {
             let text_override = call
                 .data()
                 .get("text")
@@ -825,7 +487,7 @@ impl FixPanel {
                 with_panel_state(id, |state| state.handle_copy(text_override));
             });
         });
-        channel.handle(POST_DISMISS, move |_call| {
+        channel.handle(FIX_PANEL_POST_DISMISS, move |_call| {
             DispatchQueue::main().exec_async(move || {
                 with_panel_state(id, PanelState::handle_dismiss);
             });
@@ -872,7 +534,11 @@ impl FixPanel {
         let payload = content.to_json();
         *self.state.content.borrow_mut() = Some(content);
         // Best effort: the engine channel only rejects after shutdown or >256 queued events.
-        let _ = self.state.app_view.host().send(EVENT_SHOW, payload);
+        let _ = self
+            .state
+            .app_view
+            .host()
+            .send(FIX_PANEL_EVENT_SHOW, payload);
 
         self.state.panel.setFrame_display(frame.to_ns_rect(), true);
         self.state.panel.orderFrontRegardless();
@@ -943,10 +609,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        ANCHOR_GAP, EVENT_SHOW, FallbackReason, FixPanelContent, MAX_PANEL_HEIGHT,
-        MIN_PANEL_HEIGHT, PANEL_WIDTH, POST_COPY, POST_DISMISS, Placement, Rect, SCREEN_MARGIN,
-        estimate_panel_height, fix_panel_root, is_escape_key, is_point_inside, position_panel,
-        select_screen_frame,
+        ANCHOR_GAP, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
+        FallbackReason, FixPanelContent, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH,
+        Placement, Rect, SCREEN_MARGIN, estimate_panel_height, fix_panel_root, is_escape_key,
+        is_point_inside, position_panel, select_screen_frame,
     };
 
     const PRIMARY: Rect = Rect::new(0.0, 0.0, 1440.0, 875.0);
@@ -1071,54 +737,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn round_trips_all_fallback_reasons_through_json() {
-        let cases = [
-            FixPanelContent {
-                reason: FallbackReason::RichDraftMentionGuard,
-                suggested_text: String::from("Hi @alice, let's ship this."),
-                detail: Some(String::from("Overlaps mention node at 3..9.")),
-            },
-            FixPanelContent {
-                reason: FallbackReason::RichDraftEmbeddedObject,
-                suggested_text: String::from("Looks great!"),
-                detail: None,
-            },
-            FixPanelContent {
-                reason: FallbackReason::RichDraftStructureGuard,
-                suggested_text: String::from("Formatted draft text."),
-                detail: None,
-            },
-            FixPanelContent {
-                reason: FallbackReason::RichDraftMarkerOrFocusFailed,
-                suggested_text: String::from("Recovered fix text."),
-                detail: None,
-            },
-            FixPanelContent {
-                reason: FallbackReason::LargeRewrite {
-                    distance_percent: Some(42),
-                },
-                suggested_text: String::from("A substantially rewritten message."),
-                detail: None,
-            },
-            FixPanelContent {
-                reason: FallbackReason::StaleText,
-                suggested_text: String::from("Original suggested fix."),
-                detail: None,
-            },
-        ];
-
-        for case in cases {
-            let encoded = case.to_json();
-            let decoded = FixPanelContent::from_json(&encoded);
-            assert_eq!(
-                decoded.as_ref(),
-                Some(&case),
-                "expected JSON round-trip for {case:?}"
-            );
-        }
-    }
-
     fn start_headless_panel(channel: HostChannel) -> Headless {
         let mut config = EngineConfig::new(fix_panel_root());
         config.host = channel;
@@ -1137,7 +755,7 @@ mod tests {
         let dismissed = Arc::new(Mutex::new(0usize));
 
         let copied_slot = Arc::clone(&copied);
-        channel.handle(POST_COPY, move |call| {
+        channel.handle(FIX_PANEL_POST_COPY, move |call| {
             if let Some(value) = call.data().get("text").and_then(serde_json::Value::as_str) {
                 copied_slot
                     .lock()
@@ -1146,7 +764,7 @@ mod tests {
             }
         });
         let dismissed_slot = Arc::clone(&dismissed);
-        channel.handle(POST_DISMISS, move |_call| {
+        channel.handle(FIX_PANEL_POST_DISMISS, move |_call| {
             *dismissed_slot.lock().expect("dismissed lock") += 1;
         });
 
@@ -1158,7 +776,7 @@ mod tests {
             detail: None,
         };
         channel
-            .send(EVENT_SHOW, payload.to_json())
+            .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
             .expect("send initial show event");
 
         let mut app = start_headless_panel(channel);
@@ -1196,7 +814,7 @@ mod tests {
             suggested_text: String::from("Ping @bob tomorrow."),
             detail: Some(String::from("Mention protected at 5..9.")),
         };
-        app.send_host_event(EVENT_SHOW, mention_payload.to_json())
+        app.send_host_event(FIX_PANEL_EVENT_SHOW, mention_payload.to_json())
             .expect("send mention show event");
         app.wait_for("Mention protected")
             .expect("expected updated reason heading");
@@ -1223,7 +841,7 @@ mod tests {
             suggested_text: String::from("Stale draft fix."),
             detail: None,
         };
-        app.send_host_event(EVENT_SHOW, stale_payload.to_json())
+        app.send_host_event(FIX_PANEL_EVENT_SHOW, stale_payload.to_json())
             .expect("send stale show event");
         app.wait_for("Draft changed")
             .expect("expected Draft changed heading");

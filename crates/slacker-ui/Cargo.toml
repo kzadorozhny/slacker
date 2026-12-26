@@ -1,0 +1,16 @@
+[package]
+name = "slacker-ui"
+description = "Pure Rust NSH UI views for Slacker with no AppKit, Accessibility, or backend dependencies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nsh-base = { workspace = true }
+nsh-core = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
