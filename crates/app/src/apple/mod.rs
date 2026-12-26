@@ -40,6 +40,10 @@ pub(crate) enum AppleIntelligenceError {
 
 impl AppleIntelligenceError {
     /// Short human-readable label suitable for the menu bar status line.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by unit tests; menu reads FixError::label")
+    )]
     pub(crate) const fn label(&self) -> &'static str {
         match self {
             Self::Unavailable(_) => "Apple Intelligence unavailable",
@@ -70,6 +74,13 @@ impl fmt::Display for AppleIntelligenceError {
 impl std::error::Error for AppleIntelligenceError {}
 
 /// Returns `true` when Apple Intelligence is available for content transforms.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into Settings Apple Intelligence status in slacker-fgz"
+    )
+)]
 pub(crate) fn is_available() -> bool {
     SystemLanguageModel::with_use_case(
         UseCase::General,

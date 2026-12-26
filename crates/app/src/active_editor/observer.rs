@@ -286,7 +286,9 @@ impl Drop for ActiveEditorObserver {
 }
 
 fn read_draft(field: &AXUIElement) -> Option<(Vec<String>, String, DraftKind)> {
-    if let Ok(paragraphs) = read_plain_paragraphs(field) {
+    if let Ok(paragraphs) = read_plain_paragraphs(field)
+        && !paragraphs.is_empty()
+    {
         let full_text = paragraphs_to_text(&paragraphs);
         return Some((paragraphs, full_text, DraftKind::Plain));
     }

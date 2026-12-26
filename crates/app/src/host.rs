@@ -1,6 +1,10 @@
-//! `AppKit` `LSUIElement` host lifecycle wiring menu bar, global hotkey, and windows.
+//! `AppKit` `LSUIElement` host lifecycle wiring menu bar, global hotkey, windows,
+//! and live active-editor integration.
 
-use std::rc::Rc;
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 
 use nsh_platform_macos::{
     objc2::MainThreadMarker,
@@ -9,10 +13,11 @@ use nsh_platform_macos::{
 };
 
 use crate::{
+    active_editor::ActiveEditorCoordinator,
     hotkey::{GlobalHotkey, HotkeySpec},
     menu::{AppState, MenuHooks, StatusMenu},
     prefs::AppPrefs,
-    windows::{EditorWindow, SettingsWindow},
+    windows::{EditorWindow, FixPanel, SettingsWindow},
 };
 
 /// Launches the `AppKit` event loop as an `LSUIElement` menu bar app.
@@ -26,20 +31,44 @@ pub(crate) fn run() {
 
     let editor_window = Rc::new(EditorWindow::new(mtm));
     let settings_window = Rc::new(SettingsWindow::new(mtm));
+    let fix_panel = Rc::new(FixPanel::new(mtm));
 
+    let coordinator_slot: Rc<RefCell<Option<Weak<ActiveEditorCoordinator>>>> =
+        Rc::new(RefCell::new(None));
+    let coord_for_toggle = Rc::clone(&coordinator_slot);
+    let coord_for_trust = Rc::clone(&coordinator_slot);
     let editor_for_menu = Rc::clone(&editor_window);
     let settings_for_menu = Rc::clone(&settings_window);
     let hooks = MenuHooks {
-        on_toggle: Some(Rc::new(|bundle_id, state| {
+        on_toggle: Some(Rc::new(move |bundle_id, state| {
             log::info!("Toggled app opt-in: {bundle_id} -> {state:?}");
+            if let Some(coord) = coord_for_toggle.borrow().as_ref().and_then(Weak::upgrade) {
+                coord.on_app_toggle(bundle_id, state);
+            }
         })),
-        on_trust_change: Some(Rc::new(|trust| {
+        on_trust_change: Some(Rc::new(move |trust| {
             log::info!("Accessibility trust changed: {trust:?}");
+            if let Some(coord) = coord_for_trust.borrow().as_ref().and_then(Weak::upgrade) {
+                coord.on_trust_change();
+            }
         })),
         on_open_editor: Some(Rc::new(move || editor_for_menu.open())),
         on_open_settings: Some(Rc::new(move || settings_for_menu.open())),
     };
-    let status_menu = StatusMenu::new(mtm, AppPrefs::standard(), hooks);
+    let status_menu = Rc::new(StatusMenu::new(mtm, AppPrefs::standard(), hooks));
+
+    let coordinator =
+        match ActiveEditorCoordinator::new(mtm, Rc::clone(&status_menu), Rc::clone(&fix_panel)) {
+            Ok(coord) => {
+                *coordinator_slot.borrow_mut() = Some(Rc::downgrade(&coord));
+                Some(coord)
+            }
+            Err(err) => {
+                log::error!("Active-editor coordinator failed to initialize: {err}");
+                status_menu.set_last_failure(Some(String::from("Observer unavailable")));
+                None
+            }
+        };
 
     let editor_for_hotkey = Rc::clone(&editor_window);
     let hotkey = match GlobalHotkey::register(mtm, HotkeySpec::DEFAULT, move || {
@@ -57,6 +86,9 @@ pub(crate) fn run() {
     };
 
     app.run();
+    if let Some(coord) = coordinator {
+        coord.shutdown();
+    }
     drop(hotkey);
     log::info!("Slacker menu bar host exited");
 }

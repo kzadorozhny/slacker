@@ -28,11 +28,11 @@ use nsh_platform_macos::{
         runtime::{AnyObject, NSObjectProtocol},
     },
     objc2_app_kit::{
-        NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSPanel, NSPasteboard,
-        NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSWindow,
-        NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSPanel,
+        NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSWindow, NSWindowCollectionBehavior,
+        NSWindowStyleMask,
     },
-    objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString},
+    objc2_foundation::{NSObject, NSPoint, NSRect, NSSize},
 };
 use serde_json::Value as JsonValue;
 use slacker_ui::{
@@ -331,15 +331,14 @@ impl PanelState {
             self.hide();
             return;
         };
-        if !copy_to_clipboard(&text) {
-            // Keep the panel open so the user can retry if the pasteboard write failed.
-            return;
-        }
-        self.hide();
         let cb = self.on_copy.borrow().clone();
-        if let Some(cb) = cb {
-            cb(&text);
-        }
+        // Keep the panel open so the user can retry if the pasteboard write failed.
+        let _copied = copy_with_feedback(&text, crate::pasteboard::copy_text, || {
+            self.hide();
+            if let Some(cb) = cb {
+                cb(&text);
+            }
+        });
     }
 
     fn handle_dismiss(&self) {
@@ -417,14 +416,12 @@ impl PanelState {
 }
 
 /// Slacker-owned non-activating floating fix panel hosting [`FixPanelView`].
-#[expect(dead_code, reason = "wired up in hotkey flow (slacker-y9x)")]
 pub(crate) struct FixPanel {
     id: u64,
     mtm: MainThreadMarker,
     state: Rc<PanelState>,
 }
 
-#[expect(dead_code, reason = "wired up in hotkey flow (slacker-y9x)")]
 impl FixPanel {
     /// Creates a hidden non-activating floating panel backed by NSH [`AppView`].
     pub(crate) fn new(mtm: MainThreadMarker) -> Self {
@@ -524,6 +521,7 @@ impl FixPanel {
 
     /// Sets an optional callback run on the main thread after Dismiss, outside click, Escape,
     /// or target text/focus change hides the panel.
+    #[expect(dead_code, reason = "kept for callers needing dismiss notifications")]
     pub(crate) fn on_dismiss(&self, callback: impl Fn() + 'static) {
         *self.state.on_dismiss.borrow_mut() = Some(Rc::new(callback));
     }
@@ -536,6 +534,7 @@ impl FixPanel {
     }
 
     /// Shows or updates the floating panel in per-issue suggestion mode anchored near `anchor`.
+    #[expect(dead_code, reason = "kept for non-target-bound suggestion callers")]
     pub(crate) fn show_suggestion(&self, anchor: Rect, suggestion: SuggestionContent) {
         self.show_payload_inner(anchor, FixPanelPayload::Suggestion(suggestion), None);
     }
@@ -556,6 +555,7 @@ impl FixPanel {
     }
 
     /// Shows or updates the floating panel with either a suggestion card or fallback payload.
+    #[expect(dead_code, reason = "kept for generic payload callers")]
     pub(crate) fn show_payload(&self, anchor: Rect, payload: FixPanelPayload) {
         self.show_payload_inner(anchor, payload, None);
     }
@@ -625,6 +625,7 @@ impl FixPanel {
     }
 
     /// Returns the fallback content last passed to [`Self::show`], if active.
+    #[expect(dead_code, reason = "kept for panel state inspection and tests")]
     pub(crate) fn current_content(&self) -> Option<FixPanelContent> {
         match self.state.payload.borrow().as_ref() {
             Some(FixPanelPayload::Fallback(content)) => Some(content.clone()),
@@ -633,6 +634,7 @@ impl FixPanel {
     }
 
     /// Returns the active suggestion or fallback payload last shown, if any.
+    #[expect(dead_code, reason = "kept for panel state inspection and tests")]
     pub(crate) fn current_payload(&self) -> Option<FixPanelPayload> {
         self.state.payload.borrow().clone()
     }
@@ -662,6 +664,18 @@ impl Drop for FixPanel {
     }
 }
 
+fn copy_with_feedback(
+    text: &str,
+    copy_fn: impl FnOnce(&str) -> bool,
+    on_success: impl FnOnce(),
+) -> bool {
+    if !copy_fn(text) {
+        return false;
+    }
+    on_success();
+    true
+}
+
 fn with_panel_state(id: u64, f: impl FnOnce(&PanelState)) {
     let weak = PANEL_REGISTRY.with_borrow(|registry| registry.get(&id).cloned());
     if let Some(state) = weak.and_then(|w| w.upgrade()) {
@@ -669,24 +683,32 @@ fn with_panel_state(id: u64, f: impl FnOnce(&PanelState)) {
     }
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
-    let pasteboard = NSPasteboard::generalPasteboard();
-    pasteboard.clearContents();
-    let ns_text = NSString::from_str(text);
-    // SAFETY: `NSPasteboardTypeString` is a static immutable AppKit pasteboard type constant.
-    let string_type = unsafe { NSPasteboardTypeString };
-    pasteboard.setString_forType(&ns_text, string_type)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ANCHOR_GAP, PANEL_WIDTH, Placement, PopupTarget, Rect, SCREEN_MARGIN, is_escape_key,
-        is_point_inside, position_panel, select_screen_frame, should_dismiss_for_target_change,
+        ANCHOR_GAP, PANEL_WIDTH, Placement, PopupTarget, Rect, SCREEN_MARGIN, copy_with_feedback,
+        is_escape_key, is_point_inside, position_panel, select_screen_frame,
+        should_dismiss_for_target_change,
     };
 
     const PRIMARY: Rect = Rect::new(0.0, 0.0, 1440.0, 875.0);
     const SECONDARY: Rect = Rect::new(1440.0, 0.0, 1920.0, 1055.0);
+
+    #[test]
+    fn copy_with_feedback_runs_callback_only_on_pasteboard_success() {
+        let mut called = false;
+        let ok = copy_with_feedback("fixed text", |text| text == "fixed text", || called = true);
+        assert!(ok, "expected copy success");
+        assert!(called, "expected callback after successful copy");
+
+        let mut failed_called = false;
+        let fail = copy_with_feedback("fixed text", |_| false, || failed_called = true);
+        assert!(!fail, "expected copy failure");
+        assert!(
+            !failed_called,
+            "must not hide or flash when pasteboard write fails"
+        );
+    }
 
     #[test]
     fn places_below_anchor_when_room_available() {

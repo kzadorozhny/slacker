@@ -192,6 +192,10 @@ enum EngineCommand {
     DraftObserved(DraftSnapshot),
     FocusCleared,
     Preparing(AppInstance),
+    #[expect(
+        dead_code,
+        reason = "wired into Settings backend selector in slacker-fgz"
+    )]
     SetChecker(Arc<dyn TextChecker>),
 }
 
@@ -246,6 +250,10 @@ impl ActiveEditorEngine {
     }
 
     /// Swaps the active checker, cancels in-flight checks, and clears the paragraph cache.
+    #[expect(
+        dead_code,
+        reason = "wired into Settings backend selector in slacker-fgz"
+    )]
     pub(crate) fn set_checker(&self, checker: Arc<dyn TextChecker>) {
         let _ = self.cmd_tx.send(EngineCommand::SetChecker(checker));
     }

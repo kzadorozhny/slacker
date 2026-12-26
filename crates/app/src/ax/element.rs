@@ -23,6 +23,10 @@ pub(crate) fn is_trusted() -> bool {
 }
 
 /// Checks Accessibility trust and asks macOS to display the system prompt if missing.
+#[expect(
+    dead_code,
+    reason = "wired into Settings Permissions pane in slacker-fgz"
+)]
 pub(crate) fn prompt_for_trust() -> bool {
     // SAFETY: reading the extern static Core Foundation string constant.
     let prompt_key = unsafe { kAXTrustedCheckOptionPrompt };

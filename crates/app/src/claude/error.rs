@@ -35,6 +35,10 @@ pub(crate) enum ClaudeError {
 
 impl ClaudeError {
     /// Returns a short label suitable for the menu bar's last-failure line.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by unit tests; menu reads FixError::label")
+    )]
     pub(crate) const fn label(&self) -> &'static str {
         match self {
             Self::NotConfigured(_) => "Claude not configured",

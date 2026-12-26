@@ -42,6 +42,7 @@ pub(crate) enum ActivationState {
 }
 
 /// Whether an app's text area has appeared after Electron activation.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextAreaPresence {
     Present,
@@ -164,11 +165,13 @@ impl AppActivation {
     }
 
     /// Returns the tracked Electron state for `instance`, if any.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
     pub(crate) fn electron_state(&self, instance: &AppInstance) -> Option<ActivationState> {
         self.electron_states.get(instance).copied()
     }
 
     /// Updates an Electron instance's state based on whether its text area is visible.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
     pub(crate) fn refresh_electron_state(
         &mut self,
         instance: &AppInstance,
@@ -182,6 +185,7 @@ impl AppActivation {
     }
 
     /// Returns `true` if Slacker enabled `AXEnhancedUserInterface` on `instance`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
     pub(crate) fn owns_enhanced_ui(&self, instance: &AppInstance) -> bool {
         self.chromium_owned.contains(instance)
     }
@@ -199,6 +203,7 @@ impl AppActivation {
     }
 
     /// Drops records for PIDs that are no longer running.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
     pub(crate) fn prune_exited(&mut self, live_pids: &HashSet<i32>) {
         self.electron_states
             .retain(|instance, _| live_pids.contains(&instance.pid));

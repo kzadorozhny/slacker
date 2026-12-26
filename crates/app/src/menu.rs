@@ -21,6 +21,7 @@ use objc2_app_kit::{
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
 
+use crate::pasteboard::{FlashStyle, StatusIconFlash};
 use crate::prefs::{AppEnabled, AppPrefs};
 
 /// High-level status shown as the first item in Slacker's menu.
@@ -28,20 +29,15 @@ use crate::prefs::{AppEnabled, AppPrefs};
 pub(crate) enum AppState {
     Ready,
     AccessibilityNeeded,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")
-    )]
     ClaudeNotConfigured,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")
-    )]
     Preparing,
     HotkeyUnavailable,
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")
+        expect(
+            dead_code,
+            reason = "unused menu state kept for future status transitions"
+        )
     )]
     Waiting,
 }
@@ -450,6 +446,8 @@ impl MenuDelegate {
 
 /// Owns Slacker's menu bar status item, its `NSMenu`, and its delegate.
 pub(crate) struct StatusMenu {
+    // Declared before `status_item` so any active flash cancels before removal.
+    flash: StatusIconFlash,
     status_item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     delegate: Retained<MenuDelegate>,
@@ -467,6 +465,7 @@ impl fmt::Debug for StatusMenu {
 
 impl Drop for StatusMenu {
     fn drop(&mut self) {
+        self.flash.reset();
         self.menu.setDelegate(None);
         self.menu.removeAllItems();
         NSStatusBar::systemStatusBar().removeStatusItem(&self.status_item);
@@ -496,8 +495,10 @@ impl StatusMenu {
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         configure_status_button(mtm, &status_item);
         status_item.setMenu(Some(&menu));
+        let flash = StatusIconFlash::new(mtm, status_item.clone());
 
         let this = Self {
+            flash,
             status_item,
             menu,
             delegate,
@@ -515,21 +516,26 @@ impl StatusMenu {
     }
 
     /// Returns the effective state after accounting for Accessibility trust.
-    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
+    #[expect(
+        dead_code,
+        reason = "kept for menu state inspection and future callers"
+    )]
     pub(crate) fn state(&self) -> AppState {
         let controller = self.controller.borrow();
         effective_state(controller.requested_state, controller.trust)
     }
 
     /// Sets or clears the last-failure label (e.g. from `FixError::label()` / `ClaudeError::label()`).
-    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
     pub(crate) fn set_last_failure(&self, failure: Option<String>) {
         self.controller.borrow_mut().last_failure = failure;
         self.rebuild_now();
     }
 
     /// Re-checks Accessibility trust immediately and updates the menu.
-    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
+    #[expect(
+        dead_code,
+        reason = "kept for explicit trust refresh and Settings in slacker-fgz"
+    )]
     pub(crate) fn refresh_accessibility_trust(&self) -> TrustStatus {
         let (trust, callback) = {
             let mut controller = self.controller.borrow_mut();
@@ -547,15 +553,19 @@ impl StatusMenu {
     }
 
     /// Returns whether `bundle_id` is currently opted in.
-    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
     pub(crate) fn is_app_enabled(&self, bundle_id: &str) -> bool {
         self.controller.borrow().prefs.is_enabled(bundle_id)
     }
 
     /// Returns a snapshot of all currently enabled bundle IDs.
-    #[expect(dead_code, reason = "wired into active-editor flow in slacker-y9x")]
+    #[expect(dead_code, reason = "kept for Settings sync in slacker-fgz")]
     pub(crate) fn enabled_bundle_ids(&self) -> BTreeSet<String> {
         self.controller.borrow().prefs.enabled_ids().clone()
+    }
+
+    /// Temporarily flashes the menu bar status icon to confirm Copy or signal fallback.
+    pub(crate) fn flash(&self, style: FlashStyle) {
+        self.flash.flash(style);
     }
 
     fn rebuild_now(&self) {

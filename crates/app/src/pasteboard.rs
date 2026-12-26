@@ -25,6 +25,7 @@ use objc2_foundation::{NSArray, NSData, NSString};
 pub(crate) const UTF8_PLAIN_TEXT_TYPE: &str = "public.utf8-plain-text";
 
 /// Marker UTI telling clipboard history managers to ignore transient writes.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by pasteboard unit tests"))]
 pub(crate) const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
 
 /// Default SF Symbol shown in Slacker's menu bar status item (matches `menu.rs`).
@@ -70,6 +71,7 @@ pub(crate) struct PasteboardItemSnapshot {
 
 impl PasteboardItemSnapshot {
     /// Returns the raw bytes for `uti`, if present on this item.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by pasteboard unit tests"))]
     pub(crate) fn data_for_type(&self, uti: &str) -> Option<&[u8]> {
         self.entries
             .iter()
@@ -79,6 +81,10 @@ impl PasteboardItemSnapshot {
 }
 
 /// Multi-item, multi-UTI snapshot of an `NSPasteboard` at a point in time.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by pasteboard snapshot tests")
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PasteboardSnapshot {
     change_count: isize,
@@ -86,6 +92,10 @@ pub(crate) struct PasteboardSnapshot {
 }
 
 /// Result of attempting to restore a [`PasteboardSnapshot`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by pasteboard snapshot tests")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestoreOutcome {
     /// Snapshot items (or empty state) were written back to the pasteboard.
@@ -98,12 +108,20 @@ pub(crate) enum RestoreOutcome {
     WriteFailed,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by pasteboard snapshot tests")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotContents {
     Empty,
     NonEmpty,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by pasteboard snapshot tests")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreAction {
     SkipExternalChange,
@@ -112,6 +130,10 @@ enum RestoreAction {
     WriteItems,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by pasteboard snapshot tests")
+)]
 const fn decide_restore(
     saved_change_count: isize,
     contents: SnapshotContents,
@@ -130,8 +152,13 @@ const fn decide_restore(
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by pasteboard snapshot tests")
+)]
 impl PasteboardSnapshot {
     /// Captures all items and readable UTI data representations from the general pasteboard.
+    #[expect(dead_code, reason = "kept for snapshot callers outside unit tests")]
     pub(crate) fn capture_general() -> Self {
         let pasteboard = NSPasteboard::generalPasteboard();
         Self::capture(&pasteboard)
@@ -197,6 +224,7 @@ impl PasteboardSnapshot {
 
     /// Restores this snapshot onto the general pasteboard unless it changed
     /// after `expected_change_count`.
+    #[expect(dead_code, reason = "kept for snapshot callers outside unit tests")]
     pub(crate) fn restore_general(&self, expected_change_count: isize) -> RestoreOutcome {
         let pasteboard = NSPasteboard::generalPasteboard();
         self.restore(&pasteboard, expected_change_count)
@@ -258,6 +286,7 @@ pub(crate) fn copy_text_to(pasteboard: &NSPasteboard, text: &str) -> bool {
 
 /// Writes `text` as UTF-8 plain text onto `pasteboard` with a transient marker
 /// so clipboard managers skip it during short-lived save/restore sequences.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by pasteboard unit tests"))]
 pub(crate) fn write_transient_text_to(pasteboard: &NSPasteboard, text: &str) -> bool {
     write_single_text_item(pasteboard, text, &[(TRANSIENT_TYPE, &[1])])
 }
@@ -325,6 +354,7 @@ pub(crate) enum FlashStyle {
     /// Signals a fallback or review panel item is ready.
     Fallback,
     /// Signals an edit was skipped or encountered an error.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by flash unit tests"))]
     Warning,
 }
 
@@ -421,16 +451,19 @@ impl FlashStateMachine {
     }
 
     /// Returns the default appearance shown when idle.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by flash unit tests"))]
     pub(crate) const fn default_icon(&self) -> IconAppearance {
         self.default_icon
     }
 
     /// Returns the current flash phase.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by flash unit tests"))]
     pub(crate) const fn phase(&self) -> FlashPhase {
         self.phase
     }
 
     /// Returns the appearance that should currently be displayed.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by flash unit tests"))]
     pub(crate) const fn current_appearance(&self) -> IconAppearance {
         match self.phase {
             FlashPhase::Idle => self.default_icon,
@@ -609,6 +642,7 @@ impl StatusIconFlash {
     }
 
     /// Returns the current phase of the underlying state machine.
+    #[expect(dead_code, reason = "kept for status flash inspection")]
     pub(crate) fn phase(&self) -> FlashPhase {
         self.inner.state.borrow().phase()
     }

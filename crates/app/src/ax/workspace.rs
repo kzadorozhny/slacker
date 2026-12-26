@@ -60,6 +60,7 @@ pub(crate) fn is_frontmost_bundle(bundle_id: &str) -> bool {
 }
 
 /// Lists all currently running instances matching `bundle_id`.
+#[expect(dead_code, reason = "kept for multi-instance workspace callers")]
 pub(crate) fn running_apps_with_bundle_id(bundle_id: &str) -> Vec<RunningApp> {
     let id = NSString::from_str(bundle_id);
     NSRunningApplication::runningApplicationsWithBundleIdentifier(&id)

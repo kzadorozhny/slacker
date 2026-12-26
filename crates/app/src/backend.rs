@@ -57,6 +57,10 @@ impl Correction {
     }
 
     /// Returns `true` when the corrected text matches `original` exactly.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "kept for callers and unit tests")
+    )]
     pub(crate) fn is_unchanged(&self, original: &str) -> bool {
         self.text == original
     }
@@ -193,6 +197,13 @@ pub(crate) enum BackendKind {
 
 impl BackendKind {
     /// Human-readable name for UI selectors.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into Settings backend selector in slacker-fgz"
+        )
+    )]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
@@ -225,13 +236,6 @@ impl FixBackend {
     }
 
     /// Creates a backend for `kind` and prewarms it if Apple Intelligence is selected.
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "wired into launch/switch flow in slacker-y9x / slacker-fgz"
-        )
-    )]
     pub(crate) fn activate(kind: BackendKind) -> Self {
         let backend = Self::for_kind(kind);
         backend.prewarm();
@@ -239,11 +243,13 @@ impl FixBackend {
     }
 
     /// Wraps an explicitly configured [`ClaudeClient`] (primarily for tests).
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by backend unit tests"))]
     pub(crate) fn claude(client: ClaudeClient) -> Self {
         Self::Claude(Box::new(client))
     }
 
     /// Creates an on-device Apple Intelligence backend with an explicit timeout.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by backend unit tests"))]
     pub(crate) const fn apple_intelligence(timeout: Duration) -> Self {
         Self::AppleIntelligence { timeout }
     }
@@ -261,6 +267,13 @@ impl FixBackend {
     /// Claude settings are validated lazily on [`Self::fix`], so this always
     /// returns `true` for [`Self::Claude`]. For [`Self::AppleIntelligence`], it
     /// queries `SystemLanguageModel` availability live.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into Settings Apple Intelligence status in slacker-fgz"
+        )
+    )]
     pub(crate) fn is_available(&self) -> bool {
         match self {
             Self::Claude(_) => true,
@@ -269,13 +282,6 @@ impl FixBackend {
     }
 
     /// Best-effort prewarm when Apple Intelligence is active; no-op for Claude.
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "wired into launch/switch flow in slacker-y9x / slacker-fgz"
-        )
-    )]
     pub(crate) fn prewarm(&self) {
         if should_prewarm(self.kind()) {
             apple::prewarm();
@@ -291,10 +297,21 @@ impl FixBackend {
             reason = "wired into launch/switch flow in slacker-y9x / slacker-fgz"
         )
     )]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into Settings backend selector in slacker-fgz"
+        )
+    )]
     pub(crate) fn switch_to(&mut self, kind: BackendKind) -> bool {
         self.switch_to_with(kind, apple::prewarm)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by switch_to and backend unit tests")
+    )]
     fn switch_to_with(&mut self, kind: BackendKind, prewarm_on_device: impl FnOnce()) -> bool {
         if self.kind() == kind {
             return false;
@@ -357,6 +374,20 @@ pub(crate) fn is_large_rewrite(original: &str, corrected: &str) -> bool {
     }
     let distance = word_levenshtein(&orig_words, &corr_words);
     distance.saturating_mul(100) > max_len.saturating_mul(LARGE_REWRITE_PERCENT)
+}
+
+/// Returns word-level Levenshtein edit distance as an integer percentage (`0..=100`),
+/// rounded up so any rewrite exceeding 30% reports at least `31`.
+pub(crate) fn word_edit_distance_percent(original: &str, corrected: &str) -> u8 {
+    let orig_words: Vec<&str> = original.split_whitespace().collect();
+    let corr_words: Vec<&str> = corrected.split_whitespace().collect();
+    let max_len = orig_words.len().max(corr_words.len());
+    if max_len == 0 {
+        return 0;
+    }
+    let distance = word_levenshtein(&orig_words, &corr_words);
+    let pct = distance.saturating_mul(100).div_ceil(max_len);
+    u8::try_from(pct.min(100)).unwrap_or(100)
 }
 
 fn word_levenshtein(a: &[&str], b: &[&str]) -> usize {

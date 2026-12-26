@@ -7,6 +7,10 @@ use crate::ax::error::RichContentReason;
 
 /// Line separator used when writing paragraphs via `AXValue` to avoid the extra
 /// empty paragraph Slack inserts for `\n`.
+#[expect(
+    dead_code,
+    reason = "documents the U+2028 join separator used by paragraphs_to_ax_value"
+)]
 pub(crate) const LINE_SEPARATOR: char = '\u{2028}';
 
 /// Child node inside a composer paragraph `AXGroup`.
@@ -40,11 +44,13 @@ pub(crate) fn normalize_raw_value(raw: &str) -> &str {
 }
 
 /// Returns `true` when `raw` represents an empty composer (`""` or Slack's `"\n"`).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by draft unit tests"))]
 pub(crate) fn is_empty_composer(raw: &str) -> bool {
     normalize_raw_value(raw).is_empty()
 }
 
 /// Returns `true` when either the paragraph list or `AXValue` represents an empty draft.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by draft unit tests"))]
 pub(crate) fn is_empty_draft(paragraphs: &[String], ax_value: Option<&str>) -> bool {
     if let Some(raw) = ax_value
         && is_empty_composer(raw)

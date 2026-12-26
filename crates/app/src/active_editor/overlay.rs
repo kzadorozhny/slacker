@@ -62,6 +62,10 @@ pub(crate) enum OverlayAction {
 
 #[derive(Clone, Debug)]
 struct ActiveOverlay {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by OverlayState::on_app_switched tests")
+    )]
     app: AppInstance,
     field_id: u64,
     checked_text: String,
@@ -113,6 +117,13 @@ impl OverlayState {
     }
 
     /// Hit-tests `AppKit` screen point `(x, y)` against currently visible underline segments.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by unit tests; global monitors call HitTestState directly"
+        )
+    )]
     pub(crate) fn hit_test(&self, x: f64, y: f64) -> Option<UnderlineHit> {
         let active = self.active.as_ref()?;
         if active.segments.is_empty() {
@@ -221,6 +232,13 @@ impl OverlayState {
     }
 
     /// Clears underlines immediately if the active app changes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by unit tests; coordinator clears via focus change"
+        )
+    )]
     pub(crate) fn on_app_switched(&mut self, app: &AppInstance) -> OverlayAction {
         let should_clear = self
             .active
@@ -617,6 +635,7 @@ impl UnderlineOverlay {
     }
 
     /// Clears underlines immediately on app switch.
+    #[expect(dead_code, reason = "kept for direct overlay callers and future reuse")]
     pub(crate) fn on_app_switched(&mut self, app: &AppInstance) {
         let action = self.state.on_app_switched(app);
         self.apply_action(action);
@@ -629,11 +648,19 @@ impl UnderlineOverlay {
     }
 
     /// Current rendered underline segments in `AppKit` screen coordinates (for `slacker-1eo`).
+    #[expect(
+        dead_code,
+        reason = "kept for overlay inspection and live verification"
+    )]
     pub(crate) fn active_segments(&self) -> &[UnderlineSegment] {
         self.state.active_segments()
     }
 
     /// Current suggestion spans corresponding to `UnderlineSegment::span_index`.
+    #[expect(
+        dead_code,
+        reason = "kept for overlay inspection and live verification"
+    )]
     pub(crate) fn active_suggestions(&self) -> &[SuggestionSpan] {
         self.state.active_suggestions()
     }
@@ -643,16 +670,33 @@ impl UnderlineOverlay {
         self.state.active_suggestion_for(span_index)
     }
 
+    /// Returns the checked draft text backing the currently active underlines.
+    pub(crate) fn active_checked_text(&self) -> Option<&str> {
+        self.state.active_checked_text()
+    }
+
     /// Current clipped visible frame of the underlined field in `AppKit` coordinates.
+    #[expect(
+        dead_code,
+        reason = "kept for overlay inspection and live verification"
+    )]
     pub(crate) fn active_visible_frame(&self) -> Option<Rect> {
         self.state.active_visible_frame()
     }
 
     /// Hit-tests `AppKit` screen point `(x, y)` against rendered underline segments.
+    #[expect(
+        dead_code,
+        reason = "kept for overlay inspection and live verification"
+    )]
     pub(crate) fn hit_test(&self, x: f64, y: f64) -> Option<UnderlineHit> {
         self.state.hit_test(x, y)
     }
 
+    #[expect(
+        dead_code,
+        reason = "kept for overlay inspection and live verification"
+    )]
     pub(crate) fn is_visible(&self) -> bool {
         self.state.is_visible()
     }

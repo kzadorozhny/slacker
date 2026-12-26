@@ -84,6 +84,7 @@ pub(crate) enum AxError {
     /// Writing `AXValue` returned success, but the AX tree did not reflect the new text in time.
     WriteDidNotSettle { timeout: Duration },
     /// The draft could not be read from the AX tree.
+    #[expect(dead_code, reason = "kept for exhaustive AxError variant set")]
     Unreadable,
 }
 

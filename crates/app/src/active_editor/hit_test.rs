@@ -115,6 +115,10 @@ pub(crate) struct HitTestState {
 }
 
 impl HitTestState {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by unit tests; production uses Default")
+    )]
     pub(crate) fn new() -> Self {
         Self { hovered: None }
     }
