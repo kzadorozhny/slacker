@@ -31,5 +31,17 @@ flag "--dry-run" help="Preview without making changes"
 '''
 run = 'GITHUB_TOKEN="$(gh auth token)" bd github sync --push-only ${usage_dry_run:+--dry-run}'
 
+[settings]
+experimental = true
+
 [tools]
 "github:gastownhall/beads" = "1.4.2"
+
+[skills.rust-best-practices]
+source = "github:morganlinton/BeautifulRust"
+
+[skills.rust-port]
+source = "github:morganlinton/BeautifulRust"
+
+[skills.rust-review]
+source = "github:morganlinton/BeautifulRust"
