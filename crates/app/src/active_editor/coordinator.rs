@@ -26,15 +26,15 @@ use crate::{
         },
         hit_test::UnderlineHit,
         observer::ActiveEditorObserver,
-        overlay::UnderlineOverlay,
+        overlay::{OverlayWindowInfo, UnderlineOverlay},
         writeback::{
             WritebackRequest, WritebackResult, apply_utf16_replacement, execute_writeback,
             large_rewrite_fallback, read_live_draft_state, stale_text_fallback,
         },
     },
     ax::{
-        AppInstance, AxFieldEvent, BoundsStrategy, equal_utf16, frontmost_app, paragraphs_to_text,
-        strategy_for_app, visible_frame_appkit,
+        AppInstance, AxFieldEvent, BoundsStrategy, Rect as AxRect, equal_utf16, frontmost_app,
+        paragraphs_to_text, strategy_for_app, visible_frame_appkit,
     },
     backend::{BackendKind, FixBackend, FixError},
     menu::{AppState, StatusMenu},
@@ -334,6 +334,21 @@ impl ActiveEditorCoordinator {
         {
             self.schedule_idle_poll();
         }
+    }
+
+    /// Snapshots live underline overlay window properties for opt-in Tier 3 smoke verification.
+    pub(crate) fn overlay_window_info(&self) -> OverlayWindowInfo {
+        self.overlay.borrow().window_info()
+    }
+
+    /// Shows a single underline bar inside `rect` for opt-in Tier 3 smoke verification.
+    pub(crate) fn show_smoke_test_overlay(&self, rect: AxRect) {
+        self.overlay.borrow_mut().show_smoke_test_rect(rect);
+    }
+
+    /// Hides any active overlay panel for opt-in Tier 3 smoke verification.
+    pub(crate) fn clear_smoke_test_overlay(&self) {
+        self.overlay.borrow_mut().force_hide();
     }
 
     /// Releases Chromium AX activation flags and hides active overlays before exit.

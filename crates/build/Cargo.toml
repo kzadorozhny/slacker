@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 duct = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -415,6 +415,18 @@ impl PanelState {
     }
 }
 
+/// Live `AppKit` window properties reported for Tier 3 smoke verification (`slacker-b87`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FixPanelWindowInfo {
+    pub(crate) window_id: isize,
+    pub(crate) level: isize,
+    pub(crate) expected_level: isize,
+    pub(crate) visible: bool,
+    pub(crate) can_become_key: bool,
+    pub(crate) can_become_main: bool,
+    pub(crate) frame: Rect,
+}
+
 /// Slacker-owned non-activating floating fix panel hosting [`FixPanelView`].
 pub(crate) struct FixPanel {
     id: u64,
@@ -443,13 +455,14 @@ impl FixPanel {
         unsafe {
             panel.setReleasedWhenClosed(false);
         }
-        panel.setLevel(NSPopUpMenuWindowLevel);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         panel.setHidesOnDeactivate(false);
         panel.setFloatingPanel(true);
+        // Set level after `setFloatingPanel(true)` because AppKit resets it to `NSFloatingWindowLevel` (3).
+        panel.setLevel(NSPopUpMenuWindowLevel);
         panel.setBecomesKeyOnlyIfNeeded(true);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -521,7 +534,6 @@ impl FixPanel {
 
     /// Sets an optional callback run on the main thread after Dismiss, outside click, Escape,
     /// or target text/focus change hides the panel.
-    #[expect(dead_code, reason = "kept for callers needing dismiss notifications")]
     pub(crate) fn on_dismiss(&self, callback: impl Fn() + 'static) {
         *self.state.on_dismiss.borrow_mut() = Some(Rc::new(callback));
     }
@@ -622,6 +634,20 @@ impl FixPanel {
     /// Returns whether the panel is currently ordered on screen.
     pub(crate) fn is_visible(&self) -> bool {
         self.state.panel.isVisible()
+    }
+
+    /// Snapshots live `AppKit` window properties for Tier 3 smoke verification.
+    pub(crate) fn window_info(&self) -> FixPanelWindowInfo {
+        let panel = &self.state.panel;
+        FixPanelWindowInfo {
+            window_id: panel.windowNumber(),
+            level: panel.level(),
+            expected_level: NSPopUpMenuWindowLevel,
+            visible: panel.isVisible(),
+            can_become_key: panel.canBecomeKeyWindow(),
+            can_become_main: panel.canBecomeMainWindow(),
+            frame: Rect::from_ns_rect(panel.frame()),
+        }
     }
 
     /// Returns the fallback content last passed to [`Self::show`], if active.

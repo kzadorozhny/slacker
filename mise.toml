@@ -31,6 +31,14 @@ depends = ["fmt --check", "lint", "test"]
 description = "Run Tier 2 off-screen macOS visual tests via NSH"
 run = "cargo run -p slacker-build -- visual-test"
 
+[tasks.app-test]
+description = "Run Tier 3 live AppKit/AX host smoke verification against dist/Slacker.app"
+usage = '''
+flag "--release" help="Build with the release profile"
+flag "--capture <dir>" help="Capture live NSPanel screenshots with screencapture"
+'''
+run = 'cargo run -p slacker-build -- app-test ${usage_release:+--release} ${usage_capture:+--capture "$usage_capture"}'
+
 [tasks.storybook]
 description = "Launch the interactive Storybook visual walkthrough on macOS via NSH"
 run = "cargo run -p slacker-build -- storybook"

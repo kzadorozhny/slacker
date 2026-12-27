@@ -13,9 +13,9 @@ mise run fmt     # rustfmt, tombi (TOML), and dprint (other project files)
 mise run check   # fmt --check, lint (clippy -D warnings) and test
 ```
 
-Other tasks: `mise run lint`, `mise run test`, `mise run build`, `mise run visual-test`, `mise run storybook`. Run `mise tasks` to list them.
+Other tasks: `mise run lint`, `mise run test`, `mise run build`, `mise run visual-test`, `mise run app-test`, `mise run storybook`. Run `mise tasks` to list them.
 
-Tier 2 visual tests run via `mise run visual-test` (not raw `nsh`, which spams TTY spinners in agent PTYs; `slacker-build` pipes `nsh` stdout and stderr to suppress them). Extra `nsh test` flags can be forwarded after `--` (e.g. `mise run visual-test -- --filter settings --reporter json`).
+Tier 2 visual tests run via `mise run visual-test` (not raw `nsh`, which spams TTY spinners in agent PTYs; `slacker-build` pipes `nsh` stdout and stderr to suppress them). Extra `nsh test` flags can be forwarded after `--` (e.g. `mise run visual-test -- --filter settings --reporter json`). Tier 3 live AppKit/AX smoke verification runs via `mise run app-test` (optional `--capture <dir>` for `screencapture -l <windowID>` snapshots; requires macOS Accessibility permission, plus Screen Recording for `--capture`).
 
 Lints are configured once in `[lints]` in `Cargo.toml` and `clippy.toml`. Fix a lint rather than silencing it; when a lint is wrong for one item, use `#[expect(clippy::name, reason = "...")]` on the narrowest item. Never add `#![deny(warnings)]`.
 

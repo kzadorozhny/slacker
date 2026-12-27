@@ -1,6 +1,7 @@
 //! Slacker: a macOS menu bar app that fixes typos and grammar in other apps' text fields.
 
 mod active_editor;
+mod app_test_hook;
 mod apple;
 mod ax;
 mod backend;

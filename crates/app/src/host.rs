@@ -14,6 +14,7 @@ use nsh_platform_macos::{
 
 use crate::{
     active_editor::ActiveEditorCoordinator,
+    app_test_hook,
     hotkey::{GlobalHotkey, HotkeySpec},
     menu::{AppState, MenuHooks, StatusMenu},
     prefs::AppPrefs,
@@ -84,6 +85,12 @@ pub(crate) fn run() {
             None
         }
     };
+
+    let _app_test_hook = app_test_hook::maybe_start(
+        mtm,
+        Rc::clone(&fix_panel),
+        coordinator.as_ref().map(Rc::clone),
+    );
 
     app.run();
     if let Some(coord) = coordinator {

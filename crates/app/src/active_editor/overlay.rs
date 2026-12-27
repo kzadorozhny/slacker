@@ -502,6 +502,17 @@ fn dispatch_hit_event(
     }
 }
 
+/// Live `AppKit` window properties reported for Tier 3 smoke verification (`slacker-b87`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OverlayWindowInfo {
+    pub(crate) window_id: isize,
+    pub(crate) level: isize,
+    pub(crate) expected_level: isize,
+    pub(crate) visible: bool,
+    pub(crate) ignores_mouse_events: bool,
+    pub(crate) frame: Option<Rect>,
+}
+
 /// Manages the transparent click-through underline overlay panel, its lifecycle state,
 /// and optional global pointer hit-testing without requiring Input Monitoring.
 pub(crate) struct UnderlineOverlay {
@@ -539,13 +550,14 @@ impl UnderlineOverlay {
         unsafe {
             panel.setReleasedWhenClosed(false);
         }
-        panel.setLevel(OVERLAY_WINDOW_LEVEL);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         panel.setHidesOnDeactivate(false);
         panel.setFloatingPanel(true);
+        // Set level after `setFloatingPanel(true)` because AppKit resets it to `NSFloatingWindowLevel` (3).
+        panel.setLevel(OVERLAY_WINDOW_LEVEL);
         panel.setIgnoresMouseEvents(true);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -714,6 +726,42 @@ impl UnderlineOverlay {
     )]
     pub(crate) fn is_visible(&self) -> bool {
         self.state.is_visible()
+    }
+
+    /// Snapshots live `AppKit` window properties for Tier 3 smoke verification.
+    pub(crate) fn window_info(&self) -> OverlayWindowInfo {
+        OverlayWindowInfo {
+            window_id: self.panel.windowNumber(),
+            level: self.panel.level(),
+            expected_level: OVERLAY_WINDOW_LEVEL,
+            visible: self.panel.isVisible(),
+            ignores_mouse_events: self.panel.ignoresMouseEvents(),
+            frame: Rect::from_ns_rect(self.panel.frame()),
+        }
+    }
+
+    /// Displays a single underline bar inside `field_rect` through the live `AppKit`
+    /// overlay path for opt-in Tier 3 smoke verification (`SLACKER_APP_TEST_DIR`).
+    pub(crate) fn show_smoke_test_rect(&mut self, field_rect: Rect) {
+        let Some(draw_rect) = compute_underline_rect(field_rect, field_rect) else {
+            return;
+        };
+        let segment = UnderlineSegment {
+            span_index: 0,
+            screen_rect: to_overlay_rect(field_rect),
+            draw_rect: to_overlay_rect(draw_rect),
+            kind: UnderlineSpanKind::Range,
+        };
+        self.apply_action(OverlayAction::Show {
+            frame: draw_rect,
+            segments: vec![segment],
+        });
+    }
+
+    /// Hides the overlay panel unconditionally (used by opt-in Tier 3 smoke cleanup).
+    pub(crate) fn force_hide(&mut self) {
+        let _ = self.state.clear();
+        self.apply_action(OverlayAction::Hide);
     }
 
     fn install_hit_monitors(&self) {

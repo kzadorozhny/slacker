@@ -78,7 +78,7 @@ where
         .collect()
 }
 
-fn open_args(app_dir: &Path, env_vars: &[(String, String)]) -> Vec<OsString> {
+pub(crate) fn open_args(app_dir: &Path, env_vars: &[(String, String)]) -> Vec<OsString> {
     let mut args = Vec::with_capacity(2 + env_vars.len() * 2);
     args.push(OsString::from("-n"));
     for (key, value) in env_vars {

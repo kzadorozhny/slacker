@@ -1,5 +1,6 @@
 //! Repository build, packaging, signing, launch, and log tooling for Slacker.
 
+mod app_test;
 mod bundle;
 mod cmd;
 mod logs;
@@ -9,6 +10,7 @@ mod plist;
 mod run;
 mod signing;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -54,6 +56,17 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run Tier 3 live AppKit/AX host smoke verification against `dist/Slacker.app`.
+    AppTest(AppTestArgs),
+}
+
+#[derive(Debug, Args)]
+struct AppTestArgs {
+    #[command(flatten)]
+    build: BuildArgs,
+    /// Optional directory for `screencapture -l <windowID>` snapshots of live panels.
+    #[arg(long, alias = "screenshot-dir", value_name = "DIR")]
+    capture: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -132,6 +145,10 @@ fn dispatch(command: Command) -> Result<(), String> {
         }
         Command::VisualTest { args } => nsh::visual_test(&args),
         Command::Storybook { args } => nsh::storybook(&args),
+        Command::AppTest(args) => {
+            let (profile, signing) = args.build.into_parts();
+            app_test::run(profile, &signing, args.capture.as_deref())
+        }
     }
 }
 
@@ -314,5 +331,60 @@ mod tests {
             ),
             "expected forwarded storybook flags"
         );
+    }
+
+    #[test]
+    fn parses_app_test_flags_and_alias() {
+        let cli = Cli::try_parse_from(["slacker-build", "app-test"])
+            .expect("default app-test should parse");
+        match cli.command {
+            Command::AppTest(args) => {
+                assert_eq!(
+                    args.build.into_parts(),
+                    (BuildProfile::Debug, SigningMode::Auto),
+                    "default app-test build flags mismatch"
+                );
+                assert_eq!(args.capture, None, "default app-test has no capture dir");
+            }
+            other => panic!("expected AppTest, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "slacker-build",
+            "app-test",
+            "--release",
+            "--ad-hoc",
+            "--capture",
+            "/tmp/caps",
+        ])
+        .expect("app-test with --capture should parse");
+        match cli.command {
+            Command::AppTest(args) => {
+                assert_eq!(
+                    args.build.into_parts(),
+                    (BuildProfile::Release, SigningMode::AdHoc),
+                    "app-test release ad-hoc flags mismatch"
+                );
+                assert_eq!(
+                    args.capture,
+                    Some(std::path::PathBuf::from("/tmp/caps")),
+                    "capture dir mismatch"
+                );
+            }
+            other => panic!("expected AppTest, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["slacker-build", "app-test", "--screenshot-dir", "out"])
+            .expect("app-test with --screenshot-dir alias should parse");
+        match cli.command {
+            Command::AppTest(args) => {
+                assert_eq!(
+                    args.capture,
+                    Some(std::path::PathBuf::from("out")),
+                    "screenshot-dir alias mismatch"
+                );
+            }
+            other => panic!("expected AppTest, got {other:?}"),
+        }
     }
 }

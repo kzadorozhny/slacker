@@ -5,5 +5,5 @@ mod fix_panel;
 mod settings;
 
 pub(crate) use editor::EditorWindow;
-pub(crate) use fix_panel::{FixPanel, PopupTarget, Rect as PanelRect};
+pub(crate) use fix_panel::{FixPanel, FixPanelWindowInfo, PopupTarget, Rect as PanelRect};
 pub(crate) use settings::SettingsWindow;
