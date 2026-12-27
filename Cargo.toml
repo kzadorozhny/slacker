@@ -87,6 +87,10 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 unreachable_pub = "warn"  # pub items that aren't actually exported
 unsafe_op_in_unsafe_fn = "warn"  # each unsafe op needs its own unsafe block
 
+[profile.dev.package."*"]
+opt-level = 3
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"
 strip = true
