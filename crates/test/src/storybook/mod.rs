@@ -4,6 +4,8 @@
 //! the real `slacker_ui` components, a Light/Dark theme toggle, keyboard prev/next
 //! stepping, and an inline host-action event log.
 
+use std::collections::HashSet;
+
 use nsh_base::{button, theme};
 use nsh_core::{
     element::{Component, Signal},
@@ -34,6 +36,55 @@ const EVENT_LOG_HEIGHT: f32 = 140.0;
 /// Maximum number of host-action entries retained in the inline event log.
 pub const MAX_EVENT_LOG: usize = 50;
 
+const DEFAULT_FONT_SIZE_PT: u8 = 16;
+const MIN_FONT_SIZE_PT: u8 = 12;
+const MAX_FONT_SIZE_PT: u8 = 24;
+const FONT_SIZE_STEP_PT: u8 = 2;
+
+/// Proportional font-size hierarchy for Storybook shell chrome, derived from a
+/// single GPUI-style base `ui_font_size` (16pt default, matching Zed / quiet-md).
+///
+/// Ratios follow GPUI's `rems` UI scale (`1.0`, `0.875`, `0.75`, `0.625`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChromeTypeScale {
+    base: f32,
+}
+
+impl ChromeTypeScale {
+    const fn new(base: f32) -> Self {
+        Self { base }
+    }
+
+    /// Sidebar header title and toolbar fixture title (`1.0 rem` = 16pt at default).
+    fn heading(self) -> f32 {
+        self.base
+    }
+
+    /// Primary interactive controls, fixture labels, and section headings (`0.875 rem` = 14pt at default).
+    fn body(self) -> f32 {
+        self.base * 0.875
+    }
+
+    /// Group headings, subtitles, toolbar position, and event log entries (`0.75 rem` = 12pt at default).
+    fn secondary(self) -> f32 {
+        self.base * 0.75
+    }
+
+    /// Pill badges and fixture viewport dimensions (`0.625 rem` = 10pt at default).
+    fn meta(self) -> f32 {
+        self.base * 0.625
+    }
+
+    /// Toolbar button height scaled so text never clips at large font sizes.
+    fn control_height(self) -> f32 {
+        (self.body() * 2.0).max(28.0)
+    }
+}
+
+fn chrome_scale(state: Signal<StorybookState>) -> ChromeTypeScale {
+    ChromeTypeScale::new(state.with(StorybookState::font_size))
+}
+
 /// Single logged host action emitted by a previewed `slacker-ui` view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEventEntry {
@@ -45,18 +96,29 @@ pub struct HostEventEntry {
     pub payload: String,
 }
 
-/// Pure navigation, theme, and event-log state for [`StorybookView`].
+/// Pure navigation, theme, sidebar-group, chrome font-size, and event-log state for [`StorybookView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorybookState {
     fixtures: Vec<Fixture>,
     selected_index: usize,
     appearance: Appearance,
+    font_size_pt: u8,
+    collapsed_surfaces: HashSet<FixtureSurface>,
     next_event_seq: u64,
     events: Vec<HostEventEntry>,
 }
 
 impl StorybookState {
-    /// Creates a new walkthrough state positioned at the first fixture.
+    /// Default Storybook shell base font size in points (matches Zed / quiet-md GPUI `ui_font_size`).
+    pub const DEFAULT_FONT_SIZE: f32 = 16.0;
+    /// Minimum allowed Storybook shell base font size in points.
+    pub const MIN_FONT_SIZE: f32 = 12.0;
+    /// Maximum allowed Storybook shell base font size in points.
+    pub const MAX_FONT_SIZE: f32 = 24.0;
+    /// Increment in points for the Storybook font size `-` / `+` controls.
+    pub const FONT_SIZE_STEP: f32 = 2.0;
+
+    /// Creates a new walkthrough state positioned at the first fixture with all groups expanded.
     ///
     /// # Panics
     ///
@@ -70,6 +132,8 @@ impl StorybookState {
             fixtures,
             selected_index: 0,
             appearance,
+            font_size_pt: DEFAULT_FONT_SIZE_PT,
+            collapsed_surfaces: HashSet::new(),
             next_event_seq: 1,
             events: Vec::new(),
         }
@@ -95,22 +159,87 @@ impl StorybookState {
         self.appearance
     }
 
+    /// Returns the current Storybook shell chrome base font size in points.
+    pub fn font_size(&self) -> f32 {
+        f32::from(self.font_size_pt)
+    }
+
+    /// Returns whether the Storybook shell chrome font size can increase further.
+    pub const fn can_increase_font_size(&self) -> bool {
+        self.font_size_pt < MAX_FONT_SIZE_PT
+    }
+
+    /// Returns whether the Storybook shell chrome font size can decrease further.
+    pub const fn can_decrease_font_size(&self) -> bool {
+        self.font_size_pt > MIN_FONT_SIZE_PT
+    }
+
+    /// Increases the Storybook shell chrome base font size by one step, clamped to
+    /// [`Self::MAX_FONT_SIZE`], and returns the updated size.
+    pub fn increase_font_size(&mut self) -> f32 {
+        self.font_size_pt = self
+            .font_size_pt
+            .saturating_add(FONT_SIZE_STEP_PT)
+            .min(MAX_FONT_SIZE_PT);
+        self.font_size()
+    }
+
+    /// Decreases the Storybook shell chrome base font size by one step, clamped to
+    /// [`Self::MIN_FONT_SIZE`], and returns the updated size.
+    pub fn decrease_font_size(&mut self) -> f32 {
+        self.font_size_pt = self
+            .font_size_pt
+            .saturating_sub(FONT_SIZE_STEP_PT)
+            .max(MIN_FONT_SIZE_PT);
+        self.font_size()
+    }
+
+    /// Returns `true` if `surface`'s sidebar section is currently collapsed.
+    pub fn is_surface_collapsed(&self, surface: FixtureSurface) -> bool {
+        self.collapsed_surfaces.contains(&surface)
+    }
+
+    /// Toggles `surface`'s sidebar section between expanded and collapsed.
+    ///
+    /// Returns `true` if the section is now collapsed, or `false` if it is now expanded.
+    pub fn toggle_surface_collapsed(&mut self, surface: FixtureSurface) -> bool {
+        if self.collapsed_surfaces.remove(&surface) {
+            false
+        } else {
+            self.collapsed_surfaces.insert(surface);
+            true
+        }
+    }
+
+    /// Expands `surface`'s sidebar section if it is currently collapsed.
+    pub fn expand_surface(&mut self, surface: FixtureSurface) {
+        self.collapsed_surfaces.remove(&surface);
+    }
+
     /// Returns logged host actions, newest first.
     pub fn events(&self) -> &[HostEventEntry] {
         &self.events
     }
 
-    /// Selects the fixture at `index` if in bounds, returning `true` when it changed.
+    /// Selects the fixture at `index` if in bounds, expanding its surface section if collapsed.
+    ///
+    /// Returns `true` when the selection or collapsed state changed.
     pub fn select_index(&mut self, index: usize) -> bool {
-        if index < self.fixtures.len() && self.selected_index != index {
+        let Some(fixture) = self.fixtures.get(index) else {
+            return false;
+        };
+        let expanded = self.collapsed_surfaces.remove(&fixture.group);
+        if self.selected_index == index {
+            expanded
+        } else {
             self.selected_index = index;
             true
-        } else {
-            false
         }
     }
 
-    /// Selects the fixture matching `id`, returning `true` if found and changed.
+    /// Selects the fixture matching `id`, expanding its surface section if collapsed.
+    ///
+    /// Returns `true` if found and the selection or collapsed state changed.
     pub fn select_id(&mut self, id: &str) -> bool {
         let Some(index) = self.fixtures.iter().position(|fixture| fixture.id == id) else {
             return false;
@@ -118,16 +247,20 @@ impl StorybookState {
         self.select_index(index)
     }
 
-    /// Steps backward to the previous fixture, wrapping from the first to the last.
+    /// Steps backward to the previous fixture, wrapping from the first to the last,
+    /// and expands its surface section if collapsed.
     pub fn step_prev(&mut self) -> usize {
         let len = self.fixtures.len();
         self.selected_index = (self.selected_index + len - 1) % len;
+        self.expand_surface(self.fixtures[self.selected_index].group);
         self.selected_index
     }
 
-    /// Steps forward to the next fixture, wrapping from the last to the first.
+    /// Steps forward to the next fixture, wrapping from the last to the first,
+    /// and expands its surface section if collapsed.
     pub fn step_next(&mut self) -> usize {
         self.selected_index = (self.selected_index + 1) % self.fixtures.len();
+        self.expand_surface(self.fixtures[self.selected_index].group);
         self.selected_index
     }
 
@@ -321,6 +454,18 @@ pub fn StorybookView() -> impl IntoElement {
         set_color_scheme(next);
     };
 
+    let decrease_font_size = move || {
+        state.update(|s| {
+            s.decrease_font_size();
+        });
+    };
+
+    let increase_font_size = move || {
+        state.update(|s| {
+            s.increase_font_size();
+        });
+    };
+
     let log_action = move |name: &'static str, payload: JsonValue| {
         state.update(|s| s.record_event(name, &payload));
     };
@@ -349,7 +494,14 @@ pub fn StorybookView() -> impl IntoElement {
                 .h_full()
                 .flex_col()
                 .overflow_hidden()
-                .child(storybook_toolbar(state, step_prev, step_next, toggle_theme))
+                .child(storybook_toolbar(
+                    state,
+                    step_prev,
+                    step_next,
+                    decrease_font_size,
+                    increase_font_size,
+                    toggle_theme,
+                ))
                 .child(preview_stage(
                     state,
                     overlay_state,
@@ -370,26 +522,33 @@ fn storybook_sidebar(
 
     let mut groups_col = view().flex_col().gap(px(16.0));
     for surface in FixtureSurface::ALL {
-        let mut items_col = view().flex_col().gap(px(2.0));
-        for (index, fixture) in fixtures.iter().enumerate() {
-            if fixture.group != surface {
-                continue;
-            }
-            items_col = items_col.child(sidebar_fixture_row(index, fixture, state, select_fixture));
-        }
+        let group_fixtures: Vec<(usize, Fixture)> = fixtures
+            .iter()
+            .enumerate()
+            .filter(|(_, fixture)| fixture.group == surface)
+            .map(|(index, fixture)| (index, fixture.clone()))
+            .collect();
 
         groups_col = groups_col.child(
             view()
                 .flex_col()
                 .gap(px(4.0))
-                .child(
-                    text(surface.title())
-                        .px(px(10.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(items_col),
+                .child(sidebar_group_header(surface, state))
+                .child(when(
+                    move || !state.with(|s| s.is_surface_collapsed(surface)),
+                    move || {
+                        let mut items_col = view().flex_col().gap(px(2.0));
+                        for (index, fixture) in &group_fixtures {
+                            items_col = items_col.child(sidebar_fixture_row(
+                                *index,
+                                fixture,
+                                state,
+                                select_fixture,
+                            ));
+                        }
+                        items_col
+                    },
+                )),
         );
     }
 
@@ -412,17 +571,78 @@ fn storybook_sidebar(
                 .gap(px(2.0))
                 .child(
                     text("Slacker Storybook")
-                        .text_size(px(14.0))
+                        .text_size(move || px(chrome_scale(state).heading()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().sidebar_foreground),
                 )
                 .child(
                     text("Use ↑/↓ or [ / ] to step")
-                        .text_size(px(11.0))
+                        .text_size(move || px(chrome_scale(state).secondary()))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
         .child(scroll().flex_1().p(px(10.0)).child(groups_col))
+}
+
+fn sidebar_group_header(
+    surface: FixtureSurface,
+    state: Signal<StorybookState>,
+) -> impl IntoElement {
+    let title = surface.title();
+    let test_id = format!("storybook-group-{}", surface.id());
+
+    button()
+        .test_id(&test_id)
+        .expanded(move || Some(!state.with(|s| s.is_surface_collapsed(surface))))
+        .accessibility_label(move || {
+            let status = if state.with(|s| s.is_surface_collapsed(surface)) {
+                "collapsed"
+            } else {
+                "expanded"
+            };
+            Some(SharedString::from(format!("{title} section, {status}")))
+        })
+        .accessibility_hint(move || {
+            let hint = if state.with(|s| s.is_surface_collapsed(surface)) {
+                "Expand section"
+            } else {
+                "Collapse section"
+            };
+            Some(SharedString::from(hint))
+        })
+        .on_press(move || {
+            state.update(|s| {
+                s.toggle_surface_collapsed(surface);
+            });
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(move || Length::from(theme().radius))
+        .bg(move || theme().sidebar)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text(move || {
+                if state.with(|s| s.is_surface_collapsed(surface)) {
+                    "▸"
+                } else {
+                    "▾"
+                }
+            })
+            .w(move || px(chrome_scale(state).secondary()))
+            .text_size(move || px(chrome_scale(state).secondary()))
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(title)
+                .flex_1()
+                .text_size(move || px(chrome_scale(state).secondary()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 fn sidebar_fixture_row(
@@ -459,7 +679,7 @@ fn sidebar_fixture_row(
         .child(
             view()
                 .w(px(3.0))
-                .h(px(18.0))
+                .h(move || px((chrome_scale(state).body() * 1.3).max(18.0)))
                 .rounded(px(2.0))
                 .bg(move || theme().sidebar_primary)
                 .opacity(move || {
@@ -477,7 +697,7 @@ fn sidebar_fixture_row(
                 .gap(px(1.0))
                 .child(
                     text(label)
-                        .text_size(px(12.0))
+                        .text_size(move || px(chrome_scale(state).body()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
                             if state.with(StorybookState::selected_index) == index {
@@ -489,7 +709,7 @@ fn sidebar_fixture_row(
                 )
                 .child(
                     text(dims)
-                        .text_size(px(10.0))
+                        .text_size(move || px(chrome_scale(state).meta()))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
@@ -499,6 +719,8 @@ fn storybook_toolbar(
     state: Signal<StorybookState>,
     step_prev: impl Fn() + Copy + 'static,
     step_next: impl Fn() + Copy + 'static,
+    decrease_font_size: impl Fn() + Copy + 'static,
+    increase_font_size: impl Fn() + Copy + 'static,
     toggle_theme: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     view()
@@ -515,35 +737,39 @@ fn storybook_toolbar(
         .child(
             view()
                 .flex_1()
+                .min_w_0()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
                         .child(
                             text(move || state.with(|s| s.selected().label))
-                                .text_size(px(14.0))
+                                .max_w_full()
+                                .text_size(move || px(chrome_scale(state).heading()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().card_foreground),
                         )
-                        .child(pill_badge(move || {
+                        .child(pill_badge(state, move || {
                             state.with(|s| s.selected().group.title().to_owned())
                         }))
-                        .child(pill_badge(move || {
+                        .child(pill_badge(state, move || {
                             state.with(|s| format_dimensions(s.selected()))
                         })),
                 )
                 .child(
                     text(move || state.with(|s| s.selected().subtitle))
-                        .text_size(px(11.0))
+                        .text_size(move || px(chrome_scale(state).secondary()))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
         .child(
             view()
                 .flex_row()
+                .flex_shrink_0()
                 .items_center()
                 .gap(px(6.0))
                 .child(
@@ -554,22 +780,73 @@ fn storybook_toolbar(
                     })
                     .test_id("storybook-position")
                     .px(px(4.0))
-                    .text_size(px(11.0))
+                    .text_size(move || px(chrome_scale(state).secondary()))
                     .text_color(move || theme().muted_foreground),
                 )
                 .child(toolbar_button(
+                    state,
                     "Prev",
                     "Previous fixture",
                     "storybook-prev",
                     step_prev,
                 ))
                 .child(toolbar_button(
+                    state,
                     "Next",
                     "Next fixture",
                     "storybook-next",
                     step_next,
                 ))
+                .child(font_size_button(
+                    state,
+                    "-",
+                    "Decrease interface font size",
+                    "storybook-font-decrease",
+                    StorybookState::can_decrease_font_size,
+                    decrease_font_size,
+                ))
+                .child(font_size_button(
+                    state,
+                    "+",
+                    "Increase interface font size",
+                    "storybook-font-increase",
+                    StorybookState::can_increase_font_size,
+                    increase_font_size,
+                ))
                 .child(theme_toggle_button(state, toggle_theme)),
+        )
+}
+
+fn font_size_button(
+    state: Signal<StorybookState>,
+    title: &'static str,
+    accessibility_label: &'static str,
+    test_id: &'static str,
+    is_enabled: fn(&StorybookState) -> bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .accessibility_label(accessibility_label)
+        .disabled(move || !state.with(is_enabled))
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .w(move || px(chrome_scale(state).control_height()))
+        .h(move || px(chrome_scale(state).control_height()))
+        .rounded(move || Length::from(theme().radius))
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .bg(move || theme().secondary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .disabled_style(|s| s.opacity(0.45))
+        .child(
+            text(title)
+                .text_size(move || px(chrome_scale(state).body()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().secondary_foreground),
         )
 }
 
@@ -588,7 +865,7 @@ fn theme_toggle_button(
         .flex_row()
         .items_center()
         .justify_center()
-        .h(px(28.0))
+        .h(move || px(chrome_scale(state).control_height()))
         .px(px(10.0))
         .rounded(move || Length::from(theme().radius))
         .border(px(1.0))
@@ -603,13 +880,16 @@ fn theme_toggle_button(
                     appearance_label(state.with(StorybookState::appearance))
                 )
             })
-            .text_size(px(12.0))
+            .text_size(move || px(chrome_scale(state).body()))
             .font_weight(FontWeight::MEDIUM)
             .text_color(move || theme().secondary_foreground),
         )
 }
 
-fn pill_badge(label: impl Fn() -> String + 'static) -> impl IntoElement {
+fn pill_badge(
+    state: Signal<StorybookState>,
+    label: impl Fn() -> String + 'static,
+) -> impl IntoElement {
     view()
         .px(px(7.0))
         .py(px(2.0))
@@ -617,13 +897,14 @@ fn pill_badge(label: impl Fn() -> String + 'static) -> impl IntoElement {
         .bg(move || theme().secondary)
         .child(
             text(label)
-                .text_size(px(10.0))
+                .text_size(move || px(chrome_scale(state).meta()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().secondary_foreground),
         )
 }
 
 fn toolbar_button(
+    state: Signal<StorybookState>,
     title: &'static str,
     accessibility_label: &'static str,
     test_id: &'static str,
@@ -636,7 +917,7 @@ fn toolbar_button(
         .flex_row()
         .items_center()
         .justify_center()
-        .h(px(28.0))
+        .h(move || px(chrome_scale(state).control_height()))
         .px(px(10.0))
         .rounded(move || Length::from(theme().radius))
         .border(px(1.0))
@@ -646,7 +927,7 @@ fn toolbar_button(
         .active(|s| s.opacity(0.8))
         .child(
             text(title)
-                .text_size(px(12.0))
+                .text_size(move || px(chrome_scale(state).body()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().secondary_foreground),
         )
@@ -732,15 +1013,16 @@ fn event_log_panel(state: Signal<StorybookState>) -> impl IntoElement {
                         .gap(px(8.0))
                         .child(
                             text("Host Actions")
-                                .text_size(px(12.0))
+                                .text_size(move || px(chrome_scale(state).body()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().card_foreground),
                         )
-                        .child(pill_badge(move || {
+                        .child(pill_badge(state, move || {
                             state.with(|s| s.events().len().to_string())
                         })),
                 )
                 .child(toolbar_button(
+                    state,
                     "Clear",
                     "Clear host action log",
                     "storybook-clear-log",
@@ -757,11 +1039,11 @@ fn event_log_panel(state: Signal<StorybookState>) -> impl IntoElement {
                 .label("Host action log")
                 .child(when(
                     move || state.with(|s| s.events().is_empty()),
-                    || {
+                    move || {
                         text("No host actions yet — press Apply, Copy, Dismiss, or a Settings tab.")
                             .px(px(6.0))
                             .py(px(4.0))
-                            .text_size(px(12.0))
+                            .text_size(move || px(chrome_scale(state).body()))
                             .text_color(move || theme().muted_foreground)
                     },
                 ))
@@ -772,33 +1054,7 @@ fn event_log_panel(state: Signal<StorybookState>) -> impl IntoElement {
                             let entries = state.with(|s| s.events().to_vec());
                             let mut list = view().flex_col().gap(px(4.0));
                             for entry in entries {
-                                list = list.child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .bg(move || theme().muted)
-                                        .child(
-                                            text(format!("#{}", entry.seq))
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        )
-                                        .child(
-                                            text(entry.name)
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || theme().foreground),
-                                        )
-                                        .child(
-                                            text(entry.payload)
-                                                .flex_1()
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        ),
-                                );
+                                list = list.child(event_log_row(state, entry));
                             }
                             list
                         })
@@ -807,14 +1063,112 @@ fn event_log_panel(state: Signal<StorybookState>) -> impl IntoElement {
         )
 }
 
+fn event_log_row(state: Signal<StorybookState>, entry: HostEventEntry) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(move || theme().muted)
+        .child(
+            text(format!("#{}", entry.seq))
+                .text_size(move || px(chrome_scale(state).secondary()))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(entry.name)
+                .text_size(move || px(chrome_scale(state).secondary()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(entry.payload)
+                .flex_1()
+                .text_size(move || px(chrome_scale(state).secondary()))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_core::platform::Appearance;
     use serde_json::json;
 
-    use crate::fixtures::all_fixtures;
+    use crate::fixtures::{FixtureSurface, all_fixtures};
 
-    use super::{MAX_EVENT_LOG, StorybookState, format_event_payload};
+    use super::{
+        ChromeTypeScale, DEFAULT_FONT_SIZE_PT, FONT_SIZE_STEP_PT, MAX_EVENT_LOG, MAX_FONT_SIZE_PT,
+        MIN_FONT_SIZE_PT, StorybookState, format_event_payload,
+    };
+
+    fn assert_pt(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() < f32::EPSILON,
+            "{label}: expected {expected}pt, got {actual}pt"
+        );
+    }
+
+    #[test]
+    fn storybook_state_toggles_and_auto_expands_collapsed_surfaces() {
+        let fixtures = all_fixtures();
+        let total = fixtures.len();
+        let last_surface = fixtures.last().expect("fixtures non-empty").group;
+        let second_surface = fixtures[1].group;
+        let settings_idx = fixtures
+            .iter()
+            .position(|f| f.group == FixtureSurface::Settings)
+            .expect("settings fixture should exist");
+        let fix_panel_id = fixtures
+            .iter()
+            .find(|f| f.group == FixtureSurface::FixPanel)
+            .expect("fix panel fixture should exist")
+            .id;
+
+        let mut state = StorybookState::new(fixtures, Appearance::Light);
+        for surface in FixtureSurface::ALL {
+            assert!(
+                !state.is_surface_collapsed(surface),
+                "expected {surface:?} expanded by default"
+            );
+        }
+
+        assert!(state.toggle_surface_collapsed(FixtureSurface::Editor));
+        assert!(state.is_surface_collapsed(FixtureSurface::Editor));
+        assert!(!state.toggle_surface_collapsed(FixtureSurface::Editor));
+        assert!(!state.is_surface_collapsed(FixtureSurface::Editor));
+
+        // expand_surface is idempotent on already-expanded sections.
+        state.expand_surface(FixtureSurface::Editor);
+        assert!(!state.is_surface_collapsed(FixtureSurface::Editor));
+
+        // step_next auto-expands the destination surface.
+        assert!(state.toggle_surface_collapsed(second_surface));
+        assert_eq!(state.step_next(), 1);
+        assert!(!state.is_surface_collapsed(second_surface));
+
+        // step_prev wraps to the last fixture and auto-expands its surface.
+        assert!(state.select_index(0));
+        assert!(state.toggle_surface_collapsed(last_surface));
+        assert_eq!(state.step_prev(), total - 1);
+        assert!(!state.is_surface_collapsed(last_surface));
+
+        // select_index auto-expands the target surface.
+        assert!(state.toggle_surface_collapsed(FixtureSurface::Settings));
+        assert!(state.select_index(settings_idx));
+        assert!(!state.is_surface_collapsed(FixtureSurface::Settings));
+
+        // select_id auto-expands the target surface.
+        assert!(state.toggle_surface_collapsed(FixtureSurface::FixPanel));
+        assert!(state.select_id(fix_panel_id));
+        assert!(!state.is_surface_collapsed(FixtureSurface::FixPanel));
+
+        // Re-selecting the active fixture expands its section if collapsed.
+        assert!(state.toggle_surface_collapsed(FixtureSurface::FixPanel));
+        assert!(state.select_id(fix_panel_id));
+        assert!(!state.is_surface_collapsed(FixtureSurface::FixPanel));
+    }
 
     #[test]
     fn storybook_state_steps_with_wraparound_and_selects_by_id() {
@@ -861,5 +1215,110 @@ mod tests {
         );
         state.clear_events();
         assert_eq!(state.events(), [], "expected cleared event log to be empty");
+    }
+
+    #[test]
+    fn storybook_state_steps_and_clamps_font_size() {
+        let mut state = StorybookState::new(all_fixtures(), Appearance::Light);
+        assert_pt(
+            state.font_size(),
+            StorybookState::DEFAULT_FONT_SIZE,
+            "initial font size",
+        );
+        assert_pt(
+            StorybookState::DEFAULT_FONT_SIZE,
+            16.0,
+            "default base font size matches GPUI ui_font_size",
+        );
+        assert_pt(
+            StorybookState::DEFAULT_FONT_SIZE,
+            f32::from(DEFAULT_FONT_SIZE_PT),
+            "DEFAULT_FONT_SIZE matches internal pt constant",
+        );
+        assert_pt(
+            StorybookState::MIN_FONT_SIZE,
+            f32::from(MIN_FONT_SIZE_PT),
+            "MIN_FONT_SIZE matches internal pt constant",
+        );
+        assert_pt(
+            StorybookState::MAX_FONT_SIZE,
+            f32::from(MAX_FONT_SIZE_PT),
+            "MAX_FONT_SIZE matches internal pt constant",
+        );
+        assert_pt(
+            StorybookState::FONT_SIZE_STEP,
+            f32::from(FONT_SIZE_STEP_PT),
+            "FONT_SIZE_STEP matches internal pt constant",
+        );
+        assert!(
+            state.can_decrease_font_size(),
+            "should allow decreasing from default"
+        );
+        assert!(
+            state.can_increase_font_size(),
+            "should allow increasing from default"
+        );
+
+        let stepped_up = state.increase_font_size();
+        assert_pt(
+            stepped_up,
+            StorybookState::DEFAULT_FONT_SIZE + StorybookState::FONT_SIZE_STEP,
+            "single step up",
+        );
+        let stepped_down = state.decrease_font_size();
+        assert_pt(
+            stepped_down,
+            StorybookState::DEFAULT_FONT_SIZE,
+            "single step back down",
+        );
+
+        for _ in 0..20 {
+            state.decrease_font_size();
+        }
+        assert_pt(
+            state.font_size(),
+            StorybookState::MIN_FONT_SIZE,
+            "clamped min font size",
+        );
+        assert!(
+            !state.can_decrease_font_size(),
+            "cannot decrease below minimum"
+        );
+        assert!(state.can_increase_font_size(), "can increase from minimum");
+
+        for _ in 0..20 {
+            state.increase_font_size();
+        }
+        assert_pt(
+            state.font_size(),
+            StorybookState::MAX_FONT_SIZE,
+            "clamped max font size",
+        );
+        assert!(
+            !state.can_increase_font_size(),
+            "cannot increase above maximum"
+        );
+        assert!(state.can_decrease_font_size(), "can decrease from maximum");
+    }
+
+    #[test]
+    fn chrome_type_scale_follows_gpui_proportional_ratios() {
+        let default = ChromeTypeScale::new(StorybookState::DEFAULT_FONT_SIZE);
+        assert_pt(default.heading(), 16.0, "default heading");
+        assert_pt(default.body(), 14.0, "default body");
+        assert_pt(default.secondary(), 12.0, "default secondary");
+        assert_pt(default.meta(), 10.0, "default meta");
+
+        let min = ChromeTypeScale::new(StorybookState::MIN_FONT_SIZE);
+        assert_pt(min.heading(), 12.0, "min heading");
+        assert_pt(min.body(), 10.5, "min body");
+        assert_pt(min.secondary(), 9.0, "min secondary");
+        assert_pt(min.meta(), 7.5, "min meta");
+
+        let max = ChromeTypeScale::new(StorybookState::MAX_FONT_SIZE);
+        assert_pt(max.heading(), 24.0, "max heading");
+        assert_pt(max.body(), 21.0, "max body");
+        assert_pt(max.secondary(), 18.0, "max secondary");
+        assert_pt(max.meta(), 15.0, "max meta");
     }
 }

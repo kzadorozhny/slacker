@@ -1,12 +1,12 @@
 //! Tier 1 CoreText headless UI-lint tests for [`slacker_test::StorybookView`].
 
-use nsh_core::platform::ColorScheme;
+use nsh_core::{AccessibilityRole, platform::ColorScheme};
 use nsh_engine::{HostChannel, Root};
 use slacker_test::{
-    FixtureSurface, LAYOUT_TOLERANCE, LayoutLintOptions, StorybookView, WCAG_AA_NORMAL,
-    accessibility_tree, all_fixtures, assert_clean_layout, assert_labeled_controls,
-    assert_text_contrast, assert_theme_differs, find_layout_node, start_core_text,
-    start_core_text_macos_windowed, viewport,
+    FixtureSurface, LAYOUT_TOLERANCE, LayoutLintOptions, StorybookState, StorybookView,
+    WCAG_AA_NORMAL, accessibility_tree, all_fixtures, assert_clean_layout, assert_labeled_controls,
+    assert_text_contrast, assert_theme_differs, find_accessibility_node, find_layout_node,
+    start_core_text, start_core_text_macos_windowed, viewport,
 };
 use slacker_ui::{
     AppState, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FlashStyle,
@@ -544,4 +544,401 @@ fn storybook_menu_bar_failure_and_submenu_states_render_cleanly() {
         .expect("expected empty Apps submenu placeholder");
     assert!(app.shows(AppState::Waiting.label()));
     assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+}
+
+fn span_font_size(screen: &nsh_testing::Screen, selector: &str) -> f32 {
+    screen
+        .span_style(selector)
+        .unwrap_or_else(|err| panic!("failed to read span_style({selector:?}): {err}"))
+        .font_size
+        .0
+}
+
+fn assert_font_pt(actual: f32, expected: f32, label: &str) {
+    assert!(
+        (actual - expected).abs() <= LAYOUT_TOLERANCE,
+        "{label}: expected {expected}pt, got {actual}pt"
+    );
+}
+
+fn assert_chrome_font_scale_and_contrast(
+    screen: &nsh_testing::Screen,
+    size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+    base_pt: f32,
+    label: &str,
+) {
+    assert_font_pt(
+        span_font_size(screen, "id:storybook-sidebar >> text:Slacker Storybook"),
+        base_pt,
+        &format!("{label} sidebar heading"),
+    );
+    assert_font_pt(
+        span_font_size(screen, "id:storybook-toolbar >> text:Ready"),
+        base_pt,
+        &format!("{label} toolbar title"),
+    );
+    assert_font_pt(
+        span_font_size(screen, "id:storybook-group-fix-panel >> text:Fix Panel"),
+        base_pt * 0.75,
+        &format!("{label} sidebar group heading"),
+    );
+    assert_font_pt(
+        span_font_size(screen, "id:storybook-group-fix-panel >> text:▾"),
+        base_pt * 0.75,
+        &format!("{label} sidebar group chevron"),
+    );
+    assert_font_pt(
+        span_font_size(screen, "id:storybook-event-log >> text:Host Actions"),
+        base_pt * 0.875,
+        &format!("{label} event log heading"),
+    );
+    assert_clean_layout(screen, size, &LayoutLintOptions::default());
+    assert_text_contrast(
+        screen,
+        "id:storybook-sidebar >> text:Slacker Storybook",
+        "id:storybook-sidebar",
+        WCAG_AA_NORMAL,
+        &format!("{label} sidebar heading"),
+    );
+    assert_text_contrast(
+        screen,
+        "id:storybook-toolbar >> text:Ready",
+        "id:storybook-toolbar",
+        WCAG_AA_NORMAL,
+        &format!("{label} toolbar title"),
+    );
+}
+
+#[derive(Clone, Copy)]
+enum FontControlBounds {
+    Middle,
+    AtMin,
+    AtMax,
+}
+
+fn assert_font_buttons_state(screen: &nsh_testing::Screen, bounds: FontControlBounds) {
+    let a11y = accessibility_tree(screen, None).expect("accessibility root");
+    let dec = find_accessibility_node(
+        &a11y,
+        AccessibilityRole::Button,
+        "Decrease interface font size",
+    )
+    .expect("decrease font size button should exist");
+    let inc = find_accessibility_node(
+        &a11y,
+        AccessibilityRole::Button,
+        "Increase interface font size",
+    )
+    .expect("increase font size button should exist");
+    let (dec_disabled, inc_disabled) = match bounds {
+        FontControlBounds::Middle => (false, false),
+        FontControlBounds::AtMin => (true, false),
+        FontControlBounds::AtMax => (false, true),
+    };
+    assert_eq!(dec.disabled, dec_disabled, "decrease button disabled state");
+    assert_eq!(inc.disabled, inc_disabled, "increase button disabled state");
+}
+
+#[test]
+fn storybook_font_size_controls_scale_chrome_without_affecting_preview() {
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+    let preview_title_selector = "id:storybook-viewport-frame >> text:Slacker";
+    let native_preview_font = span_font_size(app.screen(), preview_title_selector);
+
+    assert_chrome_font_scale_and_contrast(
+        app.screen(),
+        size,
+        StorybookState::DEFAULT_FONT_SIZE,
+        "Storybook default font",
+    );
+    assert_font_buttons_state(app.screen(), FontControlBounds::Middle);
+    assert_labeled_controls(&accessibility_tree(app.screen(), None).expect("default a11y root"));
+
+    for _ in 0..2 {
+        app.press("id:storybook-font-decrease")
+            .expect("decrease button should be pressable above minimum");
+    }
+    assert_chrome_font_scale_and_contrast(
+        app.screen(),
+        size,
+        StorybookState::MIN_FONT_SIZE,
+        "Storybook min font",
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), preview_title_selector),
+        native_preview_font,
+        "preview canvas font size unchanged at min chrome size",
+    );
+    assert_font_buttons_state(app.screen(), FontControlBounds::AtMin);
+    assert!(
+        app.press("id:storybook-font-decrease").is_err(),
+        "pressing disabled decrease button at min bound should fail"
+    );
+
+    for _ in 0..6 {
+        app.press("id:storybook-font-increase")
+            .expect("increase button should be pressable below maximum");
+    }
+    assert_chrome_font_scale_and_contrast(
+        app.screen(),
+        size,
+        StorybookState::MAX_FONT_SIZE,
+        "Storybook max font",
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), preview_title_selector),
+        native_preview_font,
+        "preview canvas font size unchanged at max chrome size",
+    );
+    assert_font_buttons_state(app.screen(), FontControlBounds::AtMax);
+    assert!(
+        app.press("id:storybook-font-increase").is_err(),
+        "pressing disabled increase button at max bound should fail"
+    );
+}
+
+#[test]
+fn storybook_all_fixtures_fit_cleanly_at_max_font_size() {
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    for _ in 0..4 {
+        app.press("id:storybook-font-increase")
+            .expect("step font size up to maximum");
+    }
+    assert_font_buttons_state(app.screen(), FontControlBounds::AtMax);
+
+    app.press("id:storybook-theme-toggle")
+        .expect("toggle to Dark theme at max font size");
+    app.wait_for("Theme: Dark")
+        .expect("expected Dark theme label at max font size");
+    assert_chrome_font_scale_and_contrast(
+        app.screen(),
+        size,
+        StorybookState::MAX_FONT_SIZE,
+        "Storybook Dark max font",
+    );
+
+    let total = all_fixtures().len();
+    for idx in 0..total {
+        app.wait_for(&format!("{} / {total}", idx + 1))
+            .expect("expected toolbar position updated at max font size");
+        assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+        if idx + 1 < total {
+            app.press("id:storybook-next")
+                .expect("press Next button at max font size");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SectionState {
+    Expanded,
+    Collapsed,
+}
+
+fn assert_group_header_state(
+    screen: &nsh_testing::Screen,
+    surface: FixtureSurface,
+    expected: SectionState,
+) {
+    let header_id = format!("id:storybook-group-{}", surface.id());
+    let (expanded, state_word) = match expected {
+        SectionState::Expanded => (true, "expanded"),
+        SectionState::Collapsed => (false, "collapsed"),
+    };
+    let node = screen
+        .accessibility(Some(&header_id))
+        .expect("query group header accessibility")
+        .expect("group header accessibility node should exist");
+    assert_eq!(
+        node.role,
+        Some(nsh_core::AccessibilityRole::Button),
+        "expected button role for {surface:?} group header"
+    );
+    assert_eq!(
+        node.expanded,
+        Some(expanded),
+        "expected expanded={expanded} for {surface:?} group header"
+    );
+    assert_eq!(
+        node.label.as_deref(),
+        Some(format!("{} section, {state_word}", surface.title()).as_str()),
+        "expected {state_word} accessible label for {surface:?}"
+    );
+}
+
+fn has_layout_test_id(screen: &nsh_testing::Screen, test_id: &str) -> bool {
+    screen
+        .layout_nodes()
+        .iter()
+        .any(|node| node.test_id.as_deref() == Some(test_id))
+}
+
+#[test]
+fn storybook_sidebar_sections_collapse_expand_and_contrast() {
+    let size = storybook_viewport();
+    let fixtures = all_fixtures();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    // Every surface group starts expanded with stable test_id, disclosure chevron, and a11y state.
+    for surface in FixtureSurface::ALL {
+        assert_group_header_state(app.screen(), surface, SectionState::Expanded);
+    }
+
+    let (light_header_text, light_header_bg) = assert_text_contrast(
+        app.screen(),
+        "id:storybook-group-editor >> text:Editor",
+        "id:storybook-group-editor",
+        WCAG_AA_NORMAL,
+        "Storybook Light sidebar group header",
+    );
+
+    // Collapse the Active Editor Overlay section and confirm its fixtures disappear.
+    let overlay_fixture_id = fixtures
+        .iter()
+        .find(|f| f.group == FixtureSurface::ActiveEditorOverlay)
+        .expect("overlay fixture should exist")
+        .id;
+    let overlay_row_id = format!("storybook-fixture-{overlay_fixture_id}");
+    assert!(
+        has_layout_test_id(app.screen(), &overlay_row_id),
+        "expected overlay fixture row visible before collapsing"
+    );
+
+    app.press("id:storybook-group-active-editor-overlay")
+        .expect("press Active Editor Overlay group header to collapse");
+    app.wait_for("▸")
+        .expect("expected collapsed disclosure chevron rendered");
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+    assert_group_header_state(
+        app.screen(),
+        FixtureSurface::ActiveEditorOverlay,
+        SectionState::Collapsed,
+    );
+    assert!(
+        !has_layout_test_id(app.screen(), &overlay_row_id),
+        "expected overlay fixture row hidden after collapsing"
+    );
+
+    let a11y_light = accessibility_tree(app.screen(), None).expect("light a11y root");
+    assert_labeled_controls(&a11y_light);
+
+    // Stepping forward from Editor (fixture 0) lands on Active Editor Overlay and auto-expands it.
+    app.press("id:storybook-next")
+        .expect("step next into collapsed Active Editor Overlay section");
+    app.wait_for(&format!("2 / {}", fixtures.len()))
+        .expect("expected position updated to second fixture");
+    assert_group_header_state(
+        app.screen(),
+        FixtureSurface::ActiveEditorOverlay,
+        SectionState::Expanded,
+    );
+    assert!(
+        has_layout_test_id(app.screen(), &overlay_row_id),
+        "expected overlay fixture row visible again after auto-expand"
+    );
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // Manually collapse and re-expand the Settings section via the header button.
+    let settings_row_id = "storybook-fixture-settings-default-general";
+    app.press("id:storybook-group-settings")
+        .expect("press Settings group header to collapse");
+    assert!(
+        !has_layout_test_id(app.screen(), settings_row_id),
+        "expected Settings fixture row hidden after collapsing"
+    );
+    app.press("id:storybook-group-settings")
+        .expect("press Settings group header to re-expand");
+    assert!(
+        has_layout_test_id(app.screen(), settings_row_id),
+        "expected Settings fixture row visible after re-expanding"
+    );
+
+    // Toggle theme to Dark and verify group header contrast and distinct colors.
+    app.press("id:storybook-theme-toggle")
+        .expect("toggle to Dark theme");
+    app.wait_for("Theme: Dark")
+        .expect("expected Dark theme label");
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    let (dark_header_text, dark_header_bg) = assert_text_contrast(
+        app.screen(),
+        "id:storybook-group-editor >> text:Editor",
+        "id:storybook-group-editor",
+        WCAG_AA_NORMAL,
+        "Storybook Dark sidebar group header",
+    );
+    assert_theme_differs(
+        light_header_text,
+        dark_header_text,
+        "Storybook sidebar group header text",
+    );
+    assert_theme_differs(
+        light_header_bg,
+        dark_header_bg,
+        "Storybook sidebar group header background",
+    );
+}
+
+#[test]
+fn storybook_sidebar_auto_expands_collapsed_section_on_keyboard_wrap() {
+    let fixtures = all_fixtures();
+    let mut mac_app = start_core_text_macos_windowed::<StorybookView>(
+        storybook_viewport(),
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+    mac_app
+        .press("id:storybook-group-menu-bar")
+        .expect("collapse Menu Bar section");
+    assert_group_header_state(
+        mac_app.screen(),
+        FixtureSurface::MenuBar,
+        SectionState::Collapsed,
+    );
+
+    mac_app
+        .press_key("alt+up")
+        .expect("alt+up wraps to last fixture in Menu Bar section");
+    mac_app
+        .wait_for(&format!("{} / {}", fixtures.len(), fixtures.len()))
+        .expect("expected wrapped position on last fixture");
+    assert_group_header_state(
+        mac_app.screen(),
+        FixtureSurface::MenuBar,
+        SectionState::Expanded,
+    );
+}
+
+#[test]
+fn storybook_state_select_index_and_id_respect_bounds_and_expand_collapsed_groups() {
+    let fixtures = all_fixtures();
+    let total = fixtures.len();
+    let mut state = StorybookState::new(fixtures, nsh_core::platform::Appearance::Light);
+
+    assert!(state.toggle_surface_collapsed(FixtureSurface::MenuBar));
+    assert!(!state.select_index(total + 10));
+    assert!(
+        state.is_surface_collapsed(FixtureSurface::MenuBar),
+        "out-of-bounds select_index must not expand unrelated surface"
+    );
+    assert!(!state.select_id("nonexistent-fixture"));
+    assert!(state.is_surface_collapsed(FixtureSurface::MenuBar));
 }
