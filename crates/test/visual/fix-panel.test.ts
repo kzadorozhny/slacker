@@ -1,29 +1,13 @@
 import { expect, open, test } from "nsh/test";
 
+import { type A11yNode, collectA11yNodes } from "./accessibility";
+import { type LayoutNode, assertCleanLayoutTree } from "./layout";
+
 const PANEL_WIDTH = 420;
 const MIN_PANEL_HEIGHT = 188;
 const MAX_PANEL_HEIGHT = 320;
-const LAYOUT_TOLERANCE = 0.5;
 
 type Scheme = "light" | "dark";
-
-interface LayoutNode {
-  type: string;
-  testID?: string;
-  frame: { x: number; y: number; width: number; height: number };
-  hidden: boolean;
-  clipped: boolean;
-  children: LayoutNode[];
-}
-
-interface A11yNode {
-  role?: string;
-  label?: string;
-  name: string;
-  disabled: boolean;
-  selected: boolean;
-  children: A11yNode[];
-}
 
 interface FixPanelCase {
   slug: string;
@@ -129,75 +113,6 @@ const FALLBACK_CASES: FixPanelCase[] = [
   },
 ];
 
-function collectA11yNodes(root: A11yNode): A11yNode[] {
-  const out: A11yNode[] = [];
-  const stack: A11yNode[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    out.push(node);
-    for (let i = node.children.length - 1; i >= 0; i -= 1) {
-      stack.push(node.children[i]);
-    }
-  }
-  return out;
-}
-
-function findLayoutNodeByTestId(nodes: LayoutNode[], testId: string): LayoutNode | null {
-  for (const node of nodes) {
-    if (node.testID === testId) {
-      return node;
-    }
-    const found = findLayoutNodeByTestId(node.children, testId);
-    if (found !== null) {
-      return found;
-    }
-  }
-  return null;
-}
-
-function assertCleanLayoutTree(
-  nodes: LayoutNode[],
-  rootTestId: string,
-  width: number,
-  height: number,
-  context: string,
-): void {
-  const root = findLayoutNodeByTestId(nodes, rootTestId);
-  if (root === null) {
-    throw new Error(`${context}: missing root layout node with testID "${rootTestId}"`);
-  }
-  const visit = (node: LayoutNode, insideScroll: boolean): void => {
-    if (node.hidden) {
-      return;
-    }
-    const label = node.testID ? `${node.type}[${node.testID}]` : node.type;
-    const { x, y, width: w, height: h } = node.frame;
-    if (w <= 0 || h <= 0) {
-      throw new Error(`${context}: zero-size visible node ${label} (${w}x${h})`);
-    }
-    if (!insideScroll) {
-      const overflows =
-        x < -LAYOUT_TOLERANCE ||
-        y < -LAYOUT_TOLERANCE ||
-        x + w > width + LAYOUT_TOLERANCE ||
-        y + h > height + LAYOUT_TOLERANCE;
-      if (overflows) {
-        throw new Error(
-          `${context}: node ${label} (${x},${y} ${w}x${h}) overflows ${width}x${height}`,
-        );
-      }
-      if (node.clipped) {
-        throw new Error(`${context}: non-scrolling node ${label} is clipped`);
-      }
-    }
-    const nextInsideScroll = insideScroll || node.type === "scroll";
-    for (const child of node.children) {
-      visit(child, nextInsideScroll);
-    }
-  };
-  visit(root, false);
-}
-
 function assertFixPanelA11y(root: A11yNode | null): void {
   expect(root).not.toBeNull();
   const nodes = collectA11yNodes(root!);
@@ -214,7 +129,7 @@ function assertFixPanelA11y(root: A11yNode | null): void {
 
 for (const scheme of ["light", "dark"] as Scheme[]) {
   test(`fix panel renders all fallback reasons, scrolling text, and detail states (${scheme})`, async () => {
-    const app = await open(".", {
+    const app = await open("..", {
       width: PANEL_WIDTH,
       height: MIN_PANEL_HEIGHT,
       colorScheme: scheme,

@@ -1,26 +1,9 @@
 import { expect, open, test } from "nsh/test";
 
-const LAYOUT_TOLERANCE = 0.5;
+import { type A11yNode, collectA11yNodes } from "./accessibility";
+import { type LayoutNode, assertCleanLayoutTree } from "./layout";
 
 type Scheme = "light" | "dark";
-
-interface LayoutNode {
-  type: string;
-  testID?: string;
-  frame: { x: number; y: number; width: number; height: number };
-  hidden: boolean;
-  clipped: boolean;
-  children: LayoutNode[];
-}
-
-interface A11yNode {
-  role?: string;
-  label?: string;
-  name: string;
-  disabled: boolean;
-  selected: boolean;
-  children: A11yNode[];
-}
 
 interface SectionSpec {
   id: string;
@@ -55,75 +38,6 @@ const VIEWPORTS = [
   { label: "560x380", width: 560, height: 380 },
 ];
 
-function collectA11yNodes(root: A11yNode): A11yNode[] {
-  const out: A11yNode[] = [];
-  const stack: A11yNode[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    out.push(node);
-    for (let i = node.children.length - 1; i >= 0; i -= 1) {
-      stack.push(node.children[i]);
-    }
-  }
-  return out;
-}
-
-function findLayoutNodeByTestId(nodes: LayoutNode[], testId: string): LayoutNode | null {
-  for (const node of nodes) {
-    if (node.testID === testId) {
-      return node;
-    }
-    const found = findLayoutNodeByTestId(node.children, testId);
-    if (found !== null) {
-      return found;
-    }
-  }
-  return null;
-}
-
-function assertCleanLayoutTree(
-  nodes: LayoutNode[],
-  rootTestId: string,
-  width: number,
-  height: number,
-  context: string,
-): void {
-  const root = findLayoutNodeByTestId(nodes, rootTestId);
-  if (root === null) {
-    throw new Error(`${context}: missing root layout node with testID "${rootTestId}"`);
-  }
-  const visit = (node: LayoutNode, insideScroll: boolean): void => {
-    if (node.hidden) {
-      return;
-    }
-    const label = node.testID ? `${node.type}[${node.testID}]` : node.type;
-    const { x, y, width: w, height: h } = node.frame;
-    if (w <= 0 || h <= 0) {
-      throw new Error(`${context}: zero-size visible node ${label} (${w}x${h})`);
-    }
-    if (!insideScroll) {
-      const overflows =
-        x < -LAYOUT_TOLERANCE ||
-        y < -LAYOUT_TOLERANCE ||
-        x + w > width + LAYOUT_TOLERANCE ||
-        y + h > height + LAYOUT_TOLERANCE;
-      if (overflows) {
-        throw new Error(
-          `${context}: node ${label} (${x},${y} ${w}x${h}) overflows ${width}x${height}`,
-        );
-      }
-      if (node.clipped) {
-        throw new Error(`${context}: non-scrolling node ${label} is clipped`);
-      }
-    }
-    const nextInsideScroll = insideScroll || node.type === "scroll";
-    for (const child of node.children) {
-      visit(child, nextInsideScroll);
-    }
-  };
-  visit(root, false);
-}
-
 function assertSettingsA11y(root: A11yNode | null, active: SectionSpec): void {
   expect(root).not.toBeNull();
   const nodes = collectA11yNodes(root!);
@@ -139,7 +53,7 @@ function assertSettingsA11y(root: A11yNode | null, active: SectionSpec): void {
 for (const vp of VIEWPORTS) {
   for (const scheme of ["light", "dark"] as Scheme[]) {
     test(`settings renders all sections cleanly at ${vp.label} (${scheme})`, async () => {
-      const app = await open(".", {
+      const app = await open("..", {
         width: vp.width,
         height: vp.height,
         colorScheme: scheme,
@@ -170,7 +84,7 @@ for (const vp of VIEWPORTS) {
 }
 
 test("settings supports keyboard arrow navigation across all sections", async () => {
-  const app = await open(".", {
+  const app = await open("..", {
     width: 680,
     height: 460,
     colorScheme: "light",

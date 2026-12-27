@@ -20,9 +20,12 @@ use slacker_ui::{
     render_settings,
 };
 
+pub(crate) mod menu_bar;
+pub(crate) mod overlay;
+
 use crate::fixtures::{Fixture, FixtureContent, FixtureSurface, all_fixtures};
-use crate::menu_bar_preview::{MenuBarPreviewPayload, render_menu_bar_preview};
-use crate::overlay_preview::{OverlayPreviewState, overlay_fixture_specs, render_overlay_preview};
+use menu_bar::{MenuBarPreviewPayload, render_menu_bar_preview};
+use overlay::{OverlayPreviewState, overlay_fixture_specs, render_overlay_preview};
 
 /// Fixed sidebar width in points for the grouped fixture picker.
 const SIDEBAR_WIDTH: f32 = 256.0;

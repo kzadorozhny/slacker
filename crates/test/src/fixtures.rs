@@ -14,8 +14,8 @@ use slacker_ui::{
     TrustStatus, build_snapshot, estimate_payload_height,
 };
 
-use crate::menu_bar_preview::{MenuBarPreviewPayload, default_status_icon_previews};
-use crate::overlay_preview::{
+use crate::storybook::menu_bar::{MenuBarPreviewPayload, default_status_icon_previews};
+use crate::storybook::overlay::{
     OVERLAY_PREVIEW_HEIGHT, OVERLAY_PREVIEW_WIDTH, OverlayPreviewFixture, overlay_fixture_specs,
 };
 
@@ -678,7 +678,7 @@ mod tests {
         PANEL_WIDTH, SettingsSection,
     };
 
-    use crate::menu_bar_preview::MenuBarPreviewPayload;
+    use crate::storybook::menu_bar::MenuBarPreviewPayload;
 
     use super::{
         FixtureContent, FixtureSurface, all_fixtures, fallback_contents, find_fixture,
@@ -795,12 +795,12 @@ mod tests {
         let has_mention = rich_fixture.lines.iter().any(|line| {
             line.runs
                 .iter()
-                .any(|run| matches!(run, crate::overlay_preview::FieldRun::Mention(_)))
+                .any(|run| matches!(run, crate::storybook::overlay::FieldRun::Mention(_)))
         });
         let has_attachment = rich_fixture.lines.iter().any(|line| {
             line.runs
                 .iter()
-                .any(|run| matches!(run, crate::overlay_preview::FieldRun::Attachment(_)))
+                .any(|run| matches!(run, crate::storybook::overlay::FieldRun::Attachment(_)))
         });
         assert!(
             has_mention && has_attachment,
