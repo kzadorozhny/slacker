@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_application_services::AXIsProcessTrusted;
-use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
 pub(crate) use slacker_ui::AppState;
 use slacker_ui::{
@@ -24,6 +24,7 @@ use slacker_ui::{
 
 use crate::pasteboard::{FlashStyle, StatusIconFlash};
 use crate::prefs::{AppEnabled, AppPrefs};
+use crate::system;
 
 /// Callback invoked when the user toggles an application's opt-in state.
 pub(crate) type ToggleCallback = Rc<dyn Fn(&str, AppEnabled)>;
@@ -37,6 +38,9 @@ pub(crate) type OpenEditorCallback = Rc<dyn Fn()>;
 /// Callback invoked when the user chooses `Settings…` from the menu.
 pub(crate) type SettingsCallback = Rc<dyn Fn()>;
 
+/// Callback invoked when the user clicks `"Accessibility permission needed"`.
+pub(crate) type OpenAccessibilitySettingsCallback = Rc<dyn Fn()>;
+
 /// Optional callbacks invoked when the user interacts with the menu.
 #[derive(Default)]
 #[expect(
@@ -48,6 +52,7 @@ pub(crate) struct MenuHooks {
     pub(crate) on_trust_change: Option<TrustChangeCallback>,
     pub(crate) on_open_editor: Option<OpenEditorCallback>,
     pub(crate) on_open_settings: Option<SettingsCallback>,
+    pub(crate) on_open_accessibility_settings: Option<OpenAccessibilitySettingsCallback>,
 }
 
 impl fmt::Debug for MenuHooks {
@@ -57,6 +62,10 @@ impl fmt::Debug for MenuHooks {
             .field("has_on_trust_change", &self.on_trust_change.is_some())
             .field("has_on_open_editor", &self.on_open_editor.is_some())
             .field("has_on_open_settings", &self.on_open_settings.is_some())
+            .field(
+                "has_on_open_accessibility_settings",
+                &self.on_open_accessibility_settings.is_some(),
+            )
             .finish()
     }
 }
@@ -98,6 +107,10 @@ impl MenuController {
         let changed = next != self.trust;
         self.trust = next;
         (next, changed)
+    }
+
+    fn effective_state(&self) -> AppState {
+        effective_state(self.requested_state, self.trust)
     }
 
     fn snapshot(
@@ -152,13 +165,15 @@ define_class!(
             }
             let frontmost = frontmost_app_info();
             let running = running_app_infos();
-            let own = own_bundle_id();
-            let snapshot = ivars.controller.borrow().snapshot(
-                frontmost.as_ref(),
-                &running,
-                own.as_deref(),
-            );
-            populate_menu(ivars.mtm, menu, self, &snapshot);
+            let own = system::current_bundle_id();
+            let (effective, snapshot) = {
+                let controller = ivars.controller.borrow();
+                (
+                    controller.effective_state(),
+                    controller.snapshot(frontmost.as_ref(), &running, own.as_deref()),
+                )
+            };
+            populate_menu(ivars.mtm, menu, self, effective, &snapshot);
         }
     }
 
@@ -203,6 +218,21 @@ define_class!(
                 .borrow()
                 .hooks
                 .on_open_settings
+                .as_ref()
+                .map(Rc::clone);
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+
+        #[unsafe(method(openAccessibilitySettings:))]
+        fn open_accessibility_settings(&self, _sender: &NSMenuItem) {
+            let callback = self
+                .ivars()
+                .controller
+                .borrow()
+                .hooks
+                .on_open_accessibility_settings
                 .as_ref()
                 .map(Rc::clone);
             if let Some(callback) = callback {
@@ -304,8 +334,7 @@ impl StatusMenu {
         reason = "kept for menu state inspection and future callers"
     )]
     pub(crate) fn state(&self) -> AppState {
-        let controller = self.controller.borrow();
-        effective_state(controller.requested_state, controller.trust)
+        self.controller.borrow().effective_state()
     }
 
     /// Sets or clears the last-failure label (e.g. from `FixError::label()` / `ClaudeError::label()`).
@@ -354,12 +383,15 @@ impl StatusMenu {
     fn rebuild_now(&self) {
         let frontmost = frontmost_app_info();
         let running = running_app_infos();
-        let own = own_bundle_id();
-        let snapshot =
-            self.controller
-                .borrow()
-                .snapshot(frontmost.as_ref(), &running, own.as_deref());
-        populate_menu(self.mtm, &self.menu, &self.delegate, &snapshot);
+        let own = system::current_bundle_id();
+        let (effective, snapshot) = {
+            let controller = self.controller.borrow();
+            (
+                controller.effective_state(),
+                controller.snapshot(frontmost.as_ref(), &running, own.as_deref()),
+            )
+        };
+        populate_menu(self.mtm, &self.menu, &self.delegate, effective, &snapshot);
     }
 }
 
@@ -386,12 +418,27 @@ fn populate_menu(
     mtm: MainThreadMarker,
     menu: &NSMenu,
     delegate: &MenuDelegate,
+    effective: AppState,
     snapshot: &MenuSnapshot,
 ) {
     menu.removeAllItems();
     menu.setAutoenablesItems(false);
 
-    menu.addItem(&disabled_item(mtm, &snapshot.state_line));
+    if state_item_opens_accessibility_settings(effective) {
+        let state_item = make_item(
+            mtm,
+            &snapshot.state_line,
+            Some(sel!(openAccessibilitySettings:)),
+            "",
+        );
+        set_item_target(&state_item, delegate);
+        state_item.setToolTip(Some(&NSString::from_str(
+            "Open macOS Privacy & Security → Accessibility settings",
+        )));
+        menu.addItem(&state_item);
+    } else {
+        menu.addItem(&disabled_item(mtm, &snapshot.state_line));
+    }
     if let Some(failure_line) = snapshot.last_failure_line.as_deref() {
         menu.addItem(&disabled_item(mtm, failure_line));
     }
@@ -539,10 +586,8 @@ const fn control_state(enabled: AppEnabled) -> NSControlStateValue {
     }
 }
 
-fn own_bundle_id() -> Option<String> {
-    NSBundle::mainBundle()
-        .bundleIdentifier()
-        .map(|id| id.to_string())
+const fn state_item_opens_accessibility_settings(state: AppState) -> bool {
+    matches!(state, AppState::AccessibilityNeeded)
 }
 
 fn frontmost_app_info() -> Option<AppInfo> {
@@ -583,20 +628,34 @@ mod tests {
         let empty_debug = format!("{empty:?}");
         assert!(
             empty_debug.contains("has_on_open_editor: false")
-                && empty_debug.contains("has_on_open_settings: false"),
-            "expected default MenuHooks to report no editor/settings callbacks: {empty_debug}"
+                && empty_debug.contains("has_on_open_settings: false")
+                && empty_debug.contains("has_on_open_accessibility_settings: false"),
+            "expected default MenuHooks to report no editor/settings/accessibility callbacks: {empty_debug}"
         );
 
         let wired = super::MenuHooks {
             on_open_editor: Some(std::rc::Rc::new(|| {})),
             on_open_settings: Some(std::rc::Rc::new(|| {})),
+            on_open_accessibility_settings: Some(std::rc::Rc::new(|| {})),
             ..super::MenuHooks::default()
         };
         let wired_debug = format!("{wired:?}");
         assert!(
             wired_debug.contains("has_on_open_editor: true")
-                && wired_debug.contains("has_on_open_settings: true"),
-            "expected wired MenuHooks to report editor/settings callbacks: {wired_debug}"
+                && wired_debug.contains("has_on_open_settings: true")
+                && wired_debug.contains("has_on_open_accessibility_settings: true"),
+            "expected wired MenuHooks to report editor/settings/accessibility callbacks: {wired_debug}"
         );
+    }
+
+    #[test]
+    fn only_accessibility_needed_state_item_is_clickable() {
+        for state in super::AppState::ALL {
+            assert_eq!(
+                super::state_item_opens_accessibility_settings(state),
+                state == super::AppState::AccessibilityNeeded,
+                "unexpected clickability for {state:?}"
+            );
+        }
     }
 }

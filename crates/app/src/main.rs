@@ -12,6 +12,7 @@ mod logging;
 mod menu;
 mod pasteboard;
 mod prefs;
+mod system;
 mod windows;
 
 fn main() {

@@ -18,6 +18,7 @@ use crate::{
     hotkey::{GlobalHotkey, HotkeySpec},
     menu::{AppState, MenuHooks, StatusMenu},
     prefs::AppPrefs,
+    system,
     windows::{EditorWindow, FixPanel, SettingsWindow},
 };
 
@@ -55,6 +56,11 @@ pub(crate) fn run() {
         })),
         on_open_editor: Some(Rc::new(move || editor_for_menu.open())),
         on_open_settings: Some(Rc::new(move || settings_for_menu.open())),
+        on_open_accessibility_settings: Some(Rc::new(|| {
+            if let Err(err) = system::open_accessibility_settings() {
+                log::warn!("Failed to open Accessibility settings: {err}");
+            }
+        })),
     };
     let status_menu = Rc::new(StatusMenu::new(mtm, AppPrefs::standard(), hooks));
 
