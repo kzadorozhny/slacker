@@ -27,11 +27,22 @@ use slacker_ui::{
 };
 
 mod fixtures;
+mod menu_bar_preview;
+mod overlay_preview;
 mod storybook;
 
 pub use fixtures::{
     Fixture, FixtureContent, FixtureSurface, MEDIUM_WRAPPING_TEXT, all_fixtures, fallback_contents,
     find_fixture, fixture_viewport, fixtures_for_surface, long_scrolling_text, suggestion_contents,
+};
+pub use menu_bar_preview::{
+    APPS_SUBMENU_WIDTH, MENU_BAR_STRIP_HEIGHT, MENU_DROPDOWN_WIDTH, MenuBarPreviewPayload,
+    StatusIconPreview, default_status_icon_previews, render_menu_bar_preview,
+};
+pub use overlay_preview::{
+    DraftSurfaceKind, FieldLine, FieldRun, OVERLAY_PREVIEW_HEIGHT, OVERLAY_PREVIEW_WIDTH,
+    OverlayFixtureSpec, OverlayPopupState, OverlayPreviewFixture, OverlayPreviewState,
+    OverlaySuggestion, overlay_fixture_specs, render_overlay_preview,
 };
 pub use storybook::{
     HostEventEntry, MAX_EVENT_LOG, StorybookState, StorybookView, format_event_payload,

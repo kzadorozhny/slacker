@@ -21,6 +21,8 @@ use slacker_ui::{
 };
 
 use crate::fixtures::{Fixture, FixtureContent, FixtureSurface, all_fixtures};
+use crate::menu_bar_preview::{MenuBarPreviewPayload, render_menu_bar_preview};
+use crate::overlay_preview::{OverlayPreviewState, overlay_fixture_specs, render_overlay_preview};
 
 /// Fixed sidebar width in points for the grouped fixture picker.
 const SIDEBAR_WIDTH: f32 = 256.0;
@@ -160,13 +162,19 @@ pub fn format_event_payload(payload: &JsonValue) -> String {
 
 fn sync_preview_signals(
     fixture: &Fixture,
+    overlay_state: Signal<OverlayPreviewState>,
     fix_panel_state: Signal<FixPanelPayload>,
     settings_state: Signal<SettingsSection>,
+    menu_bar_state: Signal<MenuBarPreviewPayload>,
 ) {
     match &fixture.content {
         FixtureContent::Editor => {}
+        FixtureContent::ActiveEditorOverlay(overlay) => {
+            overlay_state.set(OverlayPreviewState::new(overlay.clone()));
+        }
         FixtureContent::FixPanel(payload) => fix_panel_state.set(payload.clone()),
         FixtureContent::Settings { section } => settings_state.set(*section),
+        FixtureContent::MenuBar(payload) => menu_bar_state.set(payload.clone()),
     }
 }
 
@@ -201,24 +209,54 @@ pub fn StorybookView() -> impl IntoElement {
         Appearance::Light
     };
     let fixtures = all_fixtures();
+    let initial_overlay = fixtures
+        .iter()
+        .find_map(|fixture| match &fixture.content {
+            FixtureContent::ActiveEditorOverlay(overlay) => {
+                Some(OverlayPreviewState::new(overlay.clone()))
+            }
+            FixtureContent::Editor
+            | FixtureContent::FixPanel(_)
+            | FixtureContent::Settings { .. }
+            | FixtureContent::MenuBar(_) => None,
+        })
+        .unwrap_or_else(|| OverlayPreviewState::new(overlay_fixture_specs().remove(0).fixture));
     let initial_fix_panel = fixtures
         .iter()
         .find_map(|fixture| match &fixture.content {
             FixtureContent::FixPanel(payload) => Some(payload.clone()),
-            FixtureContent::Editor | FixtureContent::Settings { .. } => None,
+            FixtureContent::Editor
+            | FixtureContent::ActiveEditorOverlay(_)
+            | FixtureContent::Settings { .. }
+            | FixtureContent::MenuBar(_) => None,
         })
         .unwrap_or_default();
     let initial_settings = fixtures
         .iter()
         .find_map(|fixture| match fixture.content {
             FixtureContent::Settings { section } => Some(section),
-            FixtureContent::Editor | FixtureContent::FixPanel(_) => None,
+            FixtureContent::Editor
+            | FixtureContent::ActiveEditorOverlay(_)
+            | FixtureContent::FixPanel(_)
+            | FixtureContent::MenuBar(_) => None,
+        })
+        .unwrap_or_default();
+    let initial_menu_bar = fixtures
+        .iter()
+        .find_map(|fixture| match &fixture.content {
+            FixtureContent::MenuBar(payload) => Some(payload.clone()),
+            FixtureContent::Editor
+            | FixtureContent::ActiveEditorOverlay(_)
+            | FixtureContent::FixPanel(_)
+            | FixtureContent::Settings { .. } => None,
         })
         .unwrap_or_default();
 
     let state = signal(StorybookState::new(fixtures, initial_appearance));
+    let overlay_state = signal(initial_overlay);
     let fix_panel_state = signal(initial_fix_panel);
     let settings_state = signal(initial_settings);
+    let menu_bar_state = signal(initial_menu_bar);
 
     let select_fixture = move |index: usize| {
         let mut selected = None;
@@ -228,7 +266,13 @@ pub fn StorybookView() -> impl IntoElement {
             }
         });
         if let Some(fixture) = selected {
-            sync_preview_signals(&fixture, fix_panel_state, settings_state);
+            sync_preview_signals(
+                &fixture,
+                overlay_state,
+                fix_panel_state,
+                settings_state,
+                menu_bar_state,
+            );
         }
     };
 
@@ -239,7 +283,13 @@ pub fn StorybookView() -> impl IntoElement {
             selected = Some(s.selected().clone());
         });
         if let Some(fixture) = selected {
-            sync_preview_signals(&fixture, fix_panel_state, settings_state);
+            sync_preview_signals(
+                &fixture,
+                overlay_state,
+                fix_panel_state,
+                settings_state,
+                menu_bar_state,
+            );
         }
     };
 
@@ -250,7 +300,13 @@ pub fn StorybookView() -> impl IntoElement {
             selected = Some(s.selected().clone());
         });
         if let Some(fixture) = selected {
-            sync_preview_signals(&fixture, fix_panel_state, settings_state);
+            sync_preview_signals(
+                &fixture,
+                overlay_state,
+                fix_panel_state,
+                settings_state,
+                menu_bar_state,
+            );
         }
     };
 
@@ -293,8 +349,10 @@ pub fn StorybookView() -> impl IntoElement {
                 .child(storybook_toolbar(state, step_prev, step_next, toggle_theme))
                 .child(preview_stage(
                     state,
+                    overlay_state,
                     fix_panel_state,
                     settings_state,
+                    menu_bar_state,
                     log_action,
                 ))
                 .child(event_log_panel(state)),
@@ -593,8 +651,10 @@ fn toolbar_button(
 
 fn preview_stage(
     state: Signal<StorybookState>,
+    overlay_state: Signal<OverlayPreviewState>,
     fix_panel_state: Signal<FixPanelPayload>,
     settings_state: Signal<SettingsSection>,
+    menu_bar_state: Signal<MenuBarPreviewPayload>,
     log_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
     view()
@@ -618,6 +678,9 @@ fn preview_stage(
                             let surface = state.with(|s| s.selected().group);
                             match surface {
                                 FixtureSurface::Editor => EditorView::element(()).into_element(),
+                                FixtureSurface::ActiveEditorOverlay => {
+                                    render_overlay_preview(overlay_state, log_action).into_element()
+                                }
                                 FixtureSurface::FixPanel => {
                                     render_fix_panel(fix_panel_state, log_action).into_element()
                                 }
@@ -629,6 +692,9 @@ fn preview_stage(
                                         );
                                     })
                                     .into_element()
+                                }
+                                FixtureSurface::MenuBar => {
+                                    render_menu_bar_preview(menu_bar_state).into_element()
                                 }
                             }
                         })),

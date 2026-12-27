@@ -1,0 +1,245 @@
+//! Shared visual styling tokens and pure display geometry for the click-through
+//! active-editor underline overlay (ADR 0009).
+//!
+//! Kept free of `AppKit` and Accessibility dependencies so both the live
+//! `NSPanel` overlay and headless Storybook previews render identical underlines
+//! and popup placement rules.
+
+/// Thickness of rendered underline strokes in points.
+pub const UNDERLINE_HEIGHT: f64 = 2.0;
+/// Corner radius applied to underline bars so ends look smooth without extra chrome.
+pub const UNDERLINE_CORNER_RADIUS: f64 = 1.0;
+/// Subtle coral-red underline tint in sRGB `(r, g, b, a)` normalized to `0.0..=1.0`.
+pub const UNDERLINE_RGBA: (f64, f64, f64, f64) = (0.90, 0.25, 0.22, 0.88);
+/// Packed `0xRRGGBBAA` sRGB color matching [`UNDERLINE_RGBA`] for NSH styling.
+pub const UNDERLINE_RGBA_HEX: u32 = 0xE640_38E0;
+/// Synthetic underline width in points centered on a zero-length insertion span.
+pub const INSERTION_INDICATOR_WIDTH: f64 = 6.0;
+/// Gap in points between an underlined span anchor and an anchored suggestion popup.
+pub const POPUP_ANCHOR_GAP: f64 = 8.0;
+/// Minimum inset in points from viewport edges when positioning a suggestion popup.
+pub const POPUP_SCREEN_MARGIN: f64 = 8.0;
+
+/// Whether an underline covers a non-empty text range or a zero-length insertion point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnderlineSpanKind {
+    /// Underlines a replaced or deleted text span.
+    Range,
+    /// Synthetic indicator centered under a zero-length insertion point.
+    Insertion,
+}
+
+/// Pure axis-aligned rectangle in points (origin convention depends on the caller).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayRect {
+    /// Horizontal origin in points.
+    pub x: f64,
+    /// Vertical origin in points.
+    pub y: f64,
+    /// Width in points.
+    pub width: f64,
+    /// Height in points.
+    pub height: f64,
+}
+
+impl OverlayRect {
+    /// Constructs a rectangle from origin coordinates and dimensions in points.
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Constructs a validated rectangle, returning `None` for non-finite coordinates
+    /// or non-positive dimensions.
+    pub fn from_bounds(x: f64, y: f64, width: f64, height: f64) -> Option<Self> {
+        let valid = x.is_finite()
+            && y.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && width > 0.0
+            && height > 0.0;
+        valid.then_some(Self::new(x, y, width, height))
+    }
+
+    /// Returns the horizontal right edge (`x + width`).
+    pub const fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    /// Returns the far vertical edge (`y + height`).
+    pub const fn top(self) -> f64 {
+        self.y + self.height
+    }
+
+    /// Returns the smallest rectangle containing both `self` and `other`.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let left = self.x.min(other.x);
+        let y_min = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let y_max = self.top().max(other.top());
+        Self::new(left, y_min, right - left, y_max - y_min)
+    }
+
+    /// Intersects `self` with `other`, returning `None` if they do not overlap.
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let left = self.x.max(other.x);
+        let y_min = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let y_max = self.top().min(other.top());
+        Self::from_bounds(left, y_min, right - left, y_max - y_min)
+    }
+}
+
+/// Pure display description of one rendered underline segment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnderlineSegment {
+    /// Index into the active snapshot's suggestions list.
+    pub span_index: usize,
+    /// Full clipped span rect in the host coordinate space.
+    pub screen_rect: OverlayRect,
+    /// Underline bar rect clamped inside the visible field frame.
+    pub draw_rect: OverlayRect,
+    /// Whether this segment covers a range edit or an insertion point.
+    pub kind: UnderlineSpanKind,
+}
+
+/// Vertical placement chosen for a suggestion popup relative to its anchor span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PopupPlacement {
+    /// Popup opens below the underlined span.
+    Below,
+    /// Popup flips above the underlined span when space below is insufficient.
+    Above,
+}
+
+/// Positions a popup of `panel_size` relative to `anchor` in top-down viewport
+/// coordinates (`y = 0` at the top edge, increasing downward).
+///
+/// Prefers placing the popup below `anchor` separated by [`POPUP_ANCHOR_GAP`],
+/// flipping above when there is insufficient vertical room below, and clamping
+/// both axes inside `viewport` inset by [`POPUP_SCREEN_MARGIN`].
+pub fn position_popup_top_down(
+    anchor: OverlayRect,
+    panel_size: (f64, f64),
+    viewport: OverlayRect,
+) -> (OverlayRect, PopupPlacement) {
+    let width = panel_size.0.max(0.0);
+    let height = panel_size.1.max(0.0);
+
+    let min_x = viewport.x + POPUP_SCREEN_MARGIN;
+    let max_x = viewport.right() - POPUP_SCREEN_MARGIN - width;
+    let x = clamp_axis(anchor.x, min_x, max_x, viewport.x);
+
+    let min_y = viewport.y + POPUP_SCREEN_MARGIN;
+    let max_y = viewport.top() - POPUP_SCREEN_MARGIN - height;
+
+    let below_y = anchor.top() + POPUP_ANCHOR_GAP;
+    let above_y = anchor.y - POPUP_ANCHOR_GAP - height;
+
+    let space_below = (viewport.top() - POPUP_SCREEN_MARGIN - below_y).max(0.0);
+    let space_above = (anchor.y - POPUP_ANCHOR_GAP - min_y).max(0.0);
+
+    let (preferred_y, placement) = if below_y <= max_y {
+        (below_y, PopupPlacement::Below)
+    } else if above_y >= min_y || space_above > space_below {
+        (above_y, PopupPlacement::Above)
+    } else {
+        (below_y, PopupPlacement::Below)
+    };
+
+    let y = clamp_axis(preferred_y, min_y, max_y, viewport.y);
+    (OverlayRect::new(x, y, width, height), placement)
+}
+
+fn clamp_axis(value: f64, min: f64, max: f64, fallback_origin: f64) -> f64 {
+    if min <= max {
+        value.clamp(min, max)
+    } else {
+        fallback_origin
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OverlayRect, POPUP_ANCHOR_GAP, POPUP_SCREEN_MARGIN, PopupPlacement, UNDERLINE_RGBA,
+        UNDERLINE_RGBA_HEX, position_popup_top_down,
+    };
+
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "normalized 0.0..=1.0 sRGB channels round cleanly into u8"
+    )]
+    fn channel_u8(value: f64) -> u8 {
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    #[test]
+    fn underline_hex_matches_normalized_srgb_tuple() {
+        let (r, g, b, a) = UNDERLINE_RGBA;
+        let packed =
+            u32::from_be_bytes([channel_u8(r), channel_u8(g), channel_u8(b), channel_u8(a)]);
+        assert_eq!(
+            UNDERLINE_RGBA_HEX, packed,
+            "UNDERLINE_RGBA_HEX should match UNDERLINE_RGBA channels"
+        );
+    }
+
+    #[test]
+    fn overlay_rect_validates_unions_and_intersects() {
+        let a = OverlayRect::from_bounds(10.0, 20.0, 40.0, 16.0).expect("valid rect a");
+        let b = OverlayRect::from_bounds(30.0, 24.0, 40.0, 16.0).expect("valid rect b");
+
+        assert_eq!(a.union(b), OverlayRect::new(10.0, 20.0, 60.0, 20.0));
+        assert_eq!(
+            a.intersect(b),
+            Some(OverlayRect::new(30.0, 24.0, 20.0, 12.0))
+        );
+        assert_eq!(
+            a.intersect(OverlayRect::new(100.0, 100.0, 10.0, 10.0)),
+            None
+        );
+        assert_eq!(OverlayRect::from_bounds(0.0, 0.0, 0.0, 10.0), None);
+        assert_eq!(OverlayRect::from_bounds(f64::NAN, 0.0, 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn positions_popup_below_flips_above_and_clamps_to_viewport() {
+        let vp = OverlayRect::new(0.0, 0.0, 620.0, 440.0);
+
+        // Plenty of room below: opens below separated by POPUP_ANCHOR_GAP.
+        let top_anchor = OverlayRect::new(40.0, 60.0, 80.0, 20.0);
+        let (below, placement) = position_popup_top_down(top_anchor, (420.0, 190.0), vp);
+        assert_eq!(placement, PopupPlacement::Below);
+        assert!((below.x - 40.0).abs() < f64::EPSILON);
+        assert!((below.y - (top_anchor.top() + POPUP_ANCHOR_GAP)).abs() < f64::EPSILON);
+
+        // Near bottom edge: flips above separated by POPUP_ANCHOR_GAP.
+        let bottom_anchor = OverlayRect::new(360.0, 380.0, 80.0, 20.0);
+        let (above, placement) = position_popup_top_down(bottom_anchor, (420.0, 190.0), vp);
+        assert_eq!(placement, PopupPlacement::Above);
+        assert!(
+            above.right() <= vp.right() - POPUP_SCREEN_MARGIN,
+            "expected right edge clamped inside viewport: {above:?}"
+        );
+        assert!((above.top() - (bottom_anchor.y - POPUP_ANCHOR_GAP)).abs() < f64::EPSILON);
+
+        // Off-left anchor clamps to left margin.
+        let left_anchor = OverlayRect::new(-20.0, 60.0, 40.0, 20.0);
+        let (clamped_left, _) = position_popup_top_down(left_anchor, (420.0, 190.0), vp);
+        assert!((clamped_left.x - POPUP_SCREEN_MARGIN).abs() < f64::EPSILON);
+
+        // Degenerate viewport smaller than panel falls back to viewport origin.
+        let tiny = OverlayRect::new(10.0, 20.0, 200.0, 100.0);
+        let (fallback, _) = position_popup_top_down(top_anchor, (420.0, 190.0), tiny);
+        assert!((fallback.x - tiny.x).abs() < f64::EPSILON);
+        assert!((fallback.y - tiny.y).abs() < f64::EPSILON);
+    }
+}

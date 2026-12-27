@@ -4,37 +4,57 @@
 //! headless `CoreTextEngine` UI-lint tests so every documented surface state is
 //! exercised from a single source of truth.
 
+use std::collections::BTreeSet;
+
 use nsh_core::geometry::{Points, Size};
 use slacker_ui::{
-    EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, FallbackReason, FixPanelContent, FixPanelPayload,
-    PANEL_WIDTH, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT,
-    SETTINGS_MIN_WIDTH, SettingsSection, SuggestionContent, estimate_payload_height,
+    AppInfo, AppState, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, FallbackReason,
+    FixPanelContent, FixPanelPayload, PANEL_WIDTH, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SettingsSection, SnapshotInput, SuggestionContent,
+    TrustStatus, build_snapshot, estimate_payload_height,
+};
+
+use crate::menu_bar_preview::{MenuBarPreviewPayload, default_status_icon_previews};
+use crate::overlay_preview::{
+    OVERLAY_PREVIEW_HEIGHT, OVERLAY_PREVIEW_WIDTH, OverlayPreviewFixture, overlay_fixture_specs,
 };
 
 /// Top-level Slacker UI surface grouping fixtures in the catalog.
 ///
-/// New surfaces (for example, underline or inline suggestion popups) plug in by
-/// adding a variant here and appending their fixtures in [`all_fixtures`].
+/// New surfaces plug in by adding a variant here and appending their fixtures in
+/// [`all_fixtures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FixtureSurface {
     /// Standalone editor window root (`slacker_ui::EditorView`).
     Editor,
+    /// Click-through active-editor underline overlay and anchored suggestion popup preview.
+    ActiveEditorOverlay,
     /// Non-activating floating fix panel (`slacker_ui::FixPanelView`).
     FixPanel,
     /// Settings window shell (`slacker_ui::SettingsView`).
     Settings,
+    /// macOS menu bar status item, dropdown menu, and Apps submenu.
+    MenuBar,
 }
 
 impl FixtureSurface {
     /// All surfaces in sidebar display order.
-    pub const ALL: [Self; 3] = [Self::Editor, Self::FixPanel, Self::Settings];
+    pub const ALL: [Self; 5] = [
+        Self::Editor,
+        Self::ActiveEditorOverlay,
+        Self::FixPanel,
+        Self::Settings,
+        Self::MenuBar,
+    ];
 
     /// Stable lowercase identifier for filtering and automation.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Editor => "editor",
+            Self::ActiveEditorOverlay => "active-editor-overlay",
             Self::FixPanel => "fix-panel",
             Self::Settings => "settings",
+            Self::MenuBar => "menu-bar",
         }
     }
 
@@ -42,8 +62,10 @@ impl FixtureSurface {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Editor => "Editor",
+            Self::ActiveEditorOverlay => "Active Editor Overlay",
             Self::FixPanel => "Fix Panel",
             Self::Settings => "Settings",
+            Self::MenuBar => "Menu Bar",
         }
     }
 }
@@ -53,6 +75,8 @@ impl FixtureSurface {
 pub enum FixtureContent {
     /// Default ready state for [`slacker_ui::EditorView`].
     Editor,
+    /// Simulated target text field, underline overlay, and anchored suggestion popup state.
+    ActiveEditorOverlay(OverlayPreviewFixture),
     /// Suggestion or fallback state for [`slacker_ui::FixPanelView`].
     FixPanel(FixPanelPayload),
     /// Active section state for [`slacker_ui::SettingsView`].
@@ -60,6 +84,8 @@ pub enum FixtureContent {
         /// Section initially selected in the sidebar.
         section: SettingsSection,
     },
+    /// Status-item strip or open dropdown menu state driven by `slacker_ui::MenuSnapshot`.
+    MenuBar(MenuBarPreviewPayload),
 }
 
 /// One reproducible visual state with its target macOS viewport dimensions.
@@ -402,9 +428,228 @@ fn settings_fixtures() -> Vec<Fixture> {
         .collect()
 }
 
+fn overlay_fixtures() -> Vec<Fixture> {
+    overlay_fixture_specs()
+        .into_iter()
+        .map(|spec| Fixture {
+            id: spec.id,
+            group: FixtureSurface::ActiveEditorOverlay,
+            label: spec.label,
+            subtitle: spec.subtitle,
+            viewport_width: OVERLAY_PREVIEW_WIDTH,
+            viewport_height: OVERLAY_PREVIEW_HEIGHT,
+            scrolls: spec.scrolls,
+            content: FixtureContent::ActiveEditorOverlay(spec.fixture),
+        })
+        .collect()
+}
+
+fn sample_app(bundle_id: &str, name: &str) -> AppInfo {
+    AppInfo {
+        bundle_id: String::from(bundle_id),
+        name: String::from(name),
+    }
+}
+
+fn enabled_set(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
+fn menu_bar_fixture(
+    id: &'static str,
+    label: &'static str,
+    subtitle: &'static str,
+    viewport_width: u16,
+    viewport_height: u16,
+    payload: MenuBarPreviewPayload,
+) -> Fixture {
+    Fixture {
+        id,
+        group: FixtureSurface::MenuBar,
+        label,
+        subtitle,
+        viewport_width,
+        viewport_height,
+        scrolls: false,
+        content: FixtureContent::MenuBar(payload),
+    }
+}
+
+struct DropdownFixtureSpec<'a> {
+    id: &'static str,
+    label: &'static str,
+    subtitle: &'static str,
+    viewport_width: u16,
+    viewport_height: u16,
+    state: AppState,
+    trust: TrustStatus,
+    last_failure: Option<&'static str>,
+    frontmost: Option<&'a AppInfo>,
+    running_apps: &'a [AppInfo],
+    enabled_ids: &'a BTreeSet<String>,
+    apps_submenu_open: bool,
+}
+
+fn dropdown_fixture(spec: &DropdownFixtureSpec<'_>) -> Fixture {
+    let snapshot = build_snapshot(&SnapshotInput {
+        requested_state: spec.state,
+        trust: spec.trust,
+        last_failure: spec.last_failure,
+        frontmost: spec.frontmost,
+        running_apps: spec.running_apps,
+        enabled_ids: spec.enabled_ids,
+        own_bundle_id: Some("com.example.slacker"),
+    });
+    menu_bar_fixture(
+        spec.id,
+        spec.label,
+        spec.subtitle,
+        spec.viewport_width,
+        spec.viewport_height,
+        MenuBarPreviewPayload::Dropdown {
+            state: spec.state,
+            flash: None,
+            snapshot,
+            apps_submenu_open: spec.apps_submenu_open,
+        },
+    )
+}
+
+fn menu_bar_fixtures() -> Vec<Fixture> {
+    let slack = sample_app("com.tinyspeck.slackmacgap", "Slack");
+    let notes = sample_app("com.apple.Notes", "Notes");
+    let text_edit = sample_app("com.apple.TextEdit", "TextEdit");
+    let chrome = sample_app("com.google.Chrome", "Google Chrome");
+
+    let running_mixed = [slack.clone(), notes.clone(), text_edit];
+    let running_preparing = [chrome.clone(), notes.clone()];
+    let enabled_slack = enabled_set(&["com.tinyspeck.slackmacgap"]);
+    let empty_enabled = BTreeSet::new();
+
+    let mut fixtures = vec![
+        menu_bar_fixture(
+            "menu-bar-status-strip",
+            "Status Icon States",
+            "All AppState template states and FlashStyle overrides",
+            760,
+            340,
+            MenuBarPreviewPayload::StatusStrip {
+                icons: default_status_icon_previews(),
+            },
+        ),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-ready",
+            label: "Dropdown: Ready",
+            subtitle: "Trusted, no failure, frontmost app enabled",
+            viewport_width: 420,
+            viewport_height: 336,
+            state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            last_failure: None,
+            frontmost: Some(&slack),
+            running_apps: &running_mixed,
+            enabled_ids: &enabled_slack,
+            apps_submenu_open: false,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-preparing",
+            label: "Dropdown: Preparing",
+            subtitle: "Preparing AX access, frontmost app disabled",
+            viewport_width: 420,
+            viewport_height: 336,
+            state: AppState::Preparing,
+            trust: TrustStatus::Trusted,
+            last_failure: None,
+            frontmost: Some(&chrome),
+            running_apps: &running_preparing,
+            enabled_ids: &empty_enabled,
+            apps_submenu_open: false,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-accessibility",
+            label: "Dropdown: Accessibility Needed",
+            subtitle: "Untrusted with last failure and no frontmost toggle",
+            viewport_width: 420,
+            viewport_height: 364,
+            state: AppState::Ready,
+            trust: TrustStatus::Untrusted,
+            last_failure: Some("permission revoked"),
+            frontmost: None,
+            running_apps: &running_mixed,
+            enabled_ids: &enabled_slack,
+            apps_submenu_open: false,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-claude-unconfigured",
+            label: "Dropdown: Claude Not Configured",
+            subtitle: "Missing backend setup with last failure and disabled frontmost app",
+            viewport_width: 420,
+            viewport_height: 364,
+            state: AppState::ClaudeNotConfigured,
+            trust: TrustStatus::Trusted,
+            last_failure: Some("missing API key"),
+            frontmost: Some(&notes),
+            running_apps: &running_mixed,
+            enabled_ids: &enabled_slack,
+            apps_submenu_open: false,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-hotkey-unavailable",
+            label: "Dropdown: Hotkey Unavailable",
+            subtitle: "Global shortcut conflict with enabled frontmost app",
+            viewport_width: 420,
+            viewport_height: 336,
+            state: AppState::HotkeyUnavailable,
+            trust: TrustStatus::Trusted,
+            last_failure: None,
+            frontmost: Some(&slack),
+            running_apps: &running_mixed,
+            enabled_ids: &enabled_slack,
+            apps_submenu_open: false,
+        }),
+    ];
+    fixtures.extend(menu_bar_submenu_fixtures(&slack, &running_mixed));
+    fixtures
+}
+
+fn menu_bar_submenu_fixtures(slack: &AppInfo, running_mixed: &[AppInfo]) -> Vec<Fixture> {
+    let enabled_mixed = enabled_set(&["com.tinyspeck.slackmacgap", "com.apple.mail"]);
+    let empty_enabled = BTreeSet::new();
+    vec![
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-apps-submenu",
+            label: "Apps Submenu (Mixed)",
+            subtitle: "Running enabled/disabled apps plus non-running enabled app",
+            viewport_width: 620,
+            viewport_height: 384,
+            state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            last_failure: None,
+            frontmost: Some(slack),
+            running_apps: running_mixed,
+            enabled_ids: &enabled_mixed,
+            apps_submenu_open: true,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-apps-empty",
+            label: "Apps Submenu (Empty)",
+            subtitle: "Waiting state with empty Apps submenu",
+            viewport_width: 620,
+            viewport_height: 336,
+            state: AppState::Waiting,
+            trust: TrustStatus::Trusted,
+            last_failure: None,
+            frontmost: None,
+            running_apps: &[],
+            enabled_ids: &empty_enabled,
+            apps_submenu_open: true,
+        }),
+    ]
+}
+
 /// Builds the complete, deterministically ordered Slacker visual fixture catalog.
 pub fn all_fixtures() -> Vec<Fixture> {
-    let mut fixtures = Vec::with_capacity(19);
+    let mut fixtures = Vec::with_capacity(36);
     // Editor surface (current root; future slacker-4eo states append here).
     fixtures.push(Fixture {
         id: "editor-default",
@@ -416,9 +661,11 @@ pub fn all_fixtures() -> Vec<Fixture> {
         scrolls: false,
         content: FixtureContent::Editor,
     });
+    fixtures.extend(overlay_fixtures());
     fixtures.extend(suggestion_fixtures());
     fixtures.extend(fallback_fixtures());
     fixtures.extend(settings_fixtures());
+    fixtures.extend(menu_bar_fixtures());
     fixtures
 }
 
@@ -426,7 +673,12 @@ pub fn all_fixtures() -> Vec<Fixture> {
 mod tests {
     use std::collections::HashSet;
 
-    use slacker_ui::{MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH, SettingsSection};
+    use slacker_ui::{
+        AppEnabled, AppRunning, AppState, FlashStyle, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT,
+        PANEL_WIDTH, SettingsSection,
+    };
+
+    use crate::menu_bar_preview::MenuBarPreviewPayload;
 
     use super::{
         FixtureContent, FixtureSurface, all_fixtures, fallback_contents, find_fixture,
@@ -436,7 +688,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 19, "expected 19 fixtures in catalog");
+        assert_eq!(fixtures.len(), 36, "expected 36 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {
@@ -514,6 +766,49 @@ mod tests {
     }
 
     #[test]
+    fn overlay_fixtures_cover_all_underlines_popups_and_rich_draft_states() {
+        let overlays = fixtures_for_surface(FixtureSurface::ActiveEditorOverlay);
+        assert_eq!(overlays.len(), 9, "expected 9 ActiveEditorOverlay fixtures");
+
+        for id in [
+            "overlay-no-issues",
+            "overlay-single-underline",
+            "overlay-multiple-underlines",
+            "overlay-popup-replace",
+            "overlay-popup-insert",
+            "overlay-popup-delete",
+            "overlay-popup-flipped-above",
+            "overlay-rich-draft",
+            "overlay-dismissed",
+        ] {
+            assert!(
+                find_fixture(&overlays, id).is_some(),
+                "missing overlay fixture {id:?}"
+            );
+        }
+
+        let rich = find_fixture(&overlays, "overlay-rich-draft").expect("rich draft fixture");
+        assert!(rich.scrolls, "expected rich draft fixture to scroll/clip");
+        let FixtureContent::ActiveEditorOverlay(ref rich_fixture) = rich.content else {
+            panic!("expected ActiveEditorOverlay content");
+        };
+        let has_mention = rich_fixture.lines.iter().any(|line| {
+            line.runs
+                .iter()
+                .any(|run| matches!(run, crate::overlay_preview::FieldRun::Mention(_)))
+        });
+        let has_attachment = rich_fixture.lines.iter().any(|line| {
+            line.runs
+                .iter()
+                .any(|run| matches!(run, crate::overlay_preview::FieldRun::Attachment(_)))
+        });
+        assert!(
+            has_mention && has_attachment,
+            "expected rich draft fixture to include mention and attachment chips"
+        );
+    }
+
+    #[test]
     fn settings_fixtures_cover_all_sections_at_default_and_compact_sizes() {
         let settings = fixtures_for_surface(FixtureSurface::Settings);
         assert_eq!(settings.len(), SettingsSection::ALL.len() * 2);
@@ -534,5 +829,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn menu_bar_fixtures_cover_states_flashes_and_submenu() {
+        let menu_fixtures = fixtures_for_surface(FixtureSurface::MenuBar);
+        assert_eq!(menu_fixtures.len(), 8);
+
+        let strip = find_fixture(&menu_fixtures, "menu-bar-status-strip")
+            .expect("menu bar status strip fixture");
+        let FixtureContent::MenuBar(MenuBarPreviewPayload::StatusStrip { icons }) = &strip.content
+        else {
+            panic!("expected StatusStrip payload");
+        };
+        for state in AppState::ALL {
+            assert!(
+                icons
+                    .iter()
+                    .any(|entry| entry.flash.is_none() && entry.state == state),
+                "missing status icon preview for {state:?}"
+            );
+        }
+        for flash in FlashStyle::ALL {
+            assert!(
+                icons.iter().any(|entry| entry.flash == Some(flash)),
+                "missing flash preview for {flash:?}"
+            );
+        }
+
+        let mixed = find_fixture(&menu_fixtures, "menu-bar-dropdown-apps-submenu")
+            .expect("mixed apps submenu fixture");
+        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown {
+            snapshot,
+            apps_submenu_open,
+            ..
+        }) = &mixed.content
+        else {
+            panic!("expected Dropdown payload for mixed submenu");
+        };
+        assert!(*apps_submenu_open);
+        assert!(
+            snapshot
+                .apps
+                .iter()
+                .any(|entry| entry.running == AppRunning::Running
+                    && entry.enabled == AppEnabled::Enabled)
+        );
+        assert!(
+            snapshot
+                .apps
+                .iter()
+                .any(|entry| entry.running == AppRunning::Running
+                    && entry.enabled == AppEnabled::Disabled)
+        );
+        assert!(
+            snapshot
+                .apps
+                .iter()
+                .any(|entry| entry.running == AppRunning::NotRunning
+                    && entry.enabled == AppEnabled::Enabled)
+        );
+
+        let empty = find_fixture(&menu_fixtures, "menu-bar-dropdown-apps-empty")
+            .expect("empty apps submenu fixture");
+        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown {
+            snapshot,
+            apps_submenu_open,
+            ..
+        }) = &empty.content
+        else {
+            panic!("expected Dropdown payload for empty submenu");
+        };
+        assert!(*apps_submenu_open);
+        assert_eq!(snapshot.apps, []);
     }
 }

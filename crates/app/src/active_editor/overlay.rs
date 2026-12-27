@@ -19,6 +19,10 @@ use objc2_app_kit::{
 };
 use objc2_application_services::AXUIElement;
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
+use slacker_ui::{
+    OverlayRect, UNDERLINE_CORNER_RADIUS, UNDERLINE_HEIGHT, UNDERLINE_RGBA, UnderlineSegment,
+    UnderlineSpanKind,
+};
 
 use crate::active_editor::engine::{DraftKind, SuggestionSnapshot, SuggestionSpan};
 use crate::active_editor::hit_test::{HitTestEvent, HitTestState, UnderlineHit, hit_test_segments};
@@ -27,26 +31,35 @@ use crate::ax::{
     SpanBoundsResult, SpanKind, resolve_span_bounds,
 };
 
-/// Thickness of rendered underline strokes in points.
-pub(crate) const UNDERLINE_HEIGHT: f64 = 2.0;
-/// Corner radius applied to underline bars so ends look smooth without extra chrome.
-const UNDERLINE_CORNER_RADIUS: f64 = 1.0;
 /// Window level sitting just beneath popups (`NSPopUpMenuWindowLevel`) while staying
 /// above normal and full-screen target windows.
 const OVERLAY_WINDOW_LEVEL: isize = NSPopUpMenuWindowLevel - 1;
-/// Subtle coral-red underline tint in sRGB.
-const UNDERLINE_RGBA: (f64, f64, f64, f64) = (0.90, 0.25, 0.22, 0.88);
 
-/// One rendered underline segment anchored in `AppKit` screen coordinates.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct UnderlineSegment {
-    /// Index into the active snapshot's `suggestions` slice (used for hit-testing in `slacker-1eo`).
-    pub(crate) span_index: usize,
-    /// Full clipped span rect in `AppKit` bottom-left screen coordinates.
-    pub(crate) screen_rect: Rect,
-    /// Underline bar rect in `AppKit` bottom-left screen coordinates, clamped inside `visible_frame`.
-    pub(crate) draw_rect: Rect,
-    pub(crate) kind: SpanKind,
+pub(crate) const fn to_overlay_rect(rect: Rect) -> OverlayRect {
+    OverlayRect::new(rect.x, rect.y, rect.width, rect.height)
+}
+
+pub(crate) const fn from_overlay_rect(rect: OverlayRect) -> Rect {
+    Rect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
+pub(crate) const fn to_underline_span_kind(kind: SpanKind) -> UnderlineSpanKind {
+    match kind {
+        SpanKind::Range => UnderlineSpanKind::Range,
+        SpanKind::Insertion => UnderlineSpanKind::Insertion,
+    }
+}
+
+pub(crate) const fn from_underline_span_kind(kind: UnderlineSpanKind) -> SpanKind {
+    match kind {
+        UnderlineSpanKind::Range => SpanKind::Range,
+        UnderlineSpanKind::Insertion => SpanKind::Insertion,
+    }
 }
 
 /// Pure state transition emitted by [`OverlayState`] for the `AppKit` panel.
@@ -272,9 +285,9 @@ pub(crate) fn build_underline_segments(
             if let Some(draw_rect) = compute_underline_rect(screen_rect, visible_frame) {
                 segments.push(UnderlineSegment {
                     span_index: span.span_index,
-                    screen_rect,
-                    draw_rect,
-                    kind: span.kind,
+                    screen_rect: to_overlay_rect(screen_rect),
+                    draw_rect: to_overlay_rect(draw_rect),
+                    kind: to_underline_span_kind(span.kind),
                 });
             }
         }
@@ -306,8 +319,10 @@ pub(crate) fn compute_overlay_frame(
     segments: &[UnderlineSegment],
 ) -> Option<Rect> {
     let mut iter = segments.iter();
-    let first = iter.next()?.draw_rect;
-    let bounds = iter.fold(first, |acc, seg| acc.union(seg.draw_rect));
+    let first = from_overlay_rect(iter.next()?.draw_rect);
+    let bounds = iter.fold(first, |acc, seg| {
+        acc.union(from_overlay_rect(seg.draw_rect))
+    });
     bounds.intersect(visible_frame)
 }
 
@@ -782,7 +797,7 @@ impl UnderlineOverlay {
             OverlayAction::Show { frame, segments } => {
                 let local_rects: Vec<NSRect> = segments
                     .iter()
-                    .map(|seg| to_panel_local_rect(seg.draw_rect, frame))
+                    .map(|seg| to_panel_local_rect(from_overlay_rect(seg.draw_rect), frame))
                     .collect();
                 let (stale_hover_event, on_hover) = {
                     let mut ctx = self.hit_ctx.borrow_mut();
@@ -904,9 +919,9 @@ mod tests {
 
         let segments = vec![UnderlineSegment {
             span_index: 0,
-            screen_rect: span,
-            draw_rect: draw,
-            kind: SpanKind::Range,
+            screen_rect: to_overlay_rect(span),
+            draw_rect: to_overlay_rect(draw),
+            kind: UnderlineSpanKind::Range,
         }];
         let frame = compute_overlay_frame(visible, &segments).expect("overlay frame");
         assert_eq!(frame, draw);

@@ -1,11 +1,6 @@
 //! macOS menu bar status item, opt-in menu, and Accessibility trust refresh.
 
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::BTreeSet, fmt, rc::Rc};
 
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class,
@@ -21,99 +16,14 @@ use objc2_app_kit::{
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
 
+pub(crate) use slacker_ui::AppState;
+use slacker_ui::{
+    AppInfo, AppMenuEntry, AppRunning, DEFAULT_ICON, MenuSnapshot, SnapshotInput, TrustStatus,
+    build_snapshot, effective_state,
+};
+
 use crate::pasteboard::{FlashStyle, StatusIconFlash};
 use crate::prefs::{AppEnabled, AppPrefs};
-
-/// High-level status shown as the first item in Slacker's menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppState {
-    Ready,
-    AccessibilityNeeded,
-    ClaudeNotConfigured,
-    Preparing,
-    HotkeyUnavailable,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "unused menu state kept for future status transitions"
-        )
-    )]
-    Waiting,
-}
-
-impl AppState {
-    /// Human-readable menu label for this state.
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Ready => "Ready",
-            Self::AccessibilityNeeded => "Accessibility permission needed",
-            Self::ClaudeNotConfigured => "Claude not configured",
-            Self::Preparing => "Preparing",
-            Self::HotkeyUnavailable => "Hotkey unavailable",
-            Self::Waiting => "Waiting",
-        }
-    }
-}
-
-/// Result of checking whether this process holds Accessibility permission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrustStatus {
-    Trusted,
-    Untrusted,
-}
-
-/// Whether an app shown in the Apps submenu is currently running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppRunning {
-    Running,
-    NotRunning,
-}
-
-/// Minimal identity information for an application.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AppInfo {
-    pub(crate) bundle_id: String,
-    pub(crate) name: String,
-}
-
-/// One row in the Apps submenu.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AppMenuEntry {
-    pub(crate) bundle_id: String,
-    pub(crate) title: String,
-    pub(crate) enabled: AppEnabled,
-    pub(crate) running: AppRunning,
-}
-
-/// Frontmost-app toggle item shown above the Apps submenu.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FrontmostToggle {
-    pub(crate) bundle_id: String,
-    pub(crate) title: String,
-    pub(crate) enabled: AppEnabled,
-}
-
-/// Pure representation of the menu contents at the moment it opens.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MenuSnapshot {
-    pub(crate) state_line: String,
-    pub(crate) last_failure_line: Option<String>,
-    pub(crate) frontmost_toggle: Option<FrontmostToggle>,
-    pub(crate) apps: Vec<AppMenuEntry>,
-}
-
-/// Inputs used to build a [`MenuSnapshot`].
-#[derive(Debug)]
-struct SnapshotInput<'a> {
-    requested_state: AppState,
-    trust: TrustStatus,
-    last_failure: Option<&'a str>,
-    frontmost: Option<&'a AppInfo>,
-    running_apps: &'a [AppInfo],
-    enabled_ids: &'a BTreeSet<String>,
-    own_bundle_id: Option<&'a str>,
-}
 
 /// Callback invoked when the user toggles an application's opt-in state.
 pub(crate) type ToggleCallback = Rc<dyn Fn(&str, AppEnabled)>;
@@ -148,133 +58,6 @@ impl fmt::Debug for MenuHooks {
             .field("has_on_open_editor", &self.on_open_editor.is_some())
             .field("has_on_open_settings", &self.on_open_settings.is_some())
             .finish()
-    }
-}
-
-/// Computes the displayed state after applying current Accessibility trust.
-pub(crate) const fn effective_state(requested: AppState, trust: TrustStatus) -> AppState {
-    match (requested, trust) {
-        (_, TrustStatus::Untrusted) => AppState::AccessibilityNeeded,
-        (AppState::AccessibilityNeeded, TrustStatus::Trusted) => AppState::Ready,
-        (state, TrustStatus::Trusted) => state,
-    }
-}
-
-/// Formats a decoupled last-failure label (e.g. from `FixError::label()` / `ClaudeError::label()`).
-pub(crate) fn format_last_failure(last_failure: Option<&str>) -> Option<String> {
-    let trimmed = last_failure?.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(format!("Last failure: {trimmed}"))
-    }
-}
-
-/// Builds the frontmost-app toggle entry, excluding Slacker itself and blank IDs.
-pub(crate) fn build_frontmost_toggle(
-    frontmost: Option<&AppInfo>,
-    enabled_ids: &BTreeSet<String>,
-    own_bundle_id: Option<&str>,
-) -> Option<FrontmostToggle> {
-    let app = frontmost?;
-    let bundle_id = app.bundle_id.trim();
-    if bundle_id.is_empty() || own_bundle_id.is_some_and(|own| own.trim() == bundle_id) {
-        return None;
-    }
-    let name = app.name.trim();
-    let display_name = if name.is_empty() { bundle_id } else { name };
-    let enabled = if enabled_ids.contains(bundle_id) {
-        AppEnabled::Enabled
-    } else {
-        AppEnabled::Disabled
-    };
-    Some(FrontmostToggle {
-        bundle_id: bundle_id.to_owned(),
-        title: format!("Enable for {display_name}"),
-        enabled,
-    })
-}
-
-/// Builds the Apps submenu entries: running apps first, then enabled non-running apps.
-pub(crate) fn build_app_menu_entries(
-    running_apps: &[AppInfo],
-    enabled_ids: &BTreeSet<String>,
-    own_bundle_id: Option<&str>,
-) -> Vec<AppMenuEntry> {
-    let own = own_bundle_id.map(str::trim).filter(|id| !id.is_empty());
-
-    let mut running_by_id: BTreeMap<&str, &str> = BTreeMap::new();
-    for app in running_apps {
-        let bundle_id = app.bundle_id.trim();
-        if bundle_id.is_empty() || own == Some(bundle_id) {
-            continue;
-        }
-        let name = app.name.trim();
-        let display_name = if name.is_empty() { bundle_id } else { name };
-        running_by_id
-            .entry(bundle_id)
-            .and_modify(|existing| {
-                if *existing == bundle_id && display_name != bundle_id {
-                    *existing = display_name;
-                }
-            })
-            .or_insert(display_name);
-    }
-
-    let mut running_entries: Vec<AppMenuEntry> = running_by_id
-        .iter()
-        .map(|(&bundle_id, &title)| AppMenuEntry {
-            bundle_id: bundle_id.to_owned(),
-            title: title.to_owned(),
-            enabled: if enabled_ids.contains(bundle_id) {
-                AppEnabled::Enabled
-            } else {
-                AppEnabled::Disabled
-            },
-            running: AppRunning::Running,
-        })
-        .collect();
-    running_entries.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.bundle_id.cmp(&b.bundle_id))
-    });
-
-    let mut offline_entries: Vec<AppMenuEntry> = enabled_ids
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && own != Some(*id) && !running_by_id.contains_key(id))
-        .map(|bundle_id| AppMenuEntry {
-            bundle_id: bundle_id.to_owned(),
-            title: bundle_id.to_owned(),
-            enabled: AppEnabled::Enabled,
-            running: AppRunning::NotRunning,
-        })
-        .collect();
-    offline_entries.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.bundle_id.cmp(&b.bundle_id))
-    });
-
-    running_entries.extend(offline_entries);
-    running_entries
-}
-
-fn build_snapshot(input: &SnapshotInput<'_>) -> MenuSnapshot {
-    let state = effective_state(input.requested_state, input.trust);
-    MenuSnapshot {
-        state_line: state.label().to_owned(),
-        last_failure_line: format_last_failure(input.last_failure),
-        frontmost_toggle: build_frontmost_toggle(
-            input.frontmost,
-            input.enabled_ids,
-            input.own_bundle_id,
-        ),
-        apps: build_app_menu_entries(input.running_apps, input.enabled_ids, input.own_bundle_id),
     }
 }
 
@@ -584,18 +367,18 @@ fn configure_status_button(mtm: MainThreadMarker, status_item: &NSStatusItem) {
     let Some(button) = status_item.button(mtm) else {
         return;
     };
-    let description = NSString::from_str("Slacker");
+    let description = NSString::from_str(DEFAULT_ICON.accessibility_description);
     button.setToolTip(Some(&description));
 
-    let symbol_name = NSString::from_str("text.badge.checkmark");
+    let symbol_name = NSString::from_str(DEFAULT_ICON.symbol_name);
     if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &symbol_name,
         Some(&description),
     ) {
-        image.setTemplate(true);
+        image.setTemplate(DEFAULT_ICON.is_template);
         button.setImage(Some(&image));
     } else {
-        button.setTitle(&NSString::from_str("S"));
+        button.setTitle(&NSString::from_str(DEFAULT_ICON.fallback_title));
     }
 }
 
@@ -794,171 +577,6 @@ fn running_app_infos() -> Vec<AppInfo> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
-    use super::{
-        AppEnabled, AppInfo, AppMenuEntry, AppRunning, AppState, SnapshotInput, TrustStatus,
-        build_app_menu_entries, build_frontmost_toggle, build_snapshot, effective_state,
-        format_last_failure,
-    };
-
-    fn enabled(ids: &[&str]) -> BTreeSet<String> {
-        ids.iter().map(|id| (*id).to_owned()).collect()
-    }
-
-    fn app(bundle_id: &str, name: &str) -> AppInfo {
-        AppInfo {
-            bundle_id: bundle_id.to_owned(),
-            name: name.to_owned(),
-        }
-    }
-
-    #[test]
-    fn app_state_labels_match_design() {
-        assert_eq!(AppState::Ready.label(), "Ready");
-        assert_eq!(
-            AppState::AccessibilityNeeded.label(),
-            "Accessibility permission needed"
-        );
-        assert_eq!(
-            AppState::ClaudeNotConfigured.label(),
-            "Claude not configured"
-        );
-        assert_eq!(AppState::Preparing.label(), "Preparing");
-        assert_eq!(AppState::HotkeyUnavailable.label(), "Hotkey unavailable");
-        assert_eq!(AppState::Waiting.label(), "Waiting");
-    }
-
-    #[test]
-    fn effective_state_tracks_accessibility_trust() {
-        assert_eq!(
-            effective_state(AppState::Ready, TrustStatus::Trusted),
-            AppState::Ready
-        );
-        assert_eq!(
-            effective_state(AppState::Ready, TrustStatus::Untrusted),
-            AppState::AccessibilityNeeded
-        );
-        assert_eq!(
-            effective_state(AppState::ClaudeNotConfigured, TrustStatus::Untrusted),
-            AppState::AccessibilityNeeded
-        );
-        assert_eq!(
-            effective_state(AppState::AccessibilityNeeded, TrustStatus::Trusted),
-            AppState::Ready
-        );
-        assert_eq!(
-            effective_state(AppState::Preparing, TrustStatus::Trusted),
-            AppState::Preparing
-        );
-        assert_eq!(
-            effective_state(AppState::HotkeyUnavailable, TrustStatus::Trusted),
-            AppState::HotkeyUnavailable
-        );
-        assert_eq!(
-            effective_state(AppState::Waiting, TrustStatus::Trusted),
-            AppState::Waiting
-        );
-    }
-
-    #[test]
-    fn format_last_failure_trims_and_ignores_blank() {
-        assert_eq!(format_last_failure(None), None);
-        assert_eq!(format_last_failure(Some("")), None);
-        assert_eq!(format_last_failure(Some("   ")), None);
-        assert_eq!(
-            format_last_failure(Some(" timed out ")),
-            Some(String::from("Last failure: timed out"))
-        );
-    }
-
-    #[test]
-    fn frontmost_toggle_excludes_own_bundle_and_reflects_enabled_state() {
-        let slack = app("com.tinyspeck.slackmacgap", "Slack");
-        let self_app = app("com.example.slacker", "Slacker");
-        let enabled_set = enabled(&["com.tinyspeck.slackmacgap"]);
-
-        let toggle =
-            build_frontmost_toggle(Some(&slack), &enabled_set, Some("com.example.slacker"))
-                .expect("Slack should produce a frontmost toggle");
-        assert_eq!(toggle.title, "Enable for Slack");
-        assert_eq!(toggle.bundle_id, "com.tinyspeck.slackmacgap");
-        assert_eq!(toggle.enabled, AppEnabled::Enabled);
-
-        assert_eq!(
-            build_frontmost_toggle(Some(&self_app), &enabled_set, Some("com.example.slacker")),
-            None
-        );
-        assert_eq!(
-            build_frontmost_toggle(None, &enabled_set, Some("com.example.slacker")),
-            None
-        );
-    }
-
-    #[test]
-    fn app_menu_entries_combine_running_and_enabled_non_running_apps() {
-        let running = vec![
-            app("com.tinyspeck.slackmacgap", "Slack"),
-            app("com.apple.Notes", "Notes"),
-            app("com.example.slacker", "Slacker"),
-            app("com.tinyspeck.slackmacgap", ""), // duplicate with empty name
-            app("   ", "Blank"),
-        ];
-        let enabled_set = enabled(&[
-            "com.tinyspeck.slackmacgap",
-            "com.apple.mail",
-            "com.example.slacker",
-        ]);
-
-        let entries = build_app_menu_entries(&running, &enabled_set, Some("com.example.slacker"));
-        assert_eq!(
-            entries,
-            vec![
-                AppMenuEntry {
-                    bundle_id: String::from("com.apple.Notes"),
-                    title: String::from("Notes"),
-                    enabled: AppEnabled::Disabled,
-                    running: AppRunning::Running,
-                },
-                AppMenuEntry {
-                    bundle_id: String::from("com.tinyspeck.slackmacgap"),
-                    title: String::from("Slack"),
-                    enabled: AppEnabled::Enabled,
-                    running: AppRunning::Running,
-                },
-                AppMenuEntry {
-                    bundle_id: String::from("com.apple.mail"),
-                    title: String::from("com.apple.mail"),
-                    enabled: AppEnabled::Enabled,
-                    running: AppRunning::NotRunning,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn snapshot_reflects_untrusted_state_and_failure_label() {
-        let running = vec![app("com.apple.TextEdit", "TextEdit")];
-        let enabled_set = enabled(&["com.apple.TextEdit"]);
-        let snapshot = build_snapshot(&SnapshotInput {
-            requested_state: AppState::ClaudeNotConfigured,
-            trust: TrustStatus::Untrusted,
-            last_failure: Some("helper failed"),
-            frontmost: Some(&running[0]),
-            running_apps: &running,
-            enabled_ids: &enabled_set,
-            own_bundle_id: Some("com.example.slacker"),
-        });
-
-        assert_eq!(snapshot.state_line, "Accessibility permission needed");
-        assert_eq!(
-            snapshot.last_failure_line.as_deref(),
-            Some("Last failure: helper failed")
-        );
-        assert!(snapshot.frontmost_toggle.is_some());
-        assert_eq!(snapshot.apps.len(), 1);
-    }
-
     #[test]
     fn menu_hooks_debug_tracks_editor_and_settings_callbacks() {
         let empty = super::MenuHooks::default();

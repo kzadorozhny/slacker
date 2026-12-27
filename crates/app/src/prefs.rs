@@ -5,25 +5,10 @@ use std::{collections::BTreeSet, fmt};
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSString, NSUserDefaults};
 
+pub(crate) use slacker_ui::AppEnabled;
+
 /// `NSUserDefaults` key storing the opted-in application bundle identifiers.
 pub(crate) const ENABLED_APPS_KEY: &str = "enabledBundleIds";
-
-/// Whether an application is opted in for Slacker checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppEnabled {
-    Enabled,
-    Disabled,
-}
-
-impl AppEnabled {
-    /// Returns the opposite opt-in state.
-    pub(crate) const fn toggled(self) -> Self {
-        match self {
-            Self::Enabled => Self::Disabled,
-            Self::Disabled => Self::Enabled,
-        }
-    }
-}
 
 /// Manages Slacker's opted-in application bundle IDs backed by `NSUserDefaults`.
 pub(crate) struct AppPrefs {

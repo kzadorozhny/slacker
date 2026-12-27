@@ -4,7 +4,9 @@
 //! an underline never steals target app focus and never requires Input Monitoring
 //! (ADR 0009). Explicitly provides no floating field button or badge geometry.
 
-use crate::active_editor::overlay::UnderlineSegment;
+use slacker_ui::UnderlineSegment;
+
+use crate::active_editor::overlay::{from_overlay_rect, from_underline_span_kind};
 use crate::ax::{Rect, SpanKind};
 
 /// Horizontal hit padding (in points) added around each underline span rect.
@@ -34,7 +36,7 @@ pub(crate) enum HitTestEvent {
 
 /// Returns the unpadded anchor rect covering both the underlined span and its bar.
 pub(crate) fn segment_anchor_rect(segment: &UnderlineSegment) -> Rect {
-    segment.screen_rect.union(segment.draw_rect)
+    from_overlay_rect(segment.screen_rect).union(from_overlay_rect(segment.draw_rect))
 }
 
 /// Expands a segment's anchor rect by hit slop padding and clips it to `visible_frame`.
@@ -104,7 +106,7 @@ pub(crate) fn hit_test_segments(
         field_id,
         span_index: segment.span_index,
         anchor_rect,
-        kind: segment.kind,
+        kind: from_underline_span_kind(segment.kind),
     })
 }
 
@@ -196,9 +198,9 @@ mod tests {
     fn segment(span_index: usize, screen_rect: Rect, draw_rect: Rect) -> UnderlineSegment {
         UnderlineSegment {
             span_index,
-            screen_rect,
-            draw_rect,
-            kind: SpanKind::Range,
+            screen_rect: crate::active_editor::overlay::to_overlay_rect(screen_rect),
+            draw_rect: crate::active_editor::overlay::to_overlay_rect(draw_rect),
+            kind: slacker_ui::UnderlineSpanKind::Range,
         }
     }
 

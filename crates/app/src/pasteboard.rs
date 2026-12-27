@@ -21,6 +21,9 @@ use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusItem};
 use objc2_foundation::{NSArray, NSData, NSString};
 
+pub(crate) use slacker_ui::FlashStyle;
+use slacker_ui::{DEFAULT_ICON, IconAppearance};
+
 /// Standard macOS UTI for UTF-8 plain text on the pasteboard.
 pub(crate) const UTF8_PLAIN_TEXT_TYPE: &str = "public.utf8-plain-text";
 
@@ -28,25 +31,8 @@ pub(crate) const UTF8_PLAIN_TEXT_TYPE: &str = "public.utf8-plain-text";
 #[cfg_attr(not(test), expect(dead_code, reason = "used by pasteboard unit tests"))]
 pub(crate) const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
 
-/// Default SF Symbol shown in Slacker's menu bar status item (matches `menu.rs`).
-pub(crate) const DEFAULT_SYMBOL_NAME: &str = "text.badge.checkmark";
-
-/// Default fallback button title when the SF Symbol cannot be loaded.
-pub(crate) const DEFAULT_FALLBACK_TITLE: &str = "S";
-
-/// Default accessibility description for Slacker's status-bar icon.
-pub(crate) const DEFAULT_ACCESSIBILITY_DESC: &str = "Slacker";
-
 /// Default duration for a temporary status-bar icon flash.
 pub(crate) const DEFAULT_FLASH_DURATION: Duration = Duration::from_millis(1200);
-
-/// Default template appearance of Slacker's status-bar button.
-pub(crate) const DEFAULT_ICON: IconAppearance = IconAppearance {
-    symbol_name: DEFAULT_SYMBOL_NAME,
-    fallback_title: DEFAULT_FALLBACK_TITLE,
-    accessibility_description: DEFAULT_ACCESSIBILITY_DESC,
-    is_template: true,
-};
 
 static NEXT_FLASH_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -335,53 +321,6 @@ pub(crate) fn write_items(pasteboard: &NSPasteboard, items: &[PasteboardItemSnap
     let _change_count = pasteboard.clearContents();
     let array = NSArray::from_retained_slice(&objects);
     pasteboard.writeObjects(&array)
-}
-
-/// Visual representation applied to the menu bar status item button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IconAppearance {
-    pub(crate) symbol_name: &'static str,
-    pub(crate) fallback_title: &'static str,
-    pub(crate) accessibility_description: &'static str,
-    pub(crate) is_template: bool,
-}
-
-/// Visual style for a temporary status-bar icon flash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FlashStyle {
-    /// Confirms text was copied to the pasteboard.
-    Copied,
-    /// Signals a fallback or review panel item is ready.
-    Fallback,
-    /// Signals an edit was skipped or encountered an error.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by flash unit tests"))]
-    Warning,
-}
-
-impl FlashStyle {
-    /// Returns the template icon appearance used while this flash is active.
-    pub(crate) const fn appearance(self) -> IconAppearance {
-        match self {
-            Self::Copied => IconAppearance {
-                symbol_name: "doc.on.clipboard.fill",
-                fallback_title: "C",
-                accessibility_description: "Slacker — copied to clipboard",
-                is_template: true,
-            },
-            Self::Fallback => IconAppearance {
-                symbol_name: "text.bubble.fill",
-                fallback_title: "!",
-                accessibility_description: "Slacker — review available",
-                is_template: true,
-            },
-            Self::Warning => IconAppearance {
-                symbol_name: "exclamationmark.triangle",
-                fallback_title: "!",
-                accessibility_description: "Slacker — attention needed",
-                is_template: true,
-            },
-        }
-    }
 }
 
 /// Current state of the pure [`FlashStateMachine`].
