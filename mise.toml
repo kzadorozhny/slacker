@@ -57,8 +57,8 @@ run = "cargo run -p slacker-build -- run ${usage_release:+--release}"
 description = "Stream Slacker logs from the unified macOS log"
 run = "cargo run -p slacker-build -- logs"
 
-[tasks.bd-sync]
-description = "Push Beads issues to GitHub Issues (one-way)"
+[tasks.beads-to-github]
+description = "Push Beads issues to GitHub Issues"
 usage = '''
 flag "--dry-run" help="Preview without making changes"
 '''
