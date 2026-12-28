@@ -2,7 +2,7 @@
 
 - **Date:** 2026-10-31
 - **Amended by:** [0007](0007-tokio-async-gateway.md): execution model (Tokio async instead of blocking worker thread and dispatch semaphore); [0008](0008-model-backend-abstraction.md): optional on-device Apple Intelligence backend alongside the gateway
-- **Related:** [design.md](../design.md)
+- **Related:** [0012](0012-three-state-ai-backend-selection.md), [design.md](../design.md)
 
 ## Context
 

@@ -3,7 +3,7 @@
 - **Date:** 2026-12-26
 - **Amends:** [0003](0003-nsurlsession-gateway.md): execution model (Tokio async instead of blocking worker thread and dispatch semaphore)
 - **Required by:** [0008](0008-model-backend-abstraction.md)
-- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [design.md](../design.md)
+- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0012](0012-three-state-ai-backend-selection.md), [design.md](../design.md)
 
 ## Context
 
