@@ -10,12 +10,15 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
-use slacker_ui::{FallbackReason, FixPanelContent, SuggestionContent};
+use slacker_ui::{
+    FallbackReason, FixPanelContent, FixPanelPayload, SuggestionBadge, SuggestionContent,
+    SuggestionVariantsContent,
+};
 use tokio::{runtime::Builder as RuntimeBuilder, sync::oneshot};
 
 use crate::{
@@ -27,6 +30,7 @@ use crate::{
         hit_test::UnderlineHit,
         observer::ActiveEditorObserver,
         overlay::{OverlayWindowInfo, UnderlineOverlay},
+        soft_ignore::SoftIgnoreTracker,
         writeback::{
             WritebackRequest, WritebackResult, apply_utf16_replacement, execute_writeback,
             large_rewrite_fallback, read_live_draft_state, stale_text_fallback,
@@ -39,12 +43,20 @@ use crate::{
     backend::{BackendKind, FixBackend, FixError},
     menu::{AppState, StatusMenu},
     pasteboard::FlashStyle,
-    prefs::AppEnabled,
-    windows::{FixPanel, PanelRect, PopupTarget},
+    prefs::{AppEnabled, AppPrefs, FixPanelTriggerMode},
+    windows::{
+        DismissCause, EditorAppearance, FixPanel, FixPanelTriggerState, PanelRect, PopupTarget,
+        TriggerAction, detect_editor_appearance,
+    },
 };
 
 /// Idle poll interval used only while an opted-in app is frontmost without an attached field.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Short grace period before auto-dismissing the panel in `Hover` mode so users
+/// can move diagonally across the gap from an underline onto the panel.
+const HOVER_DISMISS_GRACE: Duration = Duration::from_millis(150);
+/// Minimum differing word threshold for classifying a span as a sentence/selection rewrite.
+const MIN_REWRITE_WORDS: usize = 3;
 /// Fallback screen anchor when a field's visible frame cannot be resolved.
 const DEFAULT_ANCHOR: PanelRect = PanelRect::new(510.0, 420.0, 420.0, 40.0);
 
@@ -132,8 +144,137 @@ pub(crate) fn build_suggestion_content(
     }
 }
 
+/// Returns `true` when `span` represents a multi-word full-sentence or selection rewrite.
+pub(crate) fn is_sentence_or_selection_rewrite(span: &SuggestionSpan) -> bool {
+    let orig_words = span.original.split_whitespace().count();
+    let repl_words = span.replacement.split_whitespace().count();
+    orig_words >= MIN_REWRITE_WORDS || repl_words >= MIN_REWRITE_WORDS
+}
+
+/// Builds a [`FixPanelPayload`] for an active-editor span, honoring the 3-state AI
+/// backend selection from ADR 0012.
+///
+/// When `ai_backend` is `Some(_)`, full-sentence / selection rewrites or multi-variant
+/// AI rewrites emit `SuggestionVariantsContent` tagged with [`SuggestionBadge::AiRewrite`].
+/// When `ai_backend` is `None`, AI rewrite badges are never emitted.
+pub(crate) fn build_panel_payload_for_span(
+    span_index: usize,
+    span: &SuggestionSpan,
+    ai_backend: Option<BackendKind>,
+    extra_ai_variants: &[String],
+) -> FixPanelPayload {
+    let primary = build_suggestion_content(span_index, span);
+    if let Some(backend) = ai_backend
+        && (!extra_ai_variants.is_empty() || is_sentence_or_selection_rewrite(span))
+    {
+        let mut variants = Vec::with_capacity(1 + extra_ai_variants.len());
+        let mut first = primary;
+        first.explanation = String::from("Suggested rewrite.");
+        first.detail = Some(format!("Via {}", backend.label()));
+        variants.push(first);
+        for alt in extra_ai_variants {
+            let trimmed = alt.trim();
+            if trimmed.is_empty() || variants.iter().any(|v| v.replacement == trimmed) {
+                continue;
+            }
+            variants.push(SuggestionContent {
+                paragraph_index: span.paragraph_index,
+                span_index,
+                start_utf16: span.start_utf16,
+                end_utf16: span.end_utf16,
+                original: span.original.clone(),
+                replacement: trimmed.to_owned(),
+                explanation: String::from("Alternative rewrite."),
+                detail: Some(format!("Via {}", backend.label())),
+            });
+        }
+        return FixPanelPayload::SuggestionVariants(SuggestionVariantsContent {
+            badge: SuggestionBadge::AiRewrite,
+            initial_index: 0,
+            variants,
+        });
+    }
+    FixPanelPayload::Suggestion(primary)
+}
+
+/// Builds a full-sentence or selection AI rewrite payload when an AI backend is enabled.
+///
+/// Returns `None` when `ai_backend` is `None` or `candidates` contains no usable rewrite.
+pub(crate) fn build_ai_rewrite_payload(
+    paragraph_index: usize,
+    start_utf16: usize,
+    end_utf16: usize,
+    original: &str,
+    candidates: &[String],
+    ai_backend: Option<BackendKind>,
+) -> Option<FixPanelPayload> {
+    let backend = ai_backend?;
+    let mut variants = Vec::new();
+    for candidate in candidates {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty()
+            || trimmed == original
+            || variants
+                .iter()
+                .any(|v: &SuggestionContent| v.replacement == trimmed)
+        {
+            continue;
+        }
+        let explanation = if variants.is_empty() {
+            String::from("Suggested rewrite.")
+        } else {
+            String::from("Alternative rewrite.")
+        };
+        variants.push(SuggestionContent {
+            paragraph_index,
+            span_index: 0,
+            start_utf16,
+            end_utf16,
+            original: original.to_owned(),
+            replacement: trimmed.to_owned(),
+            explanation,
+            detail: Some(format!("Via {}", backend.label())),
+        });
+    }
+    if variants.is_empty() {
+        return None;
+    }
+    Some(FixPanelPayload::SuggestionVariants(
+        SuggestionVariantsContent {
+            badge: SuggestionBadge::AiRewrite,
+            initial_index: 0,
+            variants,
+        },
+    ))
+}
+
+/// Filters soft-ignored suggestions out of a snapshot without altering `checked_text`.
+pub(crate) fn filter_soft_ignored_snapshot(
+    mut snapshot: SuggestionSnapshot,
+    soft_ignores: &SoftIgnoreTracker,
+    now: Instant,
+) -> SuggestionSnapshot {
+    snapshot.suggestions = soft_ignores.filter_suggestions(snapshot.suggestions, now);
+    snapshot
+}
+
+/// Removes an ignored span from the active snapshot and returns whether anything changed.
+pub(crate) fn remove_ignored_span(
+    snapshot: &mut SuggestionSnapshot,
+    suggestion: &SuggestionContent,
+) -> bool {
+    let before = snapshot.suggestions.len();
+    snapshot.suggestions.retain(|span| {
+        !(span.start_utf16 == suggestion.start_utf16
+            && span.end_utf16 == suggestion.end_utf16
+            && span.original == suggestion.original)
+    });
+    snapshot.suggestions.len() != before
+}
+
 /// Coordinates active-editor observation, background Tokio checking, underlines,
-/// suggestion/fallback popups, status menu updates, and write-back on the main thread.
+/// suggestion/fallback popups, soft-ignore backoff, trigger modes, status menu updates,
+/// and write-back on the main thread.
 pub(crate) struct ActiveEditorCoordinator {
     id: u64,
     mtm: MainThreadMarker,
@@ -146,6 +287,10 @@ pub(crate) struct ActiveEditorCoordinator {
     attached_field_id: Cell<Option<u64>>,
     pending_reposition: Cell<bool>,
     idle_poll_scheduled: Cell<bool>,
+    trigger_state: RefCell<FixPanelTriggerState>,
+    hover_dismiss_gen: Cell<u64>,
+    soft_ignores: RefCell<SoftIgnoreTracker>,
+    ai_backend: Cell<Option<BackendKind>>,
     shutdown_tx: RefCell<Option<oneshot::Sender<()>>>,
     runtime_thread: RefCell<Option<std::thread::JoinHandle<()>>>,
 }
@@ -156,6 +301,8 @@ impl std::fmt::Debug for ActiveEditorCoordinator {
             .field("id", &self.id)
             .field("has_snapshot", &self.active_snapshot.borrow().is_some())
             .field("attached_field_id", &self.attached_field_id.get())
+            .field("trigger_mode", &self.trigger_state.borrow().mode())
+            .field("ai_backend", &self.ai_backend.get())
             .finish_non_exhaustive()
     }
 }
@@ -168,8 +315,12 @@ impl ActiveEditorCoordinator {
         status_menu: Rc<StatusMenu>,
         fix_panel: Rc<FixPanel>,
     ) -> Result<Rc<Self>, std::io::Error> {
+        let prefs = AppPrefs::standard();
+        let ai_backend = prefs.ai_backend();
+        let trigger_mode = prefs.fix_panel_trigger_mode();
+
         let runtime = RuntimeBuilder::new_current_thread().enable_all().build()?;
-        let checker: Arc<dyn TextChecker> = Arc::new(FixBackend::activate(BackendKind::Claude));
+        let checker = activate_checker(ai_backend);
         let (engine, mut event_rx) =
             ActiveEditorEngine::new(checker, DEFAULT_DEBOUNCE, runtime.handle());
 
@@ -197,6 +348,7 @@ impl ActiveEditorCoordinator {
             menu_for_opt_in.is_app_enabled(bundle_id)
         });
         let overlay = UnderlineOverlay::new(mtm);
+        overlay.set_trigger_mode(trigger_mode);
 
         let coord = Rc::new(Self {
             id,
@@ -210,6 +362,10 @@ impl ActiveEditorCoordinator {
             attached_field_id: Cell::new(None),
             pending_reposition: Cell::new(false),
             idle_poll_scheduled: Cell::new(false),
+            trigger_state: RefCell::new(FixPanelTriggerState::new(trigger_mode)),
+            hover_dismiss_gen: Cell::new(0),
+            soft_ignores: RefCell::new(SoftIgnoreTracker::new()),
+            ai_backend: Cell::new(ai_backend),
             shutdown_tx: RefCell::new(Some(shutdown_tx)),
             runtime_thread: RefCell::new(Some(runtime_thread)),
         });
@@ -223,58 +379,167 @@ impl ActiveEditorCoordinator {
         Ok(coord)
     }
 
+    /// Switches the active AI backend (`None`, `Claude`, or `AppleIntelligence`) per ADR 0012.
+    #[expect(dead_code, reason = "wired into Settings backend selector")]
+    pub(crate) fn set_ai_backend(&self, backend: Option<BackendKind>) {
+        if self.ai_backend.replace(backend) == backend {
+            return;
+        }
+        let checker = activate_checker(backend);
+        if backend.is_none() {
+            self.overlay.borrow_mut().clear();
+            self.fix_panel.hide();
+            self.active_snapshot.borrow_mut().take();
+            let _ = self
+                .trigger_state
+                .borrow_mut()
+                .on_dismiss(DismissCause::CloseButton);
+            self.cancel_hover_dismiss();
+        }
+        self.observer.borrow().set_checker(checker);
+    }
+
+    /// Updates the active fix-panel trigger/dismissal mode (`Hover` or `RightClick`).
+    #[expect(dead_code, reason = "wired into Settings trigger mode picker")]
+    pub(crate) fn set_trigger_mode(&self, mode: FixPanelTriggerMode) {
+        self.overlay.borrow().set_trigger_mode(mode);
+        let action = self.trigger_state.borrow_mut().set_mode(mode);
+        self.apply_trigger_action(action);
+    }
+
+    /// Displays a full-sentence or selection AI rewrite in the fix panel when an AI
+    /// backend is enabled per ADR 0012.
+    #[expect(dead_code, reason = "wired into selection rewrite hotkey/menu trigger")]
+    pub(crate) fn show_selection_ai_rewrite(
+        &self,
+        anchor: PanelRect,
+        start_utf16: usize,
+        end_utf16: usize,
+        original: &str,
+        candidates: &[String],
+    ) {
+        let Some(payload) = build_ai_rewrite_payload(
+            0,
+            start_utf16,
+            end_utf16,
+            original,
+            candidates,
+            self.ai_backend.get(),
+        ) else {
+            return;
+        };
+        let Some((app, field_id, field)) = self.observer.borrow().focused_field() else {
+            return;
+        };
+        let appearance = detect_editor_appearance(Some(&field), Some(&app.bundle_id), start_utf16);
+        let checked_text = match read_live_draft_state(&field) {
+            crate::active_editor::writeback::LiveDraftState::Plain(paragraphs) => {
+                paragraphs_to_text(&paragraphs)
+            }
+            crate::active_editor::writeback::LiveDraftState::Rich(text) => text,
+            crate::active_editor::writeback::LiveDraftState::Unreadable => return,
+        };
+        *self.last_anchor.borrow_mut() = Some(anchor);
+        let _ = self.trigger_state.borrow_mut().on_show_fallback();
+        self.fix_panel.show_payload_for_target(
+            anchor,
+            payload,
+            PopupTarget {
+                field_id,
+                checked_text,
+            },
+            appearance,
+        );
+    }
+
     fn install_callbacks(self: &Rc<Self>) {
+        self.install_observer_callbacks();
+        self.install_overlay_callbacks();
+        self.install_panel_callbacks();
+    }
+
+    fn install_observer_callbacks(self: &Rc<Self>) {
         // Observer callbacks never re-borrow `self.observer` because `poll_frontmost()`
         // invokes them synchronously while holding a mutable borrow.
         let weak_text = Rc::downgrade(self);
         let weak_geom = Rc::downgrade(self);
         let weak_clear = Rc::downgrade(self);
         let weak_workspace = Rc::downgrade(self);
-        {
-            let mut observer = self.observer.borrow_mut();
-            observer.on_text_changed(move |field_id, live_text| {
-                if let Some(coord) = weak_text.upgrade() {
-                    coord.handle_text_changed(field_id, live_text);
-                }
-            });
-            observer.on_geometry_changed(move |_field_id| {
-                if let Some(coord) = weak_geom.upgrade() {
-                    coord.pending_reposition.set(true);
-                }
-            });
-            observer.on_focus_cleared(move || {
-                if let Some(coord) = weak_clear.upgrade() {
-                    coord.handle_focus_cleared();
-                }
-            });
-            observer.install_workspace_observer(move || {
-                if let Some(coord) = weak_workspace.upgrade() {
-                    coord.poll_and_attach();
-                }
-            });
-        }
+        let mut observer = self.observer.borrow_mut();
+        observer.on_text_changed(move |field_id, live_text| {
+            if let Some(coord) = weak_text.upgrade() {
+                coord.handle_text_changed(field_id, live_text);
+            }
+        });
+        observer.on_geometry_changed(move |_field_id| {
+            if let Some(coord) = weak_geom.upgrade() {
+                coord.pending_reposition.set(true);
+            }
+        });
+        observer.on_focus_cleared(move || {
+            if let Some(coord) = weak_clear.upgrade() {
+                coord.handle_focus_cleared();
+            }
+        });
+        observer.install_workspace_observer(move || {
+            if let Some(coord) = weak_workspace.upgrade() {
+                coord.poll_and_attach();
+            }
+        });
+    }
 
+    fn install_overlay_callbacks(self: &Rc<Self>) {
         let weak_hover = Rc::downgrade(self);
         let weak_click = Rc::downgrade(self);
-        {
-            let overlay = self.overlay.borrow();
-            overlay.on_hover(move |hit| {
-                if let Some(hit) = hit
-                    && let Some(coord) = weak_hover.upgrade()
-                {
+        let weak_right_click = Rc::downgrade(self);
+        let overlay = self.overlay.borrow();
+        overlay.on_hover(move |hit| {
+            if let Some(coord) = weak_hover.upgrade() {
+                let span = hit.as_ref().map(|h| (h.field_id, h.span_index));
+                let action = coord.trigger_state.borrow_mut().on_hover_highlight(span);
+                if let (TriggerAction::ShowSuggestion { .. }, Some(hit)) = (action, hit) {
+                    coord.cancel_hover_dismiss();
+                    coord.show_suggestion_popup(&hit);
+                } else {
+                    coord.apply_trigger_action(action);
+                }
+            }
+        });
+        overlay.on_click(move |hit| {
+            if let Some(coord) = weak_click.upgrade() {
+                let action = coord
+                    .trigger_state
+                    .borrow_mut()
+                    .on_left_click_highlight((hit.field_id, hit.span_index));
+                if matches!(action, TriggerAction::ShowSuggestion { .. }) {
+                    coord.cancel_hover_dismiss();
                     coord.show_suggestion_popup(&hit);
                 }
-            });
-            overlay.on_click(move |hit| {
-                if let Some(coord) = weak_click.upgrade() {
+            }
+        });
+        overlay.on_right_click(move |hit| {
+            if let Some(coord) = weak_right_click.upgrade() {
+                let action = coord
+                    .trigger_state
+                    .borrow_mut()
+                    .on_right_click_highlight((hit.field_id, hit.span_index));
+                if matches!(action, TriggerAction::ShowSuggestion { .. }) {
+                    coord.cancel_hover_dismiss();
                     coord.show_suggestion_popup(&hit);
                 }
-            });
-        }
+            }
+        });
+    }
 
+    fn install_panel_callbacks(self: &Rc<Self>) {
         let weak_apply = Rc::downgrade(self);
         self.fix_panel.on_apply(move |suggestion| {
             if let Some(coord) = weak_apply.upgrade() {
+                coord.cancel_hover_dismiss();
+                let _ = coord
+                    .trigger_state
+                    .borrow_mut()
+                    .on_dismiss(DismissCause::Apply);
                 coord.handle_apply(suggestion);
             }
         });
@@ -283,7 +548,47 @@ impl ActiveEditorCoordinator {
         self.fix_panel.on_copy(move |_copied_text| {
             // `FixPanel` writes via `pasteboard::copy_text` before invoking this hook.
             if let Some(coord) = weak_copy.upgrade() {
+                coord.cancel_hover_dismiss();
+                let _ = coord
+                    .trigger_state
+                    .borrow_mut()
+                    .on_dismiss(DismissCause::Copy);
                 coord.status_menu.flash(FlashStyle::Copied);
+            }
+        });
+
+        let weak_dismiss = Rc::downgrade(self);
+        self.fix_panel.on_dismiss(move || {
+            // Closing via `[×]`, Escape, or outside click never records soft-ignore.
+            if let Some(coord) = weak_dismiss.upgrade() {
+                coord.cancel_hover_dismiss();
+                let _ = coord
+                    .trigger_state
+                    .borrow_mut()
+                    .on_dismiss(DismissCause::CloseButton);
+            }
+        });
+
+        let weak_ignore = Rc::downgrade(self);
+        self.fix_panel.on_ignore(move |suggestion| {
+            if let Some(coord) = weak_ignore.upgrade() {
+                coord.cancel_hover_dismiss();
+                let _ = coord
+                    .trigger_state
+                    .borrow_mut()
+                    .on_dismiss(DismissCause::Ignore);
+                coord.handle_ignore(suggestion);
+            }
+        });
+
+        let weak_panel_hover = Rc::downgrade(self);
+        self.fix_panel.on_panel_hover(move |presence| {
+            if let Some(coord) = weak_panel_hover.upgrade() {
+                let action = coord
+                    .trigger_state
+                    .borrow_mut()
+                    .on_pointer_in_panel(presence);
+                coord.apply_trigger_action(action);
             }
         });
     }
@@ -444,12 +749,20 @@ impl ActiveEditorCoordinator {
             CoordinatorAction::ApplyUnderlines { snapshot } => {
                 self.status_menu.set_last_failure(None);
                 self.status_menu.set_state(AppState::Ready);
-                if let Some((app, _, field)) = focused {
+                let filtered = filter_soft_ignored_snapshot(
+                    snapshot,
+                    &self.soft_ignores.borrow(),
+                    Instant::now(),
+                );
+                if filtered.suggestions.is_empty() {
+                    self.overlay.borrow_mut().clear();
+                    *self.active_snapshot.borrow_mut() = Some(filtered);
+                } else if let Some((app, _, field)) = focused {
                     let strategy = strategy_for_instance(&app);
                     self.overlay
                         .borrow_mut()
-                        .apply_suggestions(&field, &snapshot, strategy);
-                    *self.active_snapshot.borrow_mut() = Some(snapshot);
+                        .apply_suggestions(&field, &filtered, strategy);
+                    *self.active_snapshot.borrow_mut() = Some(filtered);
                 }
             }
             CoordinatorAction::ShowLargeRewrite { snapshot, content } => {
@@ -460,9 +773,18 @@ impl ActiveEditorCoordinator {
                     .as_ref()
                     .and_then(|(_, _, field)| visible_frame_appkit(field, self.mtm))
                     .map_or_else(|| self.fallback_anchor(), panel_rect_from_ns);
+                let appearance =
+                    focused
+                        .as_ref()
+                        .map_or(EditorAppearance::System, |(app, _, field)| {
+                            detect_editor_appearance(Some(field), Some(&app.bundle_id), 0)
+                        });
                 *self.last_anchor.borrow_mut() = Some(anchor);
                 *self.active_snapshot.borrow_mut() = Some(snapshot);
-                self.fix_panel.show(anchor, content);
+                self.cancel_hover_dismiss();
+                let _ = self.trigger_state.borrow_mut().on_show_fallback();
+                self.fix_panel
+                    .show_with_appearance(anchor, content, appearance);
                 self.status_menu.flash(FlashStyle::Fallback);
             }
             CoordinatorAction::IgnoreStale => {}
@@ -470,7 +792,7 @@ impl ActiveEditorCoordinator {
     }
 
     fn show_suggestion_popup(&self, hit: &UnderlineHit) {
-        let (suggestion, checked_text) = {
+        let (payload, checked_text, start_utf16) = {
             let overlay = self.overlay.borrow();
             let Some(span) = overlay.active_suggestion_for(hit.span_index) else {
                 return;
@@ -478,18 +800,89 @@ impl ActiveEditorCoordinator {
             let Some(checked_text) = overlay.active_checked_text().map(str::to_owned) else {
                 return;
             };
-            (build_suggestion_content(hit.span_index, span), checked_text)
+            let payload =
+                build_panel_payload_for_span(hit.span_index, span, self.ai_backend.get(), &[]);
+            (payload, checked_text, span.start_utf16)
         };
+        let appearance = self.observer.borrow().focused_field().map_or(
+            EditorAppearance::System,
+            |(app, _, field)| {
+                detect_editor_appearance(Some(&field), Some(&app.bundle_id), start_utf16)
+            },
+        );
         let anchor = panel_rect(hit.anchor_rect);
         *self.last_anchor.borrow_mut() = Some(anchor);
-        self.fix_panel.show_suggestion_for_target(
+        self.fix_panel.show_payload_for_target(
             anchor,
-            suggestion,
+            payload,
             PopupTarget {
                 field_id: hit.field_id,
                 checked_text,
             },
+            appearance,
         );
+    }
+
+    fn handle_ignore(&self, suggestion: &SuggestionContent) {
+        let _cooldown = self
+            .soft_ignores
+            .borrow_mut()
+            .record_ignore(suggestion, Instant::now());
+        let updated = {
+            let mut active = self.active_snapshot.borrow_mut();
+            let Some(snapshot) = active.as_mut() else {
+                return;
+            };
+            if !remove_ignored_span(snapshot, suggestion) {
+                return;
+            }
+            snapshot.clone()
+        };
+        if updated.suggestions.is_empty() {
+            self.overlay.borrow_mut().clear();
+        } else if let Some((app, _, field)) = self.observer.borrow().focused_field() {
+            let strategy = strategy_for_instance(&app);
+            self.overlay
+                .borrow_mut()
+                .apply_suggestions(&field, &updated, strategy);
+        }
+    }
+
+    fn apply_trigger_action(&self, action: TriggerAction) {
+        match action {
+            TriggerAction::None | TriggerAction::ShowSuggestion { .. } => {}
+            TriggerAction::CancelHoverDismiss => self.cancel_hover_dismiss(),
+            TriggerAction::ScheduleHoverDismiss => self.schedule_hover_dismiss(),
+            TriggerAction::Dismiss => {
+                self.cancel_hover_dismiss();
+                self.fix_panel.hide();
+            }
+        }
+    }
+
+    fn cancel_hover_dismiss(&self) {
+        self.hover_dismiss_gen
+            .set(self.hover_dismiss_gen.get().wrapping_add(1));
+    }
+
+    fn schedule_hover_dismiss(&self) {
+        let generation = self.hover_dismiss_gen.get().wrapping_add(1);
+        self.hover_dismiss_gen.set(generation);
+        let Ok(when) = DispatchTime::try_from(HOVER_DISMISS_GRACE) else {
+            return;
+        };
+        let id = self.id;
+        let _ = DispatchQueue::main().after(when, move || {
+            with_coordinator(id, |coord| {
+                if coord.hover_dismiss_gen.get() != generation {
+                    return;
+                }
+                let action = coord.trigger_state.borrow_mut().on_hover_dismiss_timeout();
+                if action == TriggerAction::Dismiss {
+                    coord.fix_panel.hide();
+                }
+            });
+        });
     }
 
     fn handle_apply(self: &Rc<Self>, suggestion: &SuggestionContent) {
@@ -543,8 +936,18 @@ impl ActiveEditorCoordinator {
     }
 
     fn show_fallback(&self, anchor: PanelRect, content: FixPanelContent) {
+        let appearance = self
+            .observer
+            .borrow()
+            .focused_field()
+            .map_or(EditorAppearance::System, |(app, _, field)| {
+                detect_editor_appearance(Some(&field), Some(&app.bundle_id), 0)
+            });
         *self.last_anchor.borrow_mut() = Some(anchor);
-        self.fix_panel.show(anchor, content);
+        self.cancel_hover_dismiss();
+        let _ = self.trigger_state.borrow_mut().on_show_fallback();
+        self.fix_panel
+            .show_with_appearance(anchor, content, appearance);
         self.status_menu.flash(FlashStyle::Fallback);
     }
 
@@ -579,6 +982,12 @@ impl Drop for ActiveEditorCoordinator {
         });
         self.shutdown();
     }
+}
+
+fn activate_checker(backend: Option<BackendKind>) -> Option<Arc<dyn TextChecker>> {
+    let kind = backend?;
+    let checker: Arc<dyn TextChecker> = Arc::new(FixBackend::activate(kind));
+    Some(checker)
 }
 
 fn strategy_for_instance(app: &AppInstance) -> BoundsStrategy {
@@ -805,6 +1214,131 @@ mod tests {
         assert_eq!(
             content.explanation, "Replace \"teh\" with \"the\".",
             "default explanation populated"
+        );
+    }
+
+    #[test]
+    fn wires_ai_rewrite_payloads_based_on_three_state_backend_and_variants() {
+        let typo = SuggestionSpan {
+            paragraph_index: 0,
+            start_utf16: 0,
+            end_utf16: 3,
+            original: String::from("teh"),
+            replacement: String::from("the"),
+        };
+        let sentence = SuggestionSpan {
+            paragraph_index: 0,
+            start_utf16: 0,
+            end_utf16: 24,
+            original: String::from("this sentence are broken"),
+            replacement: String::from("this sentence is fixed"),
+        };
+
+        // Disabled AI backend never emits AI Rewrite payloads.
+        assert!(
+            matches!(
+                build_panel_payload_for_span(0, &sentence, None, &[]),
+                FixPanelPayload::Suggestion(_)
+            ),
+            "disabled backend must emit plain Suggestion"
+        );
+        assert_eq!(
+            build_ai_rewrite_payload(
+                0,
+                0,
+                24,
+                "this sentence are broken",
+                &[String::from("this sentence is fixed")],
+                None
+            ),
+            None,
+            "disabled backend suppresses selection AI rewrites"
+        );
+
+        // Enabled AI backend keeps localized typos as plain Suggestion,
+        // and promotes multi-word / sentence rewrites to AiRewrite badge.
+        assert!(
+            matches!(
+                build_panel_payload_for_span(0, &typo, Some(BackendKind::Claude), &[]),
+                FixPanelPayload::Suggestion(_)
+            ),
+            "single-word typo stays plain Suggestion"
+        );
+        match build_panel_payload_for_span(0, &sentence, Some(BackendKind::Claude), &[]) {
+            FixPanelPayload::SuggestionVariants(group) => {
+                assert_eq!(group.badge, SuggestionBadge::AiRewrite);
+                assert_eq!(group.variants.len(), 1);
+                assert!(!FixPanelPayload::SuggestionVariants(group).has_multiple_variants());
+            }
+            other => panic!("expected single-variant AiRewrite, got {other:?}"),
+        }
+
+        // Multiple unique rewrite variants expose `<` / `>` cycling.
+        let alts = vec![
+            String::from("this sentence is corrected"),
+            String::from("this sentence is fixed"), // duplicate dropped
+            String::from("   "),                    // blank dropped
+        ];
+        match build_panel_payload_for_span(
+            0,
+            &sentence,
+            Some(BackendKind::AppleIntelligence),
+            &alts,
+        ) {
+            FixPanelPayload::SuggestionVariants(group) => {
+                assert_eq!(group.badge, SuggestionBadge::AiRewrite);
+                assert_eq!(group.variants.len(), 2);
+                assert_eq!(group.variants[0].replacement, "this sentence is fixed");
+                assert_eq!(group.variants[1].replacement, "this sentence is corrected");
+                assert!(FixPanelPayload::SuggestionVariants(group).has_multiple_variants());
+            }
+            other => panic!("expected multi-variant AiRewrite, got {other:?}"),
+        }
+
+        // Selection AI rewrite helper drops unchanged and blank candidates.
+        let sel = build_ai_rewrite_payload(
+            0,
+            0,
+            10,
+            "old phrase",
+            &[
+                String::from("old phrase"),
+                String::from("better phrase"),
+                String::from("cleaner phrase"),
+            ],
+            Some(BackendKind::Claude),
+        )
+        .expect("selection rewrite payload");
+        match sel {
+            FixPanelPayload::SuggestionVariants(group) => {
+                assert_eq!(group.badge, SuggestionBadge::AiRewrite);
+                assert_eq!(group.variants.len(), 2);
+                assert_eq!(group.variants[0].replacement, "better phrase");
+                assert_eq!(group.variants[1].replacement, "cleaner phrase");
+            }
+            other => panic!("expected AiRewrite variants, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn soft_ignore_hides_span_immediately_and_filters_subsequent_snapshots() {
+        let mut tracker = SoftIgnoreTracker::new();
+        let now = Instant::now();
+        let mut snap = snapshot(7, "teh cat", None);
+        let ignored = build_suggestion_content(0, &snap.suggestions[0]);
+
+        assert!(tracker.record_ignore(&ignored, now).is_some());
+        assert!(remove_ignored_span(&mut snap, &ignored));
+        assert!(
+            snap.suggestions.is_empty(),
+            "ignored span removed immediately from active snapshot"
+        );
+
+        let fresh_snap = snapshot(7, "teh cat", None);
+        let filtered = filter_soft_ignored_snapshot(fresh_snap, &tracker, now);
+        assert!(
+            filtered.suggestions.is_empty(),
+            "subsequent snapshot suppresses soft-ignored word during cooldown"
         );
     }
 }

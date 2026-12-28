@@ -5,21 +5,26 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::{AccessibilityRole, MountBatch, MountItem, ViewKind, platform::ColorScheme};
+use nsh_core::{
+    AccessibilityRole, MountBatch, MountItem, ViewKind,
+    platform::{ColorScheme, Os},
+};
 use nsh_engine::{EngineConfig, HostChannel, Root};
 use nsh_platform_macos::CoreTextEngine;
-use nsh_testing::Headless;
+use nsh_testing::{Headless, Screen};
 use slacker_test::{
-    LAYOUT_TOLERANCE, LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
-    assert_labeled_controls, assert_text_contrast, assert_theme_differs, fallback_contents,
-    find_accessibility_node, find_layout_node, format_batch_trace, measure_work, set_color_scheme,
+    Fixture, FixtureContent, FixtureSurface, LAYOUT_TOLERANCE, LayoutLintOptions, WCAG_AA_NORMAL,
+    accessibility_tree, assert_clean_layout, assert_labeled_controls, assert_text_contrast,
+    assert_theme_differs, contrast_ratio, find_accessibility_node, find_fixture, find_layout_node,
+    fixtures_for_surface, format_batch_trace, long_scrolling_text, measure_work, set_color_scheme,
     start_core_text, trace_batches, viewport,
 };
 use slacker_ui::{
-    DEFAULT_UI_FONT_SIZE, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
-    FIX_PANEL_POST_DISMISS, FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView,
-    MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionContent, UiTypeScale,
-    estimate_panel_height, estimate_payload_height, fix_panel_capabilities,
+    DEFAULT_UI_FONT_SIZE, DictionaryChoicesContent, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY,
+    FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE, FallbackReason,
+    FixPanelContent, FixPanelPayload, FixPanelView, MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT,
+    MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
+    UiTypeScale, estimate_panel_height, estimate_payload_height, fix_panel_capabilities,
 };
 
 #[expect(
@@ -35,24 +40,131 @@ fn fix_panel_root() -> Root {
     Root::of::<FixPanelView>().capabilities(fix_panel_capabilities())
 }
 
-fn all_fallback_cases() -> Vec<FixPanelContent> {
-    fallback_contents()
+fn fix_panel_fixtures() -> Vec<Fixture> {
+    fixtures_for_surface(FixtureSurface::FixPanel)
 }
 
-fn show_payload(app: &mut Headless, content: &FixPanelContent) {
-    app.send_host_event(FIX_PANEL_EVENT_SHOW, content.to_json())
-        .expect("send fix panel show event");
-    app.wait_for(content.reason.title())
-        .expect("expected updated reason heading");
+fn fixture_payload(id: &str) -> FixPanelPayload {
+    let fixtures = fix_panel_fixtures();
+    let fixture =
+        find_fixture(&fixtures, id).unwrap_or_else(|| panic!("expected fix panel fixture {id:?}"));
+    match &fixture.content {
+        FixtureContent::FixPanel(payload) => payload.clone(),
+        other => panic!("expected FixPanel payload for {id:?}, got {other:?}"),
+    }
 }
 
-/// Moved from `crates/app/src/panel.rs::tests::headless_renders_fallback_cases_and_posts_actions`.
-#[test]
-fn headless_renders_fallback_cases_and_posts_actions() {
-    let channel = HostChannel::new();
+fn start_desktop_fix_panel(
+    size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+    color_scheme: ColorScheme,
+    host: HostChannel,
+) -> Headless {
+    let mut config = EngineConfig::new(fix_panel_root());
+    config.host = host;
+    config.ui_sets = vec![nsh_base::registry()];
+    config.viewport = size;
+    config.environment.os = Os::Web;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.color_scheme = color_scheme;
+    let mut app = Headless::start_with_text_engine(config, CoreTextEngine::default)
+        .expect("headless desktop NSH engine with CoreTextEngine should start");
+    app.set_viewport(size)
+        .expect("viewport should update to requested size");
+    app.first_render()
+        .expect("initial CoreText render should complete");
+    app
+}
+
+fn show_payload(app: &mut Headless, payload: &FixPanelPayload) {
+    app.send_host_event(FIX_PANEL_EVENT_SHOW, payload.to_json())
+        .expect("send fix_panel.show payload");
+    app.wait_for(payload.title())
+        .expect("expected updated payload title");
+}
+
+fn assert_no_scroll_nodes(screen: &Screen, context: &str) {
+    let scroll_nodes: Vec<_> = screen
+        .layout_nodes()
+        .into_iter()
+        .filter(|node| node.scroll.is_some())
+        .collect();
+    assert!(
+        scroll_nodes.is_empty(),
+        "{context}: expected zero scroll() containers, found {scroll_nodes:?}"
+    );
+}
+
+fn assert_span_contrast(
+    screen: &Screen,
+    selector: &str,
+    min_ratio: f64,
+    context: &str,
+) -> (u32, u32) {
+    let style = screen
+        .span_style(selector)
+        .unwrap_or_else(|err| panic!("{context}: failed to read span_style({selector:?}): {err}"));
+    let fg = style.color.0;
+    let bg = style
+        .background
+        .as_ref()
+        .unwrap_or_else(|| panic!("{context}: span {selector:?} is missing tint background"))
+        .color
+        .0;
+    let ratio = contrast_ratio(fg, bg);
+    assert!(
+        ratio >= min_ratio,
+        "{context}: contrast ratio {ratio:.2}:1 below {min_ratio:.2}:1 for {selector:?} (#{fg:08x} on #{bg:08x})"
+    );
+    (fg, bg)
+}
+
+fn assert_font_size(screen: &Screen, selector: &str, expected: f32, label: &str) {
+    let actual = screen
+        .span_style(selector)
+        .unwrap_or_else(|err| panic!("failed to read span_style({selector:?}): {err}"))
+        .font_size
+        .0;
+    assert!(
+        (actual - expected).abs() <= LAYOUT_TOLERANCE,
+        "{label}: expected {expected}pt, got {actual}pt"
+    );
+}
+
+fn assert_control_hit_height(screen: &Screen, test_id: &str, min_height: f32, label: &str) {
+    let nodes = screen.layout_nodes();
+    let node = find_layout_node(&nodes, test_id);
+    assert!(
+        node.bounds.size.height.0 + LAYOUT_TOLERANCE >= min_height,
+        "{label}: expected hit height >= {min_height}pt, got {}pt",
+        node.bounds.size.height.0
+    );
+}
+
+struct RecordedPosts {
+    applied: Arc<Mutex<Vec<SuggestionContent>>>,
+    ignored: Arc<Mutex<Vec<SuggestionContent>>>,
+    copied: Arc<Mutex<Vec<String>>>,
+    dismissed: Arc<Mutex<Vec<Option<SuggestionContent>>>>,
+}
+
+fn record_channel_posts(channel: &HostChannel) -> RecordedPosts {
+    let applied = Arc::new(Mutex::new(Vec::<SuggestionContent>::new()));
+    let ignored = Arc::new(Mutex::new(Vec::<SuggestionContent>::new()));
     let copied = Arc::new(Mutex::new(Vec::<String>::new()));
-    let dismissed = Arc::new(Mutex::new(0usize));
+    let dismissed = Arc::new(Mutex::new(Vec::<Option<SuggestionContent>>::new()));
 
+    let applied_slot = Arc::clone(&applied);
+    channel.handle(FIX_PANEL_POST_APPLY, move |call| {
+        if let Some(suggestion) = SuggestionContent::from_json(call.data()) {
+            applied_slot.lock().expect("applied lock").push(suggestion);
+        }
+    });
+    let ignored_slot = Arc::clone(&ignored);
+    channel.handle(FIX_PANEL_POST_IGNORE, move |call| {
+        if let Some(suggestion) = SuggestionContent::from_json(call.data()) {
+            ignored_slot.lock().expect("ignored lock").push(suggestion);
+        }
+    });
     let copied_slot = Arc::clone(&copied);
     channel.handle(FIX_PANEL_POST_COPY, move |call| {
         if let Some(value) = call.data().get("text").and_then(serde_json::Value::as_str) {
@@ -63,206 +175,198 @@ fn headless_renders_fallback_cases_and_posts_actions() {
         }
     });
     let dismissed_slot = Arc::clone(&dismissed);
-    channel.handle(FIX_PANEL_POST_DISMISS, move |_call| {
-        *dismissed_slot.lock().expect("dismissed lock") += 1;
+    channel.handle(FIX_PANEL_POST_DISMISS, move |call| {
+        let payload = if call.data().is_null() {
+            None
+        } else {
+            SuggestionContent::from_json(call.data())
+        };
+        dismissed_slot.lock().expect("dismissed lock").push(payload);
     });
 
-    let payload = FixPanelContent {
-        reason: FallbackReason::LargeRewrite {
-            distance_percent: Some(42),
-        },
-        suggested_text: String::from("Fixed draft text ready to copy."),
-        detail: None,
-    };
-    channel
-        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
-        .expect("send initial show event");
-
-    let mut app = start_core_text(
-        fix_panel_root(),
-        panel_viewport(220.0),
-        ColorScheme::Light,
-        channel,
-    );
-    app.wait_for("Large rewrite")
-        .expect("expected Large rewrite heading");
-    assert!(
-        app.screen().texts().iter().any(|t| t.contains("42%")),
-        "expected percentage in message: {:?}",
-        app.screen().texts()
-    );
-    assert!(
-        app.shows("Fixed draft text ready to copy."),
-        "expected suggested text: {:?}",
-        app.screen().texts()
-    );
-    assert!(app.shows("Copy"), "expected Copy button");
-    assert!(app.shows("Dismiss"), "expected Dismiss button");
-
-    app.press("role:button[Copy suggested fix]")
-        .expect("Copy button should be accessible by role and label");
-    app.wait_until(
-        "Copy post arrives on HostChannel",
-        Duration::from_secs(1),
-        |_| !copied.lock().expect("copied lock").is_empty(),
-    )
-    .expect("Copy post should arrive on HostChannel");
-    assert_eq!(
-        *copied.lock().expect("copied lock"),
-        vec![String::from("Fixed draft text ready to copy.")],
-        "expected Copy post to carry suggested text"
-    );
-
-    let mention_payload = FixPanelContent {
-        reason: FallbackReason::RichDraftMentionGuard,
-        suggested_text: String::from("Ping @bob tomorrow."),
-        detail: Some(String::from("Mention protected at 5..9.")),
-    };
-    show_payload(&mut app, &mention_payload);
-    assert!(
-        app.shows("Ping @bob tomorrow."),
-        "expected updated suggested text"
-    );
-    assert!(
-        app.shows("Mention protected at 5..9."),
-        "expected detail line"
-    );
-
-    app.press("role:button[Dismiss]")
-        .expect("Dismiss button should be accessible by role and label");
-    app.wait_until(
-        "Dismiss post arrives on HostChannel",
-        Duration::from_secs(1),
-        |_| *dismissed.lock().expect("dismissed lock") == 1,
-    )
-    .expect("Dismiss post should arrive on HostChannel");
-
-    let stale_payload = FixPanelContent {
-        reason: FallbackReason::StaleText,
-        suggested_text: String::from("Stale draft fix."),
-        detail: None,
-    };
-    show_payload(&mut app, &stale_payload);
-    assert!(app.shows("Outdated"), "expected Outdated badge");
-}
-
-#[test]
-fn fix_panel_uses_default_16pt_ui_type_scale() {
-    let channel = HostChannel::new();
-    let payload = FixPanelContent {
-        reason: FallbackReason::LargeRewrite {
-            distance_percent: Some(42),
-        },
-        suggested_text: String::from("Fixed draft text ready to copy."),
-        detail: Some(String::from("Edit distance exceeded guardrail.")),
-    };
-    channel
-        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
-        .expect("send initial show event");
-
-    let mut app = start_core_text(
-        fix_panel_root(),
-        panel_viewport(estimate_panel_height(
-            &payload.suggested_text,
-            payload.detail.as_deref(),
-        )),
-        ColorScheme::Light,
-        channel,
-    );
-    app.wait_for("Large rewrite")
-        .expect("expected Large rewrite heading");
-
-    let scale = UiTypeScale::new(DEFAULT_UI_FONT_SIZE);
-    let checks = [
-        ("text:Large rewrite", scale.heading(), "title"),
-        (
-            "id:fix-panel-header >> text:/^Review$/",
-            scale.meta(),
-            "badge",
-        ),
-        (
-            "text:Edit distance exceeded guardrail.",
-            scale.meta(),
-            "detail",
-        ),
-        (
-            "id:fix-panel-body >> text:Fixed draft text ready to copy.",
-            scale.body(),
-            "suggested text",
-        ),
-        ("id:fix-panel-copy >> text:Copy", scale.secondary(), "Copy"),
-        (
-            "id:fix-panel-dismiss >> text:Dismiss",
-            scale.secondary(),
-            "Dismiss",
-        ),
-    ];
-    for (selector, expected, label) in checks {
-        let actual = app
-            .screen()
-            .span_style(selector)
-            .unwrap_or_else(|err| panic!("failed to read span_style({selector:?}): {err}"))
-            .font_size
-            .0;
-        assert!(
-            (actual - expected).abs() <= LAYOUT_TOLERANCE,
-            "FixPanelView default {label}: expected {expected}pt, got {actual}pt"
-        );
+    RecordedPosts {
+        applied,
+        ignored,
+        copied,
+        dismissed,
     }
 }
 
-#[test]
-fn fix_panel_all_reasons_pass_layout_a11y_and_contrast_in_light_and_dark() {
-    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-        for case in all_fallback_cases() {
-            let estimated = estimate_panel_height(&case.suggested_text, case.detail.as_deref());
-            let size = panel_viewport(estimated);
-            let channel = HostChannel::new();
-            channel
-                .send(FIX_PANEL_EVENT_SHOW, case.to_json())
-                .expect("send initial show payload");
-            let mut app = start_core_text(fix_panel_root(), size, scheme, channel);
-            app.wait_for(case.reason.title())
-                .expect("expected fallback title rendered");
+fn assert_fixture_contrast(screen: &Screen, payload: &FixPanelPayload, context: &str) {
+    assert_text_contrast(
+        screen,
+        &format!("id:fix-panel-header >> text:{}", payload.title()),
+        "id:fix-panel-root",
+        WCAG_AA_NORMAL,
+        &format!("{context} title"),
+    );
+    assert_text_contrast(
+        screen,
+        &format!("id:fix-panel-header >> text:/^{}$/", payload.badge()),
+        "id:fix-panel-root",
+        WCAG_AA_NORMAL,
+        &format!("{context} badge check"),
+    );
 
-            assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
-            assert!(
-                app.shows(case.reason.badge()),
-                "{scheme:?} {:?}: expected badge {:?}",
-                case.reason,
-                case.reason.badge()
-            );
-            assert!(
-                app.shows(&case.suggested_text),
-                "{scheme:?} {:?}: expected suggested text",
-                case.reason
-            );
-            if let Some(detail) = &case.detail {
-                assert!(
-                    app.shows(detail),
-                    "{scheme:?} {:?}: expected detail text {detail:?}",
-                    case.reason
+    match payload {
+        FixPanelPayload::DictionaryChoices(dict) => {
+            for (idx, choice) in dict.visible_choices().iter().enumerate() {
+                assert_text_contrast(
+                    screen,
+                    &format!("id:fix-panel-choice-{idx} >> text:{choice}"),
+                    &format!("id:fix-panel-choice-{idx}"),
+                    WCAG_AA_NORMAL,
+                    &format!("{context} pill {idx}"),
                 );
             }
+            assert_text_contrast(
+                screen,
+                "id:fix-panel-ignore >> text:Ignore",
+                "id:fix-panel-root",
+                WCAG_AA_NORMAL,
+                &format!("{context} Ignore"),
+            );
+        }
+        FixPanelPayload::Suggestion(_) | FixPanelPayload::SuggestionVariants(_) => {
+            let suggestion = payload
+                .active_suggestion(payload.initial_variant_index())
+                .expect("active suggestion");
+            if !suggestion.original.is_empty() {
+                assert_span_contrast(
+                    screen,
+                    "id:fix-panel-original",
+                    WCAG_AA_NORMAL,
+                    &format!("{context} removed diff span"),
+                );
+            }
+            if !suggestion.replacement.is_empty() {
+                assert_span_contrast(
+                    screen,
+                    "id:fix-panel-replacement",
+                    WCAG_AA_NORMAL,
+                    &format!("{context} added diff span"),
+                );
+            }
+            assert_text_contrast(
+                screen,
+                "id:fix-panel-ignore >> text:Ignore",
+                "id:fix-panel-root",
+                WCAG_AA_NORMAL,
+                &format!("{context} Ignore"),
+            );
+        }
+        FixPanelPayload::Fallback(fallback) => {
+            let snippet_prefix: String = fallback.suggested_text.chars().take(18).collect();
+            assert_text_contrast(
+                screen,
+                &format!("id:fix-panel-body >> text:{snippet_prefix}"),
+                "id:fix-panel-root",
+                WCAG_AA_NORMAL,
+                &format!("{context} fallback body"),
+            );
+            assert_text_contrast(
+                screen,
+                "id:fix-panel-copy >> text:Copy",
+                "id:fix-panel-copy",
+                WCAG_AA_NORMAL,
+                &format!("{context} Copy"),
+            );
+        }
+    }
+}
 
-            let root_a11y =
-                accessibility_tree(app.screen(), None).expect("accessibility root should exist");
-            assert_labeled_controls(&root_a11y);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteppersVisibility {
+    Visible,
+    Hidden,
+}
+
+fn assert_variant_controls_a11y(
+    root_a11y: &slacker_test::A11yNode,
+    expected: SteppersVisibility,
+    context: &str,
+) {
+    let has_prev = find_accessibility_node(
+        root_a11y,
+        AccessibilityRole::Button,
+        "Previous suggestion variant",
+    )
+    .is_some();
+    let has_next = find_accessibility_node(
+        root_a11y,
+        AccessibilityRole::Button,
+        "Next suggestion variant",
+    )
+    .is_some();
+    match expected {
+        SteppersVisibility::Visible => assert!(
+            has_prev && has_next,
+            "{context}: expected < / > controls to be visible"
+        ),
+        SteppersVisibility::Hidden => assert!(
+            !has_prev && !has_next,
+            "{context}: expected < / > controls to be hidden"
+        ),
+    }
+}
+
+fn assert_fixture_a11y(screen: &Screen, payload: &FixPanelPayload, context: &str) {
+    let root_a11y = accessibility_tree(screen, None).expect("accessibility root should exist");
+    assert_labeled_controls(&root_a11y);
+    assert!(
+        find_accessibility_node(
+            &root_a11y,
+            AccessibilityRole::Dialog,
+            "Slacker fix suggestion"
+        )
+        .is_some(),
+        "{context}: expected Dialog role with label"
+    );
+    assert!(
+        find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Close").is_some(),
+        "{context}: expected Close button in a11y tree"
+    );
+
+    match payload {
+        FixPanelPayload::DictionaryChoices(dict) => {
+            for choice in dict.visible_choices() {
+                let label = format!("Apply \"{choice}\"");
+                assert!(
+                    find_accessibility_node(&root_a11y, AccessibilityRole::Button, &label)
+                        .is_some(),
+                    "{context}: expected dictionary pill {label:?}"
+                );
+            }
+            assert!(
+                find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Ignore suggestion")
+                    .is_some(),
+                "{context}: expected Ignore button"
+            );
+            assert_variant_controls_a11y(&root_a11y, SteppersVisibility::Hidden, context);
+        }
+        FixPanelPayload::Suggestion(_) | FixPanelPayload::SuggestionVariants(_) => {
             assert!(
                 find_accessibility_node(
                     &root_a11y,
-                    AccessibilityRole::Dialog,
-                    "Slacker fix suggestion"
+                    AccessibilityRole::Button,
+                    "Apply suggested fix"
                 )
                 .is_some(),
-                "{scheme:?} {:?}: expected Dialog role with label",
-                case.reason
+                "{context}: expected clickable diff Apply button"
             );
             assert!(
-                find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Dismiss").is_some(),
-                "{scheme:?} {:?}: expected Dismiss button in a11y tree",
-                case.reason
+                find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Ignore suggestion")
+                    .is_some(),
+                "{context}: expected Ignore button"
             );
+            let steppers = if payload.has_multiple_variants() {
+                SteppersVisibility::Visible
+            } else {
+                SteppersVisibility::Hidden
+            };
+            assert_variant_controls_a11y(&root_a11y, steppers, context);
+        }
+        FixPanelPayload::Fallback(_) => {
             assert!(
                 find_accessibility_node(
                     &root_a11y,
@@ -270,74 +374,248 @@ fn fix_panel_all_reasons_pass_layout_a11y_and_contrast_in_light_and_dark() {
                     "Copy suggested fix"
                 )
                 .is_some(),
-                "{scheme:?} {:?}: expected Copy button in a11y tree",
-                case.reason
+                "{context}: expected Copy button"
             );
-
-            assert_text_contrast(
-                app.screen(),
-                &format!("text:{}", case.reason.title()),
-                "id:fix-panel-root",
-                WCAG_AA_NORMAL,
-                &format!("{scheme:?} {:?} title", case.reason),
-            );
-            assert_text_contrast(
-                app.screen(),
-                &format!("id:fix-panel-body >> text:{}", case.suggested_text),
-                "id:fix-panel-body",
-                WCAG_AA_NORMAL,
-                &format!("{scheme:?} {:?} body", case.reason),
-            );
-            assert_text_contrast(
-                app.screen(),
-                "id:fix-panel-copy >> text:Copy",
-                "id:fix-panel-copy",
-                WCAG_AA_NORMAL,
-                &format!("{scheme:?} {:?} Copy button", case.reason),
-            );
-            assert_text_contrast(
-                app.screen(),
-                "id:fix-panel-dismiss >> text:Dismiss",
-                "id:fix-panel-dismiss",
-                WCAG_AA_NORMAL,
-                &format!("{scheme:?} {:?} Dismiss button", case.reason),
+            assert!(
+                find_accessibility_node(
+                    &root_a11y,
+                    AccessibilityRole::Button,
+                    "Apply suggested fix"
+                )
+                .is_none(),
+                "{context}: fallback preview must not expose Apply button"
             );
         }
     }
 }
 
 #[test]
-fn fix_panel_theme_colors_differ_and_render_work_stays_bounded() {
-    let payload = FixPanelContent {
-        reason: FallbackReason::RichDraftStructureGuard,
-        suggested_text: String::from("Updated draft ready for review."),
-        detail: Some(String::from("Guard triggered on bold span.")),
-    };
-    let size = panel_viewport(estimate_panel_height(
-        &payload.suggested_text,
-        payload.detail.as_deref(),
-    ));
-    let channel = HostChannel::new();
-    channel
-        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
-        .expect("send initial payload");
-    let mut app = start_core_text(fix_panel_root(), size, ColorScheme::Light, channel);
-    app.wait_for(payload.reason.title())
-        .expect("expected initial payload");
-
-    let (light_title_fg, light_bg) = assert_text_contrast(
-        app.screen(),
-        &format!("text:{}", payload.reason.title()),
-        "id:fix-panel-root",
-        WCAG_AA_NORMAL,
-        "FixPanel Light title",
+fn fix_panel_all_fixtures_pass_zero_scroll_layout_a11y_and_contrast() {
+    let fixtures = fix_panel_fixtures();
+    assert!(
+        fixtures.len() >= 16,
+        "expected full fix panel fixture matrix, got {}",
+        fixtures.len()
     );
-    let (light_body_text, light_body_bg) = assert_text_contrast(
+
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        for fixture in &fixtures {
+            let FixtureContent::FixPanel(ref payload) = fixture.content else {
+                panic!("expected FixPanel content for {}", fixture.id);
+            };
+            let estimated = estimate_payload_height(payload);
+            assert!(
+                (MIN_PANEL_HEIGHT..=MAX_PANEL_HEIGHT).contains(&estimated),
+                "{}: estimate {estimated} outside [{MIN_PANEL_HEIGHT}, {MAX_PANEL_HEIGHT}]",
+                fixture.id
+            );
+            let size = panel_viewport(estimated);
+            let channel = HostChannel::new();
+            channel
+                .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
+                .expect("send fixture show event");
+
+            let context = format!("{} ({scheme:?})", fixture.id);
+            let mut app = start_core_text(fix_panel_root(), size, scheme, channel);
+            app.wait_for(payload.title())
+                .unwrap_or_else(|_| panic!("{context}: title {:?} not rendered", payload.title()));
+
+            assert_no_scroll_nodes(app.screen(), &context);
+            assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+            assert!(
+                app.shows(payload.badge()),
+                "{context}: expected badge {:?}",
+                payload.badge()
+            );
+            assert!(
+                !app.shows("Dismiss"),
+                "{context}: legacy Dismiss text button must be removed"
+            );
+            assert_fixture_a11y(app.screen(), payload, &context);
+            assert_fixture_contrast(app.screen(), payload, &context);
+
+            let scale = UiTypeScale::new(DEFAULT_UI_FONT_SIZE);
+            assert_control_hit_height(
+                app.screen(),
+                "fix-panel-dismiss",
+                scale.control_height(),
+                &format!("{context} Close button"),
+            );
+        }
+    }
+}
+
+fn assert_fallback_type_scale(screen: &Screen, scale: UiTypeScale) {
+    assert_font_size(
+        screen,
+        "id:fix-panel-header >> text:Large rewrite",
+        scale.meta(),
+        "fallback title",
+    );
+    assert_font_size(
+        screen,
+        "id:fix-panel-header >> text:/^Review$/",
+        scale.meta(),
+        "fallback badge",
+    );
+    assert_font_size(
+        screen,
+        "text:Rewrite changed 42%",
+        scale.secondary(),
+        "fallback message",
+    );
+    assert_font_size(
+        screen,
+        "id:fix-panel-body >> text:A substantially rewritten message.",
+        scale.body(),
+        "fallback preview",
+    );
+    assert_font_size(
+        screen,
+        "id:fix-panel-copy >> text:Copy",
+        scale.secondary(),
+        "Copy label",
+    );
+    assert_font_size(
+        screen,
+        "id:fix-panel-dismiss >> text:×",
+        scale.body(),
+        "Close glyph",
+    );
+    assert_font_size(
+        screen,
+        "text:Esc to close",
+        scale.meta(),
+        "Esc to close hint",
+    );
+    assert_control_hit_height(
+        screen,
+        "fix-panel-copy",
+        scale.control_height(),
+        "Copy button height",
+    );
+}
+
+fn assert_variants_type_scale(screen: &Screen, scale: UiTypeScale) {
+    assert_font_size(
+        screen,
+        "id:fix-panel-original",
+        scale.body(),
+        "diff removed span",
+    );
+    assert_font_size(
+        screen,
+        "id:fix-panel-replacement",
+        scale.body(),
+        "diff added span",
+    );
+    assert_font_size(
+        screen,
+        "id:fix-panel-prev-variant >> text:<",
+        scale.body(),
+        "prev glyph",
+    );
+    assert_font_size(
+        screen,
+        "id:fix-panel-next-variant >> text:>",
+        scale.body(),
+        "next glyph",
+    );
+    assert_control_hit_height(
+        screen,
+        "fix-panel-prev-variant",
+        scale.control_height(),
+        "prev button hit height",
+    );
+    assert_control_hit_height(
+        screen,
+        "fix-panel-next-variant",
+        scale.control_height(),
+        "next button hit height",
+    );
+}
+
+#[test]
+fn fix_panel_uses_default_16pt_ui_type_scale_across_modes() {
+    let scale = UiTypeScale::new(DEFAULT_UI_FONT_SIZE);
+
+    let fallback = fixture_payload("fix-panel-large-rewrite-pct");
+    let ch = HostChannel::new();
+    ch.send(FIX_PANEL_EVENT_SHOW, fallback.to_json())
+        .expect("send fallback payload");
+    let mut app = start_core_text(
+        fix_panel_root(),
+        panel_viewport(estimate_payload_height(&fallback)),
+        ColorScheme::Light,
+        ch,
+    );
+    app.wait_for("Large rewrite").expect("fallback rendered");
+    assert_fallback_type_scale(app.screen(), scale);
+
+    let dict = fixture_payload("fix-panel-dictionary-choices");
+    show_payload(&mut app, &dict);
+    assert_font_size(
         app.screen(),
-        "id:fix-panel-body >> text:Updated draft",
-        "id:fix-panel-body",
+        "id:fix-panel-choice-0 >> text:the",
+        scale.body(),
+        "dictionary pill text",
+    );
+    assert_font_size(
+        app.screen(),
+        "id:fix-panel-ignore >> text:Ignore",
+        scale.secondary(),
+        "Ignore label",
+    );
+    assert_control_hit_height(
+        app.screen(),
+        "fix-panel-choice-0",
+        scale.control_height(),
+        "pill hit height",
+    );
+    assert_control_hit_height(
+        app.screen(),
+        "fix-panel-ignore",
+        scale.control_height(),
+        "Ignore hit height",
+    );
+
+    let variants = fixture_payload("fix-panel-suggestion-variants");
+    show_payload(&mut app, &variants);
+    assert_variants_type_scale(app.screen(), scale);
+}
+
+#[test]
+fn fix_panel_theme_tokens_differ_across_light_and_dark() {
+    // Diff span fg/bg pairs
+    let suggestion = fixture_payload("fix-panel-suggestion-replace");
+    let ch = HostChannel::new();
+    ch.send(FIX_PANEL_EVENT_SHOW, suggestion.to_json())
+        .expect("send suggestion");
+    let mut app = start_core_text(
+        fix_panel_root(),
+        panel_viewport(estimate_payload_height(&suggestion)),
+        ColorScheme::Light,
+        ch,
+    );
+    app.wait_for("Suggested fix").expect("suggestion rendered");
+
+    let light_popover = app
+        .screen()
+        .view_style("id:fix-panel-root")
+        .expect("read root style")
+        .and_then(|s| s.background_color)
+        .expect("root bg");
+    let (light_rem_text, light_rem_fill) = assert_span_contrast(
+        app.screen(),
+        "id:fix-panel-original",
         WCAG_AA_NORMAL,
-        "FixPanel Light body",
+        "Light removed diff",
+    );
+    let (light_add_text, light_add_fill) = assert_span_contrast(
+        app.screen(),
+        "id:fix-panel-replacement",
+        WCAG_AA_NORMAL,
+        "Light added diff",
     );
 
     let ((), switch_work) = measure_work(&mut app, |app| {
@@ -352,133 +630,500 @@ fn fix_panel_theme_colors_differ_and_render_work_stays_bounded() {
         "expected Light->Dark switch not to re-measure unchanged text: {switch_work:?}"
     );
 
-    let (dark_title_fg, dark_bg) = assert_text_contrast(
+    let dark_popover = app
+        .screen()
+        .view_style("id:fix-panel-root")
+        .expect("read dark root style")
+        .and_then(|s| s.background_color)
+        .expect("dark root bg");
+    let (dark_rem_text, dark_rem_fill) = assert_span_contrast(
         app.screen(),
-        &format!("text:{}", payload.reason.title()),
-        "id:fix-panel-root",
+        "id:fix-panel-original",
         WCAG_AA_NORMAL,
-        "FixPanel Dark title",
+        "Dark removed diff",
     );
-    let (dark_body_text, dark_body_bg) = assert_text_contrast(
+    let (dark_add_text, dark_add_fill) = assert_span_contrast(
         app.screen(),
-        "id:fix-panel-body >> text:Updated draft",
-        "id:fix-panel-body",
+        "id:fix-panel-replacement",
         WCAG_AA_NORMAL,
-        "FixPanel Dark body",
-    );
-    assert_theme_differs(light_bg, dark_bg, "FixPanel popover background");
-    assert_theme_differs(light_title_fg, dark_title_fg, "FixPanel title foreground");
-    assert_theme_differs(light_body_bg, dark_body_bg, "FixPanel body background");
-    assert_theme_differs(light_body_text, dark_body_text, "FixPanel body foreground");
-
-    let ((), same_payload_work) = measure_work(&mut app, |app| {
-        app.send_host_event(FIX_PANEL_EVENT_SHOW, payload.to_json())
-            .expect("resend identical payload");
-    });
-    assert_eq!(
-        same_payload_work.commits, 0,
-        "expected resending identical FixPanelContent to skip redundant commits: {same_payload_work:?}"
+        "Dark added diff",
     );
 
-    let next_payload = FixPanelContent {
-        reason: FallbackReason::StaleText,
-        suggested_text: String::from("Newer text after edit."),
-        detail: None,
+    assert_theme_differs(light_popover, dark_popover, "popover background");
+    assert_theme_differs(light_rem_text, dark_rem_text, "diff removed fg");
+    assert_theme_differs(light_rem_fill, dark_rem_fill, "diff removed bg");
+    assert_theme_differs(light_add_text, dark_add_text, "diff added fg");
+    assert_theme_differs(light_add_fill, dark_add_fill, "diff added bg");
+
+    // Dictionary pill fg/bg pairs
+    let dict = fixture_payload("fix-panel-dictionary-choices");
+    show_payload(&mut app, &dict);
+    let (dark_pill_text, dark_pill_fill) = assert_text_contrast(
+        app.screen(),
+        "id:fix-panel-choice-0 >> text:the",
+        "id:fix-panel-choice-0",
+        WCAG_AA_NORMAL,
+        "Dark pill",
+    );
+    set_color_scheme(&mut app, ColorScheme::Light);
+    let (light_pill_text, light_pill_fill) = assert_text_contrast(
+        app.screen(),
+        "id:fix-panel-choice-0 >> text:the",
+        "id:fix-panel-choice-0",
+        WCAG_AA_NORMAL,
+        "Light pill",
+    );
+    assert_theme_differs(light_pill_text, dark_pill_text, "pill fg");
+    assert_theme_differs(light_pill_fill, dark_pill_fill, "pill bg");
+}
+
+#[test]
+fn fix_panel_dictionary_pills_apply_ignore_dismiss_and_cap_at_five() {
+    let channel = HostChannel::new();
+    let posts = record_channel_posts(&channel);
+
+    let dict_payload = fixture_payload("fix-panel-dictionary-choices-capped");
+    let FixPanelPayload::DictionaryChoices(ref dict) = dict_payload else {
+        panic!("expected DictionaryChoices");
     };
-    let ((), update_work) = measure_work(&mut app, |app| {
-        show_payload(app, &next_payload);
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, dict_payload.to_json())
+        .expect("send capped dictionary payload");
+
+    let mut app = start_desktop_fix_panel(
+        panel_viewport(estimate_payload_height(&dict_payload)),
+        ColorScheme::Light,
+        channel,
+    );
+    app.wait_for("Spelling suggestions")
+        .expect("dictionary card rendered");
+    assert_no_scroll_nodes(app.screen(), "capped dictionary");
+
+    let resting_pill = app
+        .screen()
+        .view_style("id:fix-panel-choice-0")
+        .expect("read resting pill style")
+        .expect("pill style present");
+    app.hover("id:fix-panel-choice-0")
+        .expect("hover first dictionary pill");
+    let hovered_pill = app
+        .screen()
+        .view_style("id:fix-panel-choice-0")
+        .expect("read hovered pill style")
+        .expect("hovered pill style present");
+    assert!(
+        hovered_pill.background_color != resting_pill.background_color
+            || hovered_pill.border_colors != resting_pill.border_colors,
+        "expected dictionary pill hover highlight to change background or border"
+    );
+
+    let nodes = app.screen().layout_nodes();
+    for idx in 0..MAX_DICTIONARY_CHOICES {
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.test_id.as_deref() == Some(&format!("fix-panel-choice-{idx}"))),
+            "expected pill fix-panel-choice-{idx}"
+        );
+    }
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n.test_id.as_deref() != Some("fix-panel-choice-5")),
+        "must cap visible dictionary pills at {MAX_DICTIONARY_CHOICES}"
+    );
+    assert!(
+        nodes.iter().all(|n| {
+            !matches!(
+                n.test_id.as_deref(),
+                Some("fix-panel-prev-variant" | "fix-panel-next-variant")
+            )
+        }),
+        "dictionary mode must hide < / >"
+    );
+
+    // Click pill 2 -> posts fix_panel.apply with choice[2]
+    let expected_choice = dict.suggestion_for_choice(2).expect("choice 2");
+    app.press("id:fix-panel-choice-2")
+        .expect("press third dictionary pill");
+    app.wait_until("apply arrives", Duration::from_secs(1), |_| {
+        !posts.applied.lock().expect("applied lock").is_empty()
+    })
+    .expect("fix_panel.apply should arrive");
+    assert_eq!(
+        *posts.applied.lock().expect("applied lock"),
+        vec![expected_choice]
+    );
+
+    // Ignore -> posts fix_panel.ignore
+    app.press("role:button[Ignore suggestion]")
+        .expect("press Ignore");
+    app.wait_until("ignore arrives", Duration::from_secs(1), |_| {
+        !posts.ignored.lock().expect("ignored lock").is_empty()
+    })
+    .expect("fix_panel.ignore should arrive");
+    assert_eq!(
+        *posts.ignored.lock().expect("ignored lock"),
+        vec![dict.primary_suggestion()]
+    );
+
+    // Close [×] -> posts fix_panel.dismiss WITHOUT incrementing ignore
+    app.press("role:button[Close]").expect("press Close");
+    app.wait_until("dismiss arrives", Duration::from_secs(1), |_| {
+        !posts.dismissed.lock().expect("dismissed lock").is_empty()
+    })
+    .expect("fix_panel.dismiss should arrive");
+    assert_eq!(
+        posts.ignored.lock().expect("ignored lock").len(),
+        1,
+        "Close must not emit an extra ignore signal"
+    );
+    assert_eq!(
+        *posts.dismissed.lock().expect("dismissed lock"),
+        vec![Some(dict.primary_suggestion())]
+    );
+}
+
+fn assert_truncated_fallback_copy_and_no_hover(app: &mut Headless, posts: &RecordedPosts) {
+    let truncated = fixture_payload("fix-panel-long-truncated");
+    let full_text = long_scrolling_text();
+    let ((), transition_work) = measure_work(app, |app| {
+        show_payload(app, &truncated);
     });
     assert!(
-        update_work.commits > 0 && update_work.mount_items > 0,
-        "expected new payload to commit updates: {update_work:?}"
+        transition_work.commits > 0 && transition_work.mount_items > 0,
+        "expected mode transition to commit updates: {transition_work:?}"
+    );
+    assert_no_scroll_nodes(app.screen(), "long truncated fallback");
+
+    let before_body_style = app.screen().view_style("id:fix-panel-body").ok().flatten();
+    app.hover("id:fix-panel-body")
+        .expect("hover fallback body should succeed");
+    let after_body_style = app.screen().view_style("id:fix-panel-body").ok().flatten();
+    assert_eq!(
+        before_body_style, after_body_style,
+        "fallback preview hover must not change surface style"
+    );
+    let applied_before = posts.applied.lock().expect("applied lock").len();
+    let _ = app.press("id:fix-panel-body");
+    assert_eq!(
+        posts.applied.lock().expect("applied lock").len(),
+        applied_before,
+        "clicking fallback preview must not post fix_panel.apply"
+    );
+
+    app.press("role:button[Copy suggested fix]")
+        .expect("press Copy button");
+    app.wait_until("copy arrives", Duration::from_secs(1), |_| {
+        !posts.copied.lock().expect("copied lock").is_empty()
+    })
+    .expect("fix_panel.copy should arrive");
+    assert_eq!(
+        *posts.copied.lock().expect("copied lock"),
+        vec![full_text],
+        "Copy must post the FULL suggested_text even when snippet is truncated"
+    );
+
+    app.press("role:button[Close]").expect("press Close");
+    app.wait_until("dismiss arrives", Duration::from_secs(1), |_| {
+        !posts.dismissed.lock().expect("dismissed lock").is_empty()
+    })
+    .expect("fix_panel.dismiss should arrive");
+    assert_eq!(
+        *posts.dismissed.lock().expect("dismissed lock"),
+        vec![None],
+        "fallback Close posts null payload"
     );
 }
 
 #[test]
-fn fix_panel_estimate_panel_height_matches_coretext_wrapping() {
+fn fix_panel_suggestion_click_to_apply_and_fallback_copy_full_text() {
+    let channel = HostChannel::new();
+    let posts = record_channel_posts(&channel);
+
+    let replace = fixture_payload("fix-panel-suggestion-replace");
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, replace.to_json())
+        .expect("send replace payload");
+
+    let mut app = start_desktop_fix_panel(
+        panel_viewport(estimate_payload_height(&replace)),
+        ColorScheme::Light,
+        channel,
+    );
+    app.wait_for("Suggested fix")
+        .expect("replace card rendered");
+    assert!(
+        !app.shows("Original") && !app.shows("Suggested"),
+        "inline diff replaces separate Original/Suggested labels"
+    );
+    assert!(
+        !app.shows("Apply") && !app.shows("Dismiss"),
+        "no separate Apply/Dismiss text buttons"
+    );
+
+    let resting_diff = app
+        .screen()
+        .view_style("id:fix-panel-apply")
+        .expect("read resting diff style")
+        .expect("diff style present");
+    app.hover("id:fix-panel-apply")
+        .expect("hover clickable diff");
+    let hovered_diff = app
+        .screen()
+        .view_style("id:fix-panel-apply")
+        .expect("read hovered diff style")
+        .expect("hovered diff style present");
+    assert_ne!(
+        hovered_diff.background_color, resting_diff.background_color,
+        "expected clickable diff hover highlight to change background"
+    );
+
+    app.press("id:fix-panel-apply")
+        .expect("click inline diff to apply");
+    app.wait_until("apply arrives", Duration::from_secs(1), |_| {
+        !posts.applied.lock().expect("applied lock").is_empty()
+    })
+    .expect("fix_panel.apply should arrive");
+    assert_eq!(
+        posts.applied.lock().expect("applied lock")[0],
+        replace.active_suggestion(0).expect("replace suggestion")
+    );
+
+    let insert = fixture_payload("fix-panel-suggestion-insert");
+    show_payload(&mut app, &insert);
+    assert!(
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .all(|n| n.test_id.as_deref() != Some("fix-panel-original")),
+        "pure insertion must omit removed span"
+    );
+    let delete = fixture_payload("fix-panel-suggestion-delete");
+    show_payload(&mut app, &delete);
+    assert!(
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .all(|n| n.test_id.as_deref() != Some("fix-panel-replacement")),
+        "pure deletion must omit added span"
+    );
+
+    assert_truncated_fallback_copy_and_no_hover(&mut app, &posts);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlState {
+    Enabled,
+    Disabled,
+}
+
+fn assert_stepper_states(
+    screen: &Screen,
+    prev_state: ControlState,
+    next_state: ControlState,
+    ctx: &str,
+) {
+    let a11y = accessibility_tree(screen, None).expect("a11y tree");
+    let prev = find_accessibility_node(
+        &a11y,
+        AccessibilityRole::Button,
+        "Previous suggestion variant",
+    )
+    .expect("prev button");
+    let next = find_accessibility_node(&a11y, AccessibilityRole::Button, "Next suggestion variant")
+        .expect("next button");
+    assert_eq!(
+        prev.disabled,
+        prev_state == ControlState::Disabled,
+        "{ctx}: prev state mismatch"
+    );
+    assert_eq!(
+        next.disabled,
+        next_state == ControlState::Disabled,
+        "{ctx}: next state mismatch"
+    );
+}
+
+#[test]
+fn fix_panel_variant_cycling_bounds_apply_and_reset_on_show() {
+    let channel = HostChannel::new();
+    let posts = record_channel_posts(&channel);
+
+    let variants_payload = fixture_payload("fix-panel-suggestion-variants");
+    let FixPanelPayload::SuggestionVariants(ref group) = variants_payload else {
+        panic!("expected SuggestionVariants");
+    };
+    assert_eq!(group.variants.len(), 3);
+
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, variants_payload.to_json())
+        .expect("send variants payload");
+
+    let mut app = start_core_text(
+        fix_panel_root(),
+        panel_viewport(estimate_payload_height(&variants_payload)),
+        ColorScheme::Light,
+        channel,
+    );
+    app.wait_for(&group.variants[0].explanation)
+        .expect("variant 0 explanation shown");
+    assert_stepper_states(
+        app.screen(),
+        ControlState::Disabled,
+        ControlState::Enabled,
+        "index 0",
+    );
+
+    let ((), step_work) = measure_work(&mut app, |app| {
+        app.press("id:fix-panel-next-variant")
+            .expect("press next variant");
+        app.wait_for(&group.variants[1].explanation)
+            .expect("variant 1 explanation shown");
+    });
+    assert!(
+        step_work.commits > 0,
+        "variant step should commit update: {step_work:?}"
+    );
+    assert!(
+        posts.applied.lock().expect("applied lock").is_empty()
+            && posts.dismissed.lock().expect("dismissed lock").is_empty(),
+        "stepping variants must not post host events"
+    );
+
+    app.press("id:fix-panel-next-variant")
+        .expect("press next variant again");
+    app.wait_for(&group.variants[2].explanation)
+        .expect("variant 2 explanation shown");
+    assert_stepper_states(
+        app.screen(),
+        ControlState::Enabled,
+        ControlState::Disabled,
+        "last index (no wrap)",
+    );
+
+    app.press("id:fix-panel-apply")
+        .expect("apply active variant 2");
+    app.wait_until("apply variant 2", Duration::from_secs(1), |_| {
+        !posts.applied.lock().expect("applied lock").is_empty()
+    })
+    .expect("fix_panel.apply for variant 2 should arrive");
+    assert_eq!(
+        *posts.applied.lock().expect("applied lock"),
+        vec![group.variants[2].clone()]
+    );
+
+    // Re-sending the same SuggestionVariants payload resets active variant to initial_index (0)
+    app.send_host_event(FIX_PANEL_EVENT_SHOW, variants_payload.to_json())
+        .expect("re-send identical variants payload");
+    app.wait_for(&group.variants[0].explanation)
+        .expect("re-sending fix_panel.show must reset active variant to index 0");
+
+    let ((), dup_work) = measure_work(&mut app, |app| {
+        app.send_host_event(FIX_PANEL_EVENT_SHOW, variants_payload.to_json())
+            .expect("re-send identical variants payload at index 0");
+    });
+    assert_eq!(
+        dup_work.commits, 0,
+        "expected resending identical payload at initial index to skip commits: {dup_work:?}"
+    );
+}
+
+#[test]
+fn fix_panel_single_variant_ai_rewrite_hides_steppers() {
+    let channel = HostChannel::new();
+    let variants_payload = fixture_payload("fix-panel-suggestion-variants");
+    let FixPanelPayload::SuggestionVariants(ref group) = variants_payload else {
+        panic!("expected SuggestionVariants");
+    };
+    let single_ai = FixPanelPayload::SuggestionVariants(SuggestionVariantsContent {
+        badge: SuggestionBadge::AiRewrite,
+        initial_index: 0,
+        variants: vec![group.variants[0].clone()],
+    });
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, single_ai.to_json())
+        .expect("send single ai payload");
+    let mut app = start_core_text(
+        fix_panel_root(),
+        panel_viewport(estimate_payload_height(&single_ai)),
+        ColorScheme::Light,
+        channel,
+    );
+    app.wait_for(single_ai.title())
+        .expect("single AI rewrite rendered");
+    let a11y_single = accessibility_tree(app.screen(), None).expect("single ai a11y");
+    assert_variant_controls_a11y(
+        &a11y_single,
+        SteppersVisibility::Hidden,
+        "single-variant AI rewrite",
+    );
+}
+
+#[test]
+fn fix_panel_estimate_panel_height_matches_coretext_truncation() {
     let cases = [
-        ("short", "Short draft ready to copy.", None, false),
         (
-            "medium",
-            "This is a medium-length draft spanning multiple lines so CoreText wrapping and estimate_panel_height must both grow beyond the minimum panel height without causing internal scrollbars.",
-            Some("Overlaps mention node at 12..19."),
-            false,
+            "short",
+            FixPanelPayload::Fallback(FixPanelContent {
+                reason: FallbackReason::StaleText,
+                suggested_text: String::from("Short draft ready to copy."),
+                detail: None,
+            }),
         ),
+        ("medium", fixture_payload("fix-panel-medium-text")),
+        ("long", fixture_payload("fix-panel-long-truncated")),
+        ("dict", fixture_payload("fix-panel-dictionary-choices")),
         (
-            "long",
-            "Long draft line with realistic grammar feedback repeated enough times to exceed the maximum floating panel height and require clean internal scrolling inside the suggestion body. ",
-            Some("Guard detail line."),
-            true,
+            "dict-capped",
+            fixture_payload("fix-panel-dictionary-choices-capped"),
         ),
+        ("ai-rewrite", fixture_payload("fix-panel-ai-rewrite")),
+        ("variants", fixture_payload("fix-panel-suggestion-variants")),
     ];
 
-    for (label, base_text, detail, expect_scroll) in cases {
-        let suggested_text = if expect_scroll {
-            base_text.repeat(12)
-        } else {
-            String::from(base_text)
-        };
-        let estimated = estimate_panel_height(&suggested_text, detail);
-        if expect_scroll {
-            assert!(
-                (estimated - MAX_PANEL_HEIGHT).abs() < f64::EPSILON,
-                "{label}: expected estimate clamped to MAX_PANEL_HEIGHT ({MAX_PANEL_HEIGHT}), got {estimated}"
-            );
-        } else if label == "medium" {
+    for (label, payload) in cases {
+        let estimated = estimate_payload_height(&payload);
+        assert!(
+            (MIN_PANEL_HEIGHT..=MAX_PANEL_HEIGHT).contains(&estimated),
+            "{label}: estimate {estimated} out of [{MIN_PANEL_HEIGHT}, {MAX_PANEL_HEIGHT}]"
+        );
+        if label == "medium" {
             assert!(
                 estimated > MIN_PANEL_HEIGHT && estimated < MAX_PANEL_HEIGHT,
                 "{label}: expected medium estimate strictly inside ({MIN_PANEL_HEIGHT}, {MAX_PANEL_HEIGHT}), got {estimated}"
             );
-        } else {
-            assert!(
-                (MIN_PANEL_HEIGHT..=MAX_PANEL_HEIGHT).contains(&estimated),
-                "{label}: estimate {estimated} out of [{MIN_PANEL_HEIGHT}, {MAX_PANEL_HEIGHT}]"
-            );
         }
-
         let size = panel_viewport(estimated);
-        let payload = FixPanelContent {
-            reason: FallbackReason::LargeRewrite {
-                distance_percent: Some(38),
-            },
-            suggested_text,
-            detail: detail.map(ToOwned::to_owned),
-        };
         let channel = HostChannel::new();
         channel
             .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
             .expect("send height parity payload");
         let mut app = start_core_text(fix_panel_root(), size, ColorScheme::Light, channel);
-        app.wait_for("Large rewrite")
+        app.wait_for(payload.title())
             .expect("expected panel rendered");
 
+        assert_no_scroll_nodes(app.screen(), label);
         assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
-
-        let nodes = app.screen().layout_nodes();
-        let body = find_layout_node(&nodes, "fix-panel-body");
-        let scroll_node = nodes
-            .iter()
-            .find(|node| node.parent == body.id && node.scroll.is_some())
-            .expect("expected Scroll node inside fix-panel-body");
-        let content_height = scroll_node
-            .scroll
-            .as_ref()
-            .and_then(|scroll| scroll.content_size)
-            .map_or(0.0, |content| content.height.0);
-        let viewport_height = scroll_node.bounds.size.height.0;
-
-        if expect_scroll {
-            assert!(
-                content_height > viewport_height,
-                "{label}: expected long draft to scroll inside MAX_PANEL_HEIGHT (content={content_height}, viewport={viewport_height})"
-            );
-        } else {
-            assert!(
-                content_height <= viewport_height + LAYOUT_TOLERANCE,
-                "{label}: expected draft to fit without vertical scrolling at estimated height {estimated} (content={content_height}, viewport={viewport_height})"
-            );
-        }
     }
+
+    // Confirm dictionary pill height estimate handles max 5 choices.
+    let dict_capped = DictionaryChoicesContent {
+        paragraph_index: 0,
+        span_index: 0,
+        start_utf16: 0,
+        end_utf16: 3,
+        original: String::from("teh"),
+        choices: (0..8).map(|i| format!("choice{i}")).collect(),
+        explanation: DictionaryChoicesContent::default_explanation("teh"),
+        detail: Some(String::from("Top 5 shown.")),
+    };
+    let h = estimate_payload_height(&FixPanelPayload::DictionaryChoices(dict_capped));
+    assert!(
+        (MIN_PANEL_HEIGHT..=MAX_PANEL_HEIGHT).contains(&h),
+        "expected capped dictionary height within bounds, got {h}"
+    );
+    let _ = estimate_panel_height(&long_scrolling_text(), Some("detail"));
 }
 
 #[test]
@@ -512,292 +1157,5 @@ fn print_batch_trace_helper_formats_coretext_batches() {
     assert!(
         formatted.contains("step-check: 1 items"),
         "expected formatted print_batch header, got {formatted:?}"
-    );
-}
-
-fn sample_suggestion() -> SuggestionContent {
-    SuggestionContent {
-        paragraph_index: 1,
-        span_index: 2,
-        start_utf16: 10,
-        end_utf16: 13,
-        original: String::from("teh"),
-        replacement: String::from("the"),
-        explanation: String::from("Replace \"teh\" with \"the\"."),
-        detail: Some(String::from("Spelling error in paragraph 2.")),
-    }
-}
-
-struct RecordedPosts {
-    applied: Arc<Mutex<Vec<SuggestionContent>>>,
-    copied: Arc<Mutex<Vec<String>>>,
-    dismissed: Arc<Mutex<usize>>,
-}
-
-fn record_channel_posts(channel: &HostChannel) -> RecordedPosts {
-    let applied = Arc::new(Mutex::new(Vec::<SuggestionContent>::new()));
-    let copied = Arc::new(Mutex::new(Vec::<String>::new()));
-    let dismissed = Arc::new(Mutex::new(0usize));
-
-    let applied_slot = Arc::clone(&applied);
-    channel.handle(FIX_PANEL_POST_APPLY, move |call| {
-        if let Some(suggestion) = SuggestionContent::from_json(call.data()) {
-            applied_slot.lock().expect("applied lock").push(suggestion);
-        }
-    });
-    let copied_slot = Arc::clone(&copied);
-    channel.handle(FIX_PANEL_POST_COPY, move |call| {
-        if let Some(value) = call.data().get("text").and_then(serde_json::Value::as_str) {
-            copied_slot
-                .lock()
-                .expect("copied lock")
-                .push(value.to_owned());
-        }
-    });
-    let dismissed_slot = Arc::clone(&dismissed);
-    channel.handle(FIX_PANEL_POST_DISMISS, move |_call| {
-        *dismissed_slot.lock().expect("dismissed lock") += 1;
-    });
-
-    RecordedPosts {
-        applied,
-        copied,
-        dismissed,
-    }
-}
-
-#[test]
-fn headless_suggestion_mode_emits_apply_dismiss_and_switches_with_fallback() {
-    let channel = HostChannel::new();
-    let posts = record_channel_posts(&channel);
-
-    let suggestion = sample_suggestion();
-    let payload = FixPanelPayload::Suggestion(suggestion.clone());
-    channel
-        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
-        .expect("send initial suggestion payload");
-
-    let mut app = start_core_text(
-        fix_panel_root(),
-        panel_viewport(estimate_payload_height(&payload)),
-        ColorScheme::Light,
-        channel,
-    );
-    app.wait_for("Suggested fix")
-        .expect("expected Suggested fix heading");
-    assert!(app.shows("Suggestion"), "expected Suggestion badge");
-    assert!(app.shows("Original"), "expected Original label");
-    assert!(app.shows("Suggested"), "expected Suggested label");
-    assert!(app.shows("teh"), "expected original snippet");
-    assert!(app.shows("the"), "expected replacement snippet");
-    assert!(app.shows("Apply"), "expected Apply button");
-    assert!(app.shows("Dismiss"), "expected Dismiss button");
-    assert!(
-        !app.shows("Copy"),
-        "expected Copy hidden in suggestion mode"
-    );
-
-    app.press("role:button[Apply suggested fix]")
-        .expect("Apply button should be accessible by role and label");
-    app.wait_until(
-        "Apply post arrives on HostChannel",
-        Duration::from_secs(1),
-        |_| !posts.applied.lock().expect("applied lock").is_empty(),
-    )
-    .expect("Apply post should arrive on HostChannel");
-    assert_eq!(
-        *posts.applied.lock().expect("applied lock"),
-        vec![suggestion],
-        "expected Apply post to carry full SuggestionContent"
-    );
-
-    app.press("role:button[Dismiss]")
-        .expect("Dismiss button should be accessible by role and label");
-    app.wait_until(
-        "Dismiss post arrives on HostChannel",
-        Duration::from_secs(1),
-        |_| *posts.dismissed.lock().expect("dismissed lock") == 1,
-    )
-    .expect("Dismiss post should arrive on HostChannel");
-
-    let fallback = FixPanelContent {
-        reason: FallbackReason::RichDraftMentionGuard,
-        suggested_text: String::from("Hi @alice, ready to ship."),
-        detail: Some(String::from("Overlaps mention node.")),
-    };
-    show_payload(&mut app, &fallback);
-    assert!(app.shows("Copy"), "expected Copy button in fallback mode");
-    assert!(
-        !app.shows("Apply"),
-        "expected Apply hidden in fallback mode"
-    );
-
-    app.press("role:button[Copy suggested fix]")
-        .expect("Copy button should be accessible after mode switch");
-    app.wait_until(
-        "Copy post arrives after mode switch",
-        Duration::from_secs(1),
-        |_| !posts.copied.lock().expect("copied lock").is_empty(),
-    )
-    .expect("Copy post should arrive on HostChannel");
-    assert_eq!(
-        *posts.copied.lock().expect("copied lock"),
-        vec![String::from("Hi @alice, ready to ship.")],
-        "expected Copy post to carry fallback suggested text"
-    );
-
-    let insertion = FixPanelPayload::Suggestion(SuggestionContent {
-        paragraph_index: 0,
-        span_index: 0,
-        start_utf16: 5,
-        end_utf16: 5,
-        original: String::new(),
-        replacement: String::from("very"),
-        explanation: SuggestionContent::default_explanation("", "very"),
-        detail: None,
-    });
-    app.send_host_event(FIX_PANEL_EVENT_SHOW, insertion.to_json())
-        .expect("send insertion suggestion payload");
-    app.wait_for("(none)")
-        .expect("expected insertion placeholder for empty original");
-    assert!(app.shows("very"), "expected replacement snippet");
-    assert!(app.shows("Apply"), "expected Apply restored");
-}
-
-fn assert_suggestion_layout_a11y_and_contrast(scheme: ColorScheme, suggestion: &SuggestionContent) {
-    let payload = FixPanelPayload::Suggestion(suggestion.clone());
-    let size = panel_viewport(estimate_payload_height(&payload));
-    let channel = HostChannel::new();
-    channel
-        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
-        .expect("send suggestion payload");
-    let mut app = start_core_text(fix_panel_root(), size, scheme, channel);
-    app.wait_for("Suggested fix")
-        .expect("expected Suggested fix rendered");
-
-    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
-
-    let root_a11y =
-        accessibility_tree(app.screen(), None).expect("accessibility root should exist");
-    assert_labeled_controls(&root_a11y);
-    assert!(
-        find_accessibility_node(
-            &root_a11y,
-            AccessibilityRole::Dialog,
-            "Slacker fix suggestion"
-        )
-        .is_some(),
-        "{scheme:?}: expected Dialog role with label"
-    );
-    assert!(
-        find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Dismiss").is_some(),
-        "{scheme:?}: expected Dismiss button in a11y tree"
-    );
-    assert!(
-        find_accessibility_node(&root_a11y, AccessibilityRole::Button, "Apply suggested fix")
-            .is_some(),
-        "{scheme:?}: expected Apply button in a11y tree"
-    );
-
-    assert_text_contrast(
-        app.screen(),
-        "text:Suggested fix",
-        "id:fix-panel-root",
-        WCAG_AA_NORMAL,
-        &format!("{scheme:?} suggestion title"),
-    );
-    let expected_orig = if suggestion.original.is_empty() {
-        "(none)"
-    } else {
-        &suggestion.original
-    };
-    let expected_repl = if suggestion.replacement.is_empty() {
-        "(delete)"
-    } else {
-        &suggestion.replacement
-    };
-    assert_text_contrast(
-        app.screen(),
-        &format!("id:fix-panel-original >> text:{expected_orig}"),
-        "id:fix-panel-body",
-        WCAG_AA_NORMAL,
-        &format!("{scheme:?} suggestion original text"),
-    );
-    assert_text_contrast(
-        app.screen(),
-        &format!("id:fix-panel-replacement >> text:{expected_repl}"),
-        "id:fix-panel-body",
-        WCAG_AA_NORMAL,
-        &format!("{scheme:?} suggestion replacement text"),
-    );
-    assert_text_contrast(
-        app.screen(),
-        "id:fix-panel-apply >> text:Apply",
-        "id:fix-panel-apply",
-        WCAG_AA_NORMAL,
-        &format!("{scheme:?} Apply button"),
-    );
-    assert_text_contrast(
-        app.screen(),
-        "id:fix-panel-dismiss >> text:Dismiss",
-        "id:fix-panel-dismiss",
-        WCAG_AA_NORMAL,
-        &format!("{scheme:?} Dismiss button"),
-    );
-}
-
-#[test]
-fn fix_panel_suggestion_mode_passes_layout_a11y_and_contrast() {
-    let cases = [
-        sample_suggestion(),
-        SuggestionContent {
-            paragraph_index: 0,
-            span_index: 1,
-            start_utf16: 4,
-            end_utf16: 9,
-            original: String::from("extra"),
-            replacement: String::new(),
-            explanation: SuggestionContent::default_explanation("extra", ""),
-            detail: None,
-        },
-    ];
-    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
-        for suggestion in &cases {
-            assert_suggestion_layout_a11y_and_contrast(scheme, suggestion);
-        }
-    }
-}
-
-#[test]
-fn fix_panel_suggestion_mode_theme_switch_and_dedup_stay_bounded() {
-    let payload = FixPanelPayload::Suggestion(sample_suggestion());
-    let size = panel_viewport(estimate_payload_height(&payload));
-    let channel = HostChannel::new();
-    channel
-        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
-        .expect("send initial suggestion payload");
-    let mut app = start_core_text(fix_panel_root(), size, ColorScheme::Light, channel);
-    app.wait_for("Suggested fix")
-        .expect("expected initial suggestion");
-
-    let ((), switch_work) = measure_work(&mut app, |app| {
-        set_color_scheme(app, ColorScheme::Dark);
-    });
-    assert!(
-        switch_work.commits > 0,
-        "expected Light->Dark switch to commit updates: {switch_work:?}"
-    );
-    assert_eq!(
-        switch_work.text_measures, 0,
-        "expected Light->Dark switch not to re-measure unchanged text: {switch_work:?}"
-    );
-
-    let ((), dup_work) = measure_work(&mut app, |app| {
-        app.send_host_event(FIX_PANEL_EVENT_SHOW, payload.to_json())
-            .expect("resend identical suggestion payload");
-    });
-    assert_eq!(
-        dup_work.commits, 0,
-        "expected resending identical suggestion payload to skip commits: {dup_work:?}"
     );
 }

@@ -1,10 +1,11 @@
 # Fix Panel (`crates/ui/src/fix_panel.rs`)
 
-- **Status:** final
 - **Beads:** `slacker-540`, `slacker-1eo`, `slacker-4pn`, `slacker-sif`, `slacker-edg`, `slacker-ecc`
 - **Fixtures:** `crates/test/src/fixtures.rs` (`fix-panel-*`)
 - **Tier 1 Suite:** `crates/test/tests/fix_panel.rs`
 - **Tier 2 Suite:** `crates/test/visual/fix-panel.test.ts`
+- **Status:**
+  - [x] `[OPEN]`
 
 ## Intent
 
@@ -93,14 +94,14 @@ Every row has a matching kebab-case fixture in `crates/test/src/fixtures.rs` and
 ## Verification
 
 - **Tier 1 (`mise run check`):**
-  - [ ] All fixtures pass `crates/test/src/lint.rs` (`assert_clean_layout`, CoreText height parity, `assert_text_contrast` including Light/Dark diff span fg/tint pairs, `assert_theme_differs`, `assert_labeled_controls`, `UiTypeScale` font sizes, and zero scroll containers).
-  - [ ] `WorkDelta` (`measure_work`) stays within budget on state transitions and variant stepping.
-  - [ ] `HostChannel` & local-interaction tests cover `fix_panel.show` (including variant-index reset), click-to-apply diff (`fix_panel.apply`), dictionary pill click-to-apply and 5-item cap, `fix_panel.ignore` (soft-ignore), fallback hover-disabled non-clickable preview, `fix_panel.copy` (full `suggested_text` on truncated snippet), `[×]` `fix_panel.dismiss` (close without ignoring), and `<` / `>` variant cycling bounds.
+  - [x] All fixtures pass `crates/test/src/lint.rs` (`assert_clean_layout`, CoreText height parity, `assert_text_contrast` including Light/Dark diff span fg/tint pairs, `assert_theme_differs`, `assert_labeled_controls`, `UiTypeScale` font sizes, and zero scroll containers).
+  - [x] `WorkDelta` (`measure_work`) stays within budget on state transitions and variant stepping.
+  - [x] `HostChannel` & local-interaction tests cover `fix_panel.show` (including variant-index reset), click-to-apply diff (`fix_panel.apply`), dictionary pill click-to-apply and 5-item cap, `fix_panel.ignore` (soft-ignore), fallback hover-disabled non-clickable preview, `fix_panel.copy` (full `suggested_text` on truncated snippet), `[×]` `fix_panel.dismiss` (close without ignoring), and `<` / `>` variant cycling bounds.
 - **Tier 2 (`mise run visual-test -- --filter "fix panel" --reporter json`):**
   - [x] Drives `VisualHarness` via `harness.show` / `app.host.send(...)` (no `host.handlers` in `nsh test --target macos`).
-  - [ ] All dictionary pills, click-to-apply diffs, `Ignore`, variant-cycling (`<` / `>`), `[×]` close, and fallback `Copy` controls pass pointer hit-testing (no `ERR_NSH_TEST_COVERED`) in Light and Dark; hover highlight appears on clickable suggestions/pills and stays disabled on fallback previews.
-  - [ ] Keyboard focus order matches visual top-to-bottom / left-to-right order.
-  - [ ] Screenshots in `crates/test/artifacts/` visually inspected in `Light` and `Dark`.
+  - [x] All dictionary pills, click-to-apply diffs, `Ignore`, variant-cycling (`<` / `>`), `[×]` close, and fallback `Copy` controls pass pointer hit-testing (no `ERR_NSH_TEST_COVERED`) in Light and Dark; hover highlight appears on clickable suggestions/pills and stays disabled on fallback previews.
+  - [x] Keyboard focus order matches visual top-to-bottom / left-to-right order.
+  - [x] Screenshots in `crates/test/artifacts/` visually inspected in `Light` and `Dark`.
 - **Storybook (`mise run storybook`):**
   - [ ] All `fix-panel-*` fixtures visually reviewed across `Light` / `Dark` and `UiTypeScale` (`+/-`, `12pt`–`24pt`).
 - **Tier 3 (`mise run app-test` — milestone only):**

@@ -1056,7 +1056,7 @@ fn verify_dismiss_action_step(
     let dismiss_show_seq = slacker.send_command(show_cmd.clone())?;
     let dismiss_before = slacker.wait_for_state(dismiss_show_seq, STATE_TIMEOUT)?;
     thread::sleep(SETTLE_DELAY);
-    let dismiss_btn = find_ax_button(probe_script, dismiss_before.pid, &["Dismiss"])?;
+    let dismiss_btn = find_ax_button(probe_script, dismiss_before.pid, &["Close"])?;
     click_point(
         probe_script,
         dismiss_btn.cg_center_x,
@@ -1073,7 +1073,7 @@ fn verify_dismiss_action_step(
         &after_dismiss_target,
     )?;
     println!(
-        "  OK: Dismiss button hid panel (dismiss_count {} -> {}), preserved focus & selection",
+        "  OK: Close button hid panel (dismiss_count {} -> {}), preserved focus & selection",
         dismiss_before.dismiss_count, after_dismiss_state.dismiss_count
     );
     Ok(())
@@ -1670,15 +1670,15 @@ fn verify_dismiss_preserved_focus(
     after_target: &TargetSnapshot,
 ) -> Result<(), String> {
     if after_state.fix_panel.visible {
-        return Err("FixPanel remained visible after clicking Dismiss".to_owned());
+        return Err("FixPanel remained visible after clicking Close".to_owned());
     }
     if after_state.dismiss_count <= before_state.dismiss_count {
         return Err(format!(
-            "dismiss_count did not increment after clicking Dismiss ({} -> {})",
+            "dismiss_count did not increment after clicking Close ({} -> {})",
             before_state.dismiss_count, after_state.dismiss_count
         ));
     }
-    verify_focus_and_selection_preserved("clicking Dismiss", before_target, after_target)
+    verify_focus_and_selection_preserved("clicking Close", before_target, after_target)
 }
 
 fn verify_overlay_invariants(

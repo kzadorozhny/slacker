@@ -4,9 +4,17 @@
 //! the target field's clipped visible frame (ADR 0009). Explicitly renders no
 //! floating field button, badge, background card, or hit-testable chrome.
 
-use std::{cell::RefCell, ptr::NonNull, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::c_void,
+    ptr::{self, NonNull},
+    rc::{Rc, Weak},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -18,6 +26,13 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_application_services::AXUIElement;
+use objc2_core_foundation::{
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventTapProxy, CGEventType,
+};
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
 use slacker_ui::{
     OverlayRect, UNDERLINE_CORNER_RADIUS, UNDERLINE_HEIGHT, UNDERLINE_RGBA, UnderlineSegment,
@@ -28,8 +43,9 @@ use crate::active_editor::engine::{DraftKind, SuggestionSnapshot, SuggestionSpan
 use crate::active_editor::hit_test::{HitTestEvent, HitTestState, UnderlineHit, hit_test_segments};
 use crate::ax::{
     AppInstance, BoundsOffsetMode, BoundsStrategy, RangeSpan, Rect, ResolvedSpanBounds,
-    SpanBoundsResult, SpanKind, resolve_span_bounds,
+    SpanBoundsResult, SpanKind, primary_screen_height, resolve_span_bounds,
 };
+use crate::prefs::FixPanelTriggerMode;
 
 /// Window level sitting just beneath popups (`NSPopUpMenuWindowLevel`) while staying
 /// above normal and full-screen target windows.
@@ -448,32 +464,75 @@ impl UnderlineView {
 type HoverCallback = Rc<dyn Fn(Option<UnderlineHit>)>;
 type ClickCallback = Rc<dyn Fn(UnderlineHit)>;
 
+static NEXT_TAP_ID: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    /// Main-thread registry so CoreGraphics `CGEventTap` C callbacks can reach
+    /// active underline hit-test state without raw pointer aliasing or `Send`.
+    static TAP_REGISTRY: RefCell<HashMap<usize, Weak<RefCell<HitContextInner>>>> =
+        RefCell::new(HashMap::new());
+}
+
+struct RightClickTap {
+    id: usize,
+    port: CFRetained<CFMachPort>,
+    source: CFRetained<CFRunLoopSource>,
+}
+
+impl Drop for RightClickTap {
+    fn drop(&mut self) {
+        TAP_REGISTRY.with_borrow_mut(|registry| {
+            registry.remove(&self.id);
+        });
+        if let Some(run_loop) = CFRunLoop::main() {
+            // SAFETY: `kCFRunLoopCommonModes` is an immutable CoreFoundation constant.
+            let mode = unsafe { kCFRunLoopCommonModes };
+            run_loop.remove_source(Some(&self.source), mode);
+        }
+        self.port.invalidate();
+    }
+}
+
 #[derive(Default)]
 struct HitContextInner {
     field_id: Option<u64>,
     visible_frame: Option<Rect>,
     segments: Vec<UnderlineSegment>,
     hit_state: HitTestState,
+    trigger_mode: FixPanelTriggerMode,
+    primary_screen_height: Option<f64>,
+    suppress_next_right_up: bool,
     on_hover: Option<HoverCallback>,
     on_click: Option<ClickCallback>,
+    on_right_click: Option<ClickCallback>,
     mouse_move_monitor: Option<Retained<AnyObject>>,
     mouse_down_monitor: Option<Retained<AnyObject>>,
+    right_click_fallback_monitor: Option<Retained<AnyObject>>,
+    right_click_tap: Option<RightClickTap>,
 }
 
 impl HitContextInner {
     fn has_callbacks(&self) -> bool {
-        self.on_hover.is_some() || self.on_click.is_some()
+        self.on_hover.is_some() || self.on_click.is_some() || self.on_right_click.is_some()
     }
 
-    fn take_monitors(&mut self) -> [Option<Retained<AnyObject>>; 2] {
-        [
-            self.mouse_move_monitor.take(),
-            self.mouse_down_monitor.take(),
-        ]
+    fn take_monitors(&mut self) -> ([Option<Retained<AnyObject>>; 3], Option<RightClickTap>) {
+        (
+            [
+                self.mouse_move_monitor.take(),
+                self.mouse_down_monitor.take(),
+                self.right_click_fallback_monitor.take(),
+            ],
+            self.right_click_tap.take(),
+        )
     }
 }
 
-fn remove_hit_monitors(monitors: [Option<Retained<AnyObject>>; 2]) {
+fn remove_hit_monitors(
+    monitors: [Option<Retained<AnyObject>>; 3],
+    right_click_tap: Option<RightClickTap>,
+) {
+    drop(right_click_tap);
     for monitor in monitors.into_iter().flatten() {
         // SAFETY: each monitor token was returned by `NSEvent::addGlobalMonitorForEventsMatchingMask_handler`
         // and is removed exactly once.
@@ -487,6 +546,7 @@ fn dispatch_hit_event(
     event: HitTestEvent,
     on_hover: Option<HoverCallback>,
     on_click: Option<ClickCallback>,
+    on_right_click: Option<ClickCallback>,
 ) {
     match event {
         HitTestEvent::HoverChanged(hit) => {
@@ -499,7 +559,155 @@ fn dispatch_hit_event(
                 cb(hit);
             }
         }
+        HitTestEvent::RightClicked(hit) => {
+            if let Some(cb) = on_right_click {
+                cb(hit);
+            }
+        }
     }
+}
+
+/// Converts a CoreGraphics top-left screen point into `AppKit` bottom-left coordinates.
+const fn cg_point_to_appkit(x: f64, y: f64, primary_height: f64) -> (f64, f64) {
+    (x, primary_height - y)
+}
+
+const fn event_mask_for_type(event_type: CGEventType) -> CGEventMask {
+    1_u64 << event_type.0
+}
+
+unsafe extern "C-unwind" fn right_click_tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: NonNull<CGEvent>,
+    user_info: *mut c_void,
+) -> *mut CGEvent {
+    let tap_id = user_info.addr();
+    let Some(ctx_rc) =
+        TAP_REGISTRY.with_borrow(|registry| registry.get(&tap_id).and_then(Weak::upgrade))
+    else {
+        return event.as_ptr();
+    };
+
+    if event_type == CGEventType::TapDisabledByTimeout
+        || event_type == CGEventType::TapDisabledByUserInput
+    {
+        if let Ok(ctx) = ctx_rc.try_borrow()
+            && let Some(tap) = ctx.right_click_tap.as_ref()
+        {
+            CGEvent::tap_enable(&tap.port, true);
+        }
+        return event.as_ptr();
+    }
+
+    if event_type == CGEventType::RightMouseUp {
+        let suppress = ctx_rc
+            .try_borrow_mut()
+            .is_ok_and(|mut ctx| std::mem::replace(&mut ctx.suppress_next_right_up, false));
+        return if suppress {
+            ptr::null_mut()
+        } else {
+            event.as_ptr()
+        };
+    }
+
+    if event_type != CGEventType::RightMouseDown {
+        return event.as_ptr();
+    }
+
+    // SAFETY: CoreGraphics passes a valid `CGEvent` pointer for the duration of the callback.
+    let cg_loc = CGEvent::location(Some(unsafe { event.as_ref() }));
+    let hit = {
+        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
+            return event.as_ptr();
+        };
+        if ctx.trigger_mode != FixPanelTriggerMode::RightClick {
+            return event.as_ptr();
+        }
+        let Some(screen_h) = ctx.primary_screen_height else {
+            return event.as_ptr();
+        };
+        let (x, y) = cg_point_to_appkit(cg_loc.x, cg_loc.y, screen_h);
+        let ctx = &mut *ctx;
+        let hit_event =
+            ctx.hit_state
+                .on_right_mouse_down(&ctx.segments, ctx.visible_frame, ctx.field_id, x, y);
+        if let Some(HitTestEvent::RightClicked(hit)) = hit_event {
+            ctx.suppress_next_right_up = true;
+            Some(hit)
+        } else {
+            None
+        }
+    };
+
+    if let Some(hit) = hit {
+        // Dispatch asynchronously by registry ID so the CGEventTap returns immediately
+        // without re-entrancy and only `Send + 'static` values cross `exec_async`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            DispatchQueue::main().exec_async(move || {
+                let cb = TAP_REGISTRY.with_borrow(|registry| {
+                    registry
+                        .get(&tap_id)
+                        .and_then(Weak::upgrade)
+                        .and_then(|rc| rc.borrow().on_right_click.as_ref().map(Rc::clone))
+                });
+                if let Some(cb) = cb {
+                    cb(hit);
+                }
+            });
+        }));
+        return ptr::null_mut();
+    }
+
+    event.as_ptr()
+}
+
+fn create_right_click_tap(ctx_rc: &Rc<RefCell<HitContextInner>>) -> Option<RightClickTap> {
+    let id = NEXT_TAP_ID.fetch_add(1, Ordering::Relaxed);
+    TAP_REGISTRY.with_borrow_mut(|registry| {
+        registry.insert(id, Rc::downgrade(ctx_rc));
+    });
+    let mask = event_mask_for_type(CGEventType::RightMouseDown)
+        | event_mask_for_type(CGEventType::RightMouseUp);
+    // SAFETY: `SessionEventTap` with `DefaultTap` is a public CoreGraphics API that
+    // requires Accessibility trust (already required by live active-editor integration).
+    // `id` is a strict-provenance integer key looked up in `TAP_REGISTRY`, and `Drop`
+    // removes it before invalidating the port.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(right_click_tap_callback),
+            ptr::without_provenance_mut(id),
+        )
+    };
+    let Some(port) = port else {
+        TAP_REGISTRY.with_borrow_mut(|registry| {
+            registry.remove(&id);
+        });
+        return None;
+    };
+    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
+        port.invalidate();
+        TAP_REGISTRY.with_borrow_mut(|registry| {
+            registry.remove(&id);
+        });
+        return None;
+    };
+    let Some(run_loop) = CFRunLoop::main() else {
+        port.invalidate();
+        TAP_REGISTRY.with_borrow_mut(|registry| {
+            registry.remove(&id);
+        });
+        return None;
+    };
+    // SAFETY: `kCFRunLoopCommonModes` is an immutable CoreFoundation constant.
+    let mode = unsafe { kCFRunLoopCommonModes };
+    run_loop.add_source(Some(&source), mode);
+    CGEvent::tap_enable(&port, true);
+    Some(RightClickTap { id, port, source })
 }
 
 /// Live `AppKit` window properties reported for Tier 3 smoke verification (`slacker-b87`).
@@ -593,6 +801,36 @@ impl UnderlineOverlay {
     pub(crate) fn on_click(&self, callback: impl Fn(UnderlineHit) + 'static) {
         self.hit_ctx.borrow_mut().on_click = Some(Rc::new(callback));
         if self.state.is_visible() {
+            self.install_hit_monitors();
+        }
+    }
+
+    /// Registers a callback invoked when the user right-clicks an active underline span.
+    ///
+    /// In [`FixPanelTriggerMode::RightClick`], a public CoreGraphics `SessionEventTap`
+    /// intercepts and consumes right-clicks over active underlines so the target app
+    /// does not move the editor caret or show its native context menu.
+    pub(crate) fn on_right_click(&self, callback: impl Fn(UnderlineHit) + 'static) {
+        self.hit_ctx.borrow_mut().on_right_click = Some(Rc::new(callback));
+        if self.state.is_visible() {
+            self.install_hit_monitors();
+        }
+    }
+
+    /// Updates the active trigger mode controlling whether right-clicks over
+    /// underlines are intercepted and consumed.
+    pub(crate) fn set_trigger_mode(&self, mode: FixPanelTriggerMode) {
+        let should_sync = {
+            let mut ctx = self.hit_ctx.borrow_mut();
+            if ctx.trigger_mode == mode {
+                false
+            } else {
+                ctx.trigger_mode = mode;
+                ctx.suppress_next_right_up = false;
+                true
+            }
+        };
+        if should_sync && self.state.is_visible() {
             self.install_hit_monitors();
         }
     }
@@ -765,26 +1003,120 @@ impl UnderlineOverlay {
     }
 
     fn install_hit_monitors(&self) {
-        let should_install = {
-            let ctx = self.hit_ctx.borrow();
-            ctx.has_callbacks()
+        let (install_mouse, install_right_click, drop_right_click) = {
+            let mut ctx = self.hit_ctx.borrow_mut();
+            ctx.primary_screen_height = primary_screen_height(self.mtm);
+            let install_mouse = ctx.has_callbacks()
                 && ctx.mouse_move_monitor.is_none()
-                && ctx.mouse_down_monitor.is_none()
+                && ctx.mouse_down_monitor.is_none();
+            let wants_right_tap =
+                ctx.trigger_mode == FixPanelTriggerMode::RightClick && ctx.on_right_click.is_some();
+            let has_right =
+                ctx.right_click_tap.is_some() || ctx.right_click_fallback_monitor.is_some();
+            let install_right = wants_right_tap && !has_right;
+            let drop_right = if wants_right_tap {
+                (None, None)
+            } else {
+                (
+                    ctx.right_click_fallback_monitor.take(),
+                    ctx.right_click_tap.take(),
+                )
+            };
+            (install_mouse, install_right, drop_right)
         };
-        if !should_install {
-            return;
+        if drop_right_click.0.is_some() || drop_right_click.1.is_some() {
+            remove_hit_monitors([None, None, drop_right_click.0], drop_right_click.1);
         }
 
-        let weak_move = Rc::downgrade(&self.hit_ctx);
-        let move_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
-            let Some(ctx_rc) = weak_move.upgrade() else {
+        if install_mouse {
+            let weak_move = Rc::downgrade(&self.hit_ctx);
+            let move_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
+                let Some(ctx_rc) = weak_move.upgrade() else {
+                    return;
+                };
+                let loc = NSEvent::mouseLocation();
+                let (event, on_hover) = {
+                    let mut ctx = ctx_rc.borrow_mut();
+                    let ctx = &mut *ctx;
+                    let event = ctx.hit_state.on_mouse_moved(
+                        &ctx.segments,
+                        ctx.visible_frame,
+                        ctx.field_id,
+                        loc.x,
+                        loc.y,
+                    );
+                    let cb = event
+                        .as_ref()
+                        .and_then(|_| ctx.on_hover.as_ref().map(Rc::clone));
+                    (event, cb)
+                };
+                if let Some(event) = event {
+                    dispatch_hit_event(event, on_hover, None, None);
+                }
+            });
+            let mouse_move_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::MouseMoved,
+                &move_block,
+            );
+
+            let weak_down = Rc::downgrade(&self.hit_ctx);
+            let down_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
+                let Some(ctx_rc) = weak_down.upgrade() else {
+                    return;
+                };
+                let loc = NSEvent::mouseLocation();
+                let (event, on_click) = {
+                    let mut ctx = ctx_rc.borrow_mut();
+                    let ctx = &mut *ctx;
+                    let event = ctx.hit_state.on_mouse_down(
+                        &ctx.segments,
+                        ctx.visible_frame,
+                        ctx.field_id,
+                        loc.x,
+                        loc.y,
+                    );
+                    let cb = event
+                        .as_ref()
+                        .and_then(|_| ctx.on_click.as_ref().map(Rc::clone));
+                    (event, cb)
+                };
+                if let Some(event) = event {
+                    dispatch_hit_event(event, None, on_click, None);
+                }
+            });
+            let mouse_down_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown,
+                &down_block,
+            );
+
+            let mut ctx = self.hit_ctx.borrow_mut();
+            ctx.mouse_move_monitor = mouse_move_monitor;
+            ctx.mouse_down_monitor = mouse_down_monitor;
+        }
+
+        if install_right_click {
+            self.install_right_click_monitor();
+        }
+    }
+
+    fn install_right_click_monitor(&self) {
+        if let Some(tap) = create_right_click_tap(&self.hit_ctx) {
+            self.hit_ctx.borrow_mut().right_click_tap = Some(tap);
+            return;
+        }
+        log::warn!(
+            "CGEventTap unavailable for right-click trigger; falling back to passive monitor"
+        );
+        let weak_right = Rc::downgrade(&self.hit_ctx);
+        let right_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
+            let Some(ctx_rc) = weak_right.upgrade() else {
                 return;
             };
             let loc = NSEvent::mouseLocation();
-            let (event, on_hover) = {
+            let (event, on_right_click) = {
                 let mut ctx = ctx_rc.borrow_mut();
                 let ctx = &mut *ctx;
-                let event = ctx.hit_state.on_mouse_moved(
+                let event = ctx.hit_state.on_right_mouse_down(
                     &ctx.segments,
                     ctx.visible_frame,
                     ctx.field_id,
@@ -793,51 +1125,18 @@ impl UnderlineOverlay {
                 );
                 let cb = event
                     .as_ref()
-                    .and_then(|_| ctx.on_hover.as_ref().map(Rc::clone));
+                    .and_then(|_| ctx.on_right_click.as_ref().map(Rc::clone));
                 (event, cb)
             };
             if let Some(event) = event {
-                dispatch_hit_event(event, on_hover, None);
+                dispatch_hit_event(event, None, None, on_right_click);
             }
         });
-        let mouse_move_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-            NSEventMask::MouseMoved,
-            &move_block,
+        let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+            NSEventMask::RightMouseDown,
+            &right_block,
         );
-
-        let weak_down = Rc::downgrade(&self.hit_ctx);
-        let down_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
-            let Some(ctx_rc) = weak_down.upgrade() else {
-                return;
-            };
-            let loc = NSEvent::mouseLocation();
-            let (event, on_click) = {
-                let mut ctx = ctx_rc.borrow_mut();
-                let ctx = &mut *ctx;
-                let event = ctx.hit_state.on_mouse_down(
-                    &ctx.segments,
-                    ctx.visible_frame,
-                    ctx.field_id,
-                    loc.x,
-                    loc.y,
-                );
-                let cb = event
-                    .as_ref()
-                    .and_then(|_| ctx.on_click.as_ref().map(Rc::clone));
-                (event, cb)
-            };
-            if let Some(event) = event {
-                dispatch_hit_event(event, None, on_click);
-            }
-        });
-        let mouse_down_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-            NSEventMask::LeftMouseDown,
-            &down_block,
-        );
-
-        let mut ctx = self.hit_ctx.borrow_mut();
-        ctx.mouse_move_monitor = mouse_move_monitor;
-        ctx.mouse_down_monitor = mouse_down_monitor;
+        self.hit_ctx.borrow_mut().right_click_fallback_monitor = monitor;
     }
 
     fn apply_action(&self, action: OverlayAction) {
@@ -872,26 +1171,28 @@ impl UnderlineOverlay {
                 self.panel.orderFrontRegardless();
                 self.install_hit_monitors();
                 if let Some(event) = stale_hover_event {
-                    dispatch_hit_event(event, on_hover, None);
+                    dispatch_hit_event(event, on_hover, None, None);
                 }
             }
             OverlayAction::Hide => {
-                let (monitors, clear_event, on_hover) = {
+                let (monitors, tap, clear_event, on_hover) = {
                     let mut ctx = self.hit_ctx.borrow_mut();
                     ctx.field_id = None;
                     ctx.visible_frame = None;
                     ctx.segments.clear();
+                    ctx.suppress_next_right_up = false;
                     let event = ctx.hit_state.clear();
                     let cb = event
                         .as_ref()
                         .and_then(|_| ctx.on_hover.as_ref().map(Rc::clone));
-                    (ctx.take_monitors(), event, cb)
+                    let (monitors, tap) = ctx.take_monitors();
+                    (monitors, tap, event, cb)
                 };
-                remove_hit_monitors(monitors);
+                remove_hit_monitors(monitors, tap);
                 self.view.set_draw_rects(Vec::new());
                 self.panel.orderOut(None);
                 if let Some(event) = clear_event {
-                    dispatch_hit_event(event, on_hover, None);
+                    dispatch_hit_event(event, on_hover, None, None);
                 }
             }
             OverlayAction::NoChange => {}
@@ -902,8 +1203,8 @@ impl UnderlineOverlay {
 impl Drop for UnderlineOverlay {
     fn drop(&mut self) {
         self.clear();
-        let monitors = self.hit_ctx.borrow_mut().take_monitors();
-        remove_hit_monitors(monitors);
+        let (monitors, tap) = self.hit_ctx.borrow_mut().take_monitors();
+        remove_hit_monitors(monitors, tap);
     }
 }
 
@@ -1121,5 +1422,11 @@ mod tests {
             None,
             "expected no hit after text change clears overlay"
         );
+    }
+
+    #[test]
+    fn converts_cg_event_point_to_appkit_coordinates() {
+        assert_eq!(cg_point_to_appkit(120.0, 200.0, 900.0), (120.0, 700.0));
+        assert_eq!(cg_point_to_appkit(0.0, 900.0, 900.0), (0.0, 0.0));
     }
 }

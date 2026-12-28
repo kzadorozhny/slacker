@@ -116,8 +116,7 @@ fn storybook_logs_all_host_actions_and_clears_log() {
     app.wait_for(FIX_PANEL_POST_APPLY)
         .expect("expected fix_panel.apply logged");
 
-    app.press("role:button[Dismiss]")
-        .expect("press Dismiss button");
+    app.press("role:button[Close]").expect("press Close button");
     app.wait_for(FIX_PANEL_POST_DISMISS)
         .expect("expected fix_panel.dismiss logged");
 
@@ -334,7 +333,11 @@ fn storybook_overlay_preview_interactive_select_apply_and_dismiss() {
     app.wait_for("Suggested fix")
         .expect("expected anchored suggestion popup opened");
     assert!(app.shows("recieve"), "expected original typo shown");
-    assert!(app.shows("receive"), "expected replacement shown");
+    assert!(
+        app.screen().texts().iter().any(|t| t.contains("receive")),
+        "expected replacement shown: {:?}",
+        app.screen().texts()
+    );
 
     app.press("role:button[Apply suggested fix]")
         .expect("press Apply in anchored suggestion popup");
@@ -346,12 +349,12 @@ fn storybook_overlay_preview_interactive_select_apply_and_dismiss() {
         .expect("press deletion underline bar");
     app.wait_for("Suggested fix")
         .expect("expected deletion suggestion popup opened");
-    app.press("role:button[Dismiss]")
-        .expect("press Dismiss in anchored suggestion popup");
+    app.press("role:button[Close]")
+        .expect("press Close in anchored suggestion popup");
     app.wait_for(FIX_PANEL_POST_DISMISS)
         .expect("expected fix_panel.dismiss logged");
     app.wait_for("Popup dismissed")
-        .expect("expected dismissed status after pressing Dismiss");
+        .expect("expected dismissed status after pressing Close");
 
     let nodes = app.screen().layout_nodes();
     assert!(
@@ -672,7 +675,7 @@ fn assert_preview_ui_font_scale(
             app.screen(),
             "id:fix-panel-header >> text:Mention protected",
         ),
-        scale.heading(),
+        scale.meta(),
         &format!("{label} fix panel title"),
     );
     assert_font_pt(
@@ -681,9 +684,9 @@ fn assert_preview_ui_font_scale(
         &format!("{label} fix panel body"),
     );
     assert_font_pt(
-        span_font_size(app.screen(), "id:fix-panel-dismiss >> text:Dismiss"),
-        scale.secondary(),
-        &format!("{label} fix panel dismiss button"),
+        span_font_size(app.screen(), "id:fix-panel-dismiss >> text:×"),
+        scale.body(),
+        &format!("{label} fix panel close button"),
     );
 
     // Settings preview

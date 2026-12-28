@@ -11,6 +11,7 @@ mod engine;
 mod hit_test;
 mod observer;
 mod overlay;
+mod soft_ignore;
 mod writeback;
 
 pub(crate) use coordinator::ActiveEditorCoordinator;

@@ -32,6 +32,7 @@ pub(crate) struct UnderlineHit {
 pub(crate) enum HitTestEvent {
     HoverChanged(Option<UnderlineHit>),
     Clicked(UnderlineHit),
+    RightClicked(UnderlineHit),
 }
 
 /// Returns the unpadded anchor rect covering both the underlined span and its bar.
@@ -171,6 +172,22 @@ impl HitTestState {
         let hit = hit_test_segments(segments, visible_frame?, field_id?, x, y)?;
         self.hovered = Some(hit.clone());
         Some(HitTestEvent::Clicked(hit))
+    }
+
+    /// Processes a right mouse-down event and emits [`HitTestEvent::RightClicked`]
+    /// when the click hits an active underline. Misses return `None` so right-clicks
+    /// pass straight through to the target app unmodified.
+    pub(crate) fn on_right_mouse_down(
+        &mut self,
+        segments: &[UnderlineSegment],
+        visible_frame: Option<Rect>,
+        field_id: Option<u64>,
+        x: f64,
+        y: f64,
+    ) -> Option<HitTestEvent> {
+        let hit = hit_test_segments(segments, visible_frame?, field_id?, x, y)?;
+        self.hovered = Some(hit.clone());
+        Some(HitTestEvent::RightClicked(hit))
     }
 
     /// Clears hover state when underlines hide, emitting `HoverChanged(None)` if
@@ -355,6 +372,22 @@ mod tests {
             state.hovered().map(|h| h.span_index),
             Some(0),
             "expected hovered state synced to clicked span"
+        );
+
+        // Right-click miss emits None; right-click hit emits RightClicked(1).
+        assert_eq!(
+            state.on_right_mouse_down(&segments, Some(visible), Some(3), 250.0, 150.0),
+            None,
+            "expected right-click outside segments to pass through"
+        );
+        let right_clicked =
+            state.on_right_mouse_down(&segments, Some(visible), Some(3), 90.0, 81.0);
+        assert!(
+            matches!(
+                right_clicked,
+                Some(HitTestEvent::RightClicked(ref hit)) if hit.span_index == 1
+            ),
+            "expected RightClicked(1), got {right_clicked:?}"
         );
 
         // Clearing while hovered emits HoverChanged(None) once.

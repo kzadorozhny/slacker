@@ -10,6 +10,7 @@
       "fix_panel.apply",
       "fix_panel.copy",
       "fix_panel.dismiss",
+      "fix_panel.ignore",
       "settings.section_changed"
     ]
   }

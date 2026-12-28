@@ -234,6 +234,15 @@ impl ActiveEditorObserver {
         self.activation.cleanup_all(voice_over_state());
     }
 
+    /// Updates or disables the active text checker on the underlying engine.
+    #[expect(dead_code, reason = "wired into Settings backend selector")]
+    pub(crate) fn set_checker(
+        &self,
+        checker: Option<std::sync::Arc<dyn crate::active_editor::engine::TextChecker>>,
+    ) {
+        self.engine.set_checker(checker);
+    }
+
     fn clear_focus(&mut self) {
         self.ax_subscription = None;
         self.last_observed_text = None;

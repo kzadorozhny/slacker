@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 
 use nsh_core::geometry::{Points, Size};
 use slacker_ui::{
-    AppInfo, AppState, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, FallbackReason,
-    FixPanelContent, FixPanelPayload, PANEL_WIDTH, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
-    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SettingsSection, SnapshotInput, SuggestionContent,
-    TrustStatus, build_snapshot, estimate_payload_height,
+    AppInfo, AppState, DictionaryChoicesContent, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH,
+    FallbackReason, FixPanelContent, FixPanelPayload, PANEL_WIDTH, SETTINGS_DEFAULT_HEIGHT,
+    SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SettingsSection,
+    SnapshotInput, SuggestionBadge, SuggestionContent, SuggestionVariantsContent, TrustStatus,
+    build_snapshot, estimate_payload_height,
 };
 
 use crate::storybook::menu_bar::{MenuBarPreviewPayload, default_status_icon_previews};
@@ -141,7 +142,7 @@ pub fn fixtures_for_surface(surface: FixtureSurface) -> Vec<Fixture> {
         .collect()
 }
 
-/// Long multi-paragraph draft that forces internal vertical scrolling in [`slacker_ui::FixPanelView`].
+/// Long multi-paragraph draft that truncates to 4 lines in [`slacker_ui::FixPanelView`].
 pub fn long_scrolling_text() -> String {
     (1..=16)
         .map(|idx| {
@@ -258,22 +259,72 @@ pub fn fallback_contents() -> Vec<FixPanelContent> {
     ]
 }
 
+fn dictionary_fixtures() -> Vec<Fixture> {
+    let basic = DictionaryChoicesContent {
+        paragraph_index: 0,
+        span_index: 0,
+        start_utf16: 0,
+        end_utf16: 3,
+        original: String::from("teh"),
+        choices: vec![
+            String::from("the"),
+            String::from("ten"),
+            String::from("tea"),
+        ],
+        explanation: DictionaryChoicesContent::default_explanation("teh"),
+        detail: Some(String::from("Unknown word in paragraph 1.")),
+    };
+    let capped = DictionaryChoicesContent {
+        paragraph_index: 0,
+        span_index: 1,
+        start_utf16: 8,
+        end_utf16: 12,
+        original: String::from("ther"),
+        choices: vec![
+            String::from("their"),
+            String::from("there"),
+            String::from("therefore"),
+            String::from("other"),
+            String::from("either"),
+            String::from("rather"),
+            String::from("tether"),
+            String::from("three"),
+        ],
+        explanation: DictionaryChoicesContent::default_explanation("ther"),
+        detail: Some(String::from("Showing top 5 of 8 suggestions.")),
+    };
+    vec![
+        fix_panel_fixture(
+            "fix-panel-dictionary-choices",
+            "Dictionary: Multiple choices",
+            "Clickable replacement pills for a misspelled word",
+            FixPanelPayload::DictionaryChoices(basic),
+        ),
+        fix_panel_fixture(
+            "fix-panel-dictionary-choices-capped",
+            "Dictionary: Choice cap",
+            "8 candidate words capped at 5 visible pills",
+            FixPanelPayload::DictionaryChoices(capped),
+        ),
+    ]
+}
+
 fn suggestion_fixtures() -> Vec<Fixture> {
     let meta = [
         (
             "fix-panel-suggestion-replace",
             "Suggestion: Replace",
-            "Apply / Dismiss card with detail line",
+            "Clickable inline diff with detail line",
         ),
         (
             "fix-panel-suggestion-insert",
             "Suggestion: Insert",
-            "Insertion card with empty original snippet",
+            "Insertion card with green added span",
         ),
         (
             "fix-panel-suggestion-delete",
             "Suggestion: Delete",
-            "Deletion card with empty replacement snippet",
+            "Deletion card with red removed span",
         ),
     ];
     suggestion_contents()
@@ -283,6 +334,85 @@ fn suggestion_fixtures() -> Vec<Fixture> {
             fix_panel_fixture(id, label, subtitle, FixPanelPayload::Suggestion(content))
         })
         .collect()
+}
+
+fn rewrite_fixtures() -> Vec<Fixture> {
+    let ai_rewrite = SuggestionVariantsContent {
+        badge: SuggestionBadge::AiRewrite,
+        initial_index: 0,
+        variants: vec![SuggestionContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 196,
+            original: String::from(
+                "I wanted to quickly follow up on the report that we talked about in the meeting yesterday and make sure we are all aligned on the next steps moving forward before we send it out to the entire team.",
+            ),
+            replacement: String::from(
+                "Following up on yesterday's report to confirm we are aligned on next steps before sharing it with the team.",
+            ),
+            explanation: String::from("Tighten sentence for clarity and conciseness."),
+            detail: Some(String::from("AI rewrite of selected sentence.")),
+        }],
+    };
+    let variants = SuggestionVariantsContent {
+        badge: SuggestionBadge::AiRewrite,
+        initial_index: 0,
+        variants: vec![
+            SuggestionContent {
+                paragraph_index: 0,
+                span_index: 0,
+                start_utf16: 0,
+                end_utf16: 72,
+                original: String::from(
+                    "We should probably schedule a quick meeting to discuss the new proposal.",
+                ),
+                replacement: String::from(
+                    "Let's schedule a brief meeting to review the new proposal.",
+                ),
+                explanation: String::from("Option 1: Concise and collaborative tone."),
+                detail: Some(String::from("Variant 1 of 3.")),
+            },
+            SuggestionContent {
+                paragraph_index: 0,
+                span_index: 0,
+                start_utf16: 0,
+                end_utf16: 72,
+                original: String::from(
+                    "We should probably schedule a quick meeting to discuss the new proposal.",
+                ),
+                replacement: String::from("Can we meet briefly to discuss the proposal?"),
+                explanation: String::from("Option 2: Direct question format."),
+                detail: Some(String::from("Variant 2 of 3.")),
+            },
+            SuggestionContent {
+                paragraph_index: 0,
+                span_index: 0,
+                start_utf16: 0,
+                end_utf16: 72,
+                original: String::from(
+                    "We should probably schedule a quick meeting to discuss the new proposal.",
+                ),
+                replacement: String::from("I suggest a short meeting to go over the new proposal."),
+                explanation: String::from("Option 3: Polite and formal phrasing."),
+                detail: Some(String::from("Variant 3 of 3.")),
+            },
+        ],
+    };
+    vec![
+        fix_panel_fixture(
+            "fix-panel-ai-rewrite",
+            "Suggestion: AI Rewrite",
+            "Multi-edit rewrite diff capped at 4 lines",
+            FixPanelPayload::SuggestionVariants(ai_rewrite),
+        ),
+        fix_panel_fixture(
+            "fix-panel-suggestion-variants",
+            "Suggestion: Multiple variants",
+            "3 rewrite variants with bounded < / > stepping",
+            FixPanelPayload::SuggestionVariants(variants),
+        ),
+    ]
 }
 
 fn fallback_fixtures() -> Vec<Fixture> {
@@ -334,7 +464,7 @@ fn fallback_fixtures() -> Vec<Fixture> {
     fixtures.push(fix_panel_fixture(
         "fix-panel-medium-text",
         "Medium wrapping",
-        "Grows between min and max height without scrolling",
+        "Compact preview fits within 4 lines without scrollbars",
         FixPanelPayload::Fallback(FixPanelContent {
             reason: FallbackReason::LargeRewrite {
                 distance_percent: Some(38),
@@ -343,20 +473,20 @@ fn fallback_fixtures() -> Vec<Fixture> {
             detail: Some(String::from("Wraps across multiple lines cleanly.")),
         }),
     ));
-    let mut long_fixture = fix_panel_fixture(
-        "fix-panel-long-scrolling",
-        "Long scrolling",
-        "Clamped to MAX_PANEL_HEIGHT with internal scroll",
+    fixtures.push(fix_panel_fixture(
+        "fix-panel-long-truncated",
+        "Long truncated",
+        "Clamped to <= 320pt with 4-line ellipsis and zero scrollbars",
         FixPanelPayload::Fallback(FixPanelContent {
             reason: FallbackReason::LargeRewrite {
                 distance_percent: Some(61),
             },
             suggested_text: long_scrolling_text(),
-            detail: Some(String::from("Scroll to review the full rewritten draft.")),
+            detail: Some(String::from(
+                "Preview truncated; Copy sends the full draft.",
+            )),
         }),
-    );
-    long_fixture.scrolls = true;
-    fixtures.push(long_fixture);
+    ));
     fixtures
 }
 
@@ -649,7 +779,7 @@ fn menu_bar_submenu_fixtures(slack: &AppInfo, running_mixed: &[AppInfo]) -> Vec<
 
 /// Builds the complete, deterministically ordered Slacker visual fixture catalog.
 pub fn all_fixtures() -> Vec<Fixture> {
-    let mut fixtures = Vec::with_capacity(36);
+    let mut fixtures = Vec::with_capacity(40);
     // Editor surface (current root; future slacker-4eo states append here).
     fixtures.push(Fixture {
         id: "editor-default",
@@ -662,7 +792,9 @@ pub fn all_fixtures() -> Vec<Fixture> {
         content: FixtureContent::Editor,
     });
     fixtures.extend(overlay_fixtures());
+    fixtures.extend(dictionary_fixtures());
     fixtures.extend(suggestion_fixtures());
+    fixtures.extend(rewrite_fixtures());
     fixtures.extend(fallback_fixtures());
     fixtures.extend(settings_fixtures());
     fixtures.extend(menu_bar_fixtures());
@@ -688,7 +820,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 36, "expected 36 fixtures in catalog");
+        assert_eq!(fixtures.len(), 40, "expected 40 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {
@@ -721,11 +853,24 @@ mod tests {
     #[test]
     fn fix_panel_fixtures_cover_suggestions_fallbacks_heights_and_detail() {
         let fixtures = all_fixtures();
+        for id in [
+            "fix-panel-dictionary-choices",
+            "fix-panel-dictionary-choices-capped",
+            "fix-panel-suggestion-replace",
+            "fix-panel-suggestion-insert",
+            "fix-panel-suggestion-delete",
+            "fix-panel-ai-rewrite",
+            "fix-panel-suggestion-variants",
+            "fix-panel-long-truncated",
+        ] {
+            assert!(
+                find_fixture(&fixtures, id).is_some(),
+                "expected fix panel fixture {id:?}"
+            );
+        }
         assert!(
-            find_fixture(&fixtures, "fix-panel-suggestion-replace").is_some()
-                && find_fixture(&fixtures, "fix-panel-suggestion-insert").is_some()
-                && find_fixture(&fixtures, "fix-panel-suggestion-delete").is_some(),
-            "expected replacement, insertion, and deletion suggestion fixtures"
+            find_fixture(&fixtures, "fix-panel-long-scrolling").is_none(),
+            "old fix-panel-long-scrolling fixture should be renamed"
         );
         assert_eq!(suggestion_contents().len(), 3);
         assert_eq!(fallback_contents().len(), 7);
@@ -743,14 +888,23 @@ mod tests {
         );
         assert!(!medium.scrolls);
 
-        let long = find_fixture(&fixtures, "fix-panel-long-scrolling").expect("long fixture");
+        let long = find_fixture(&fixtures, "fix-panel-long-truncated").expect("long fixture");
         assert_eq!(long.viewport_width, panel_w);
-        assert_eq!(long.viewport_height, max_h);
-        assert!(long.scrolls);
+        assert!(
+            long.viewport_height > min_h && long.viewport_height <= max_h,
+            "expected truncated long fixture within ({min_h}, {max_h}], got {}",
+            long.viewport_height
+        );
+        assert!(!long.scrolls);
 
         let mut saw_with_detail = false;
         let mut saw_without_detail = false;
         for fixture in fixtures_for_surface(FixtureSurface::FixPanel) {
+            assert!(
+                !fixture.scrolls,
+                "FixPanel fixture {:?} must never scroll",
+                fixture.id
+            );
             if let FixtureContent::FixPanel(payload) = fixture.content {
                 if payload.detail().is_some() {
                     saw_with_detail = true;

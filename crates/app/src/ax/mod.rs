@@ -28,12 +28,12 @@ pub(crate) use draft::{
     equal_utf16, joined_offset, paragraph_lengths, paragraphs_equal_utf16, paragraphs_to_text,
     read_ax_value, read_plain_paragraphs, split_paragraphs, utf16_slice, word_edits,
 };
-pub(crate) use element::{app_element, is_trusted};
+pub(crate) use element::{app_element, copy_param, is_trusted};
 pub(crate) use error::AxError;
 #[cfg(test)]
 pub(crate) use error::RichContentReason;
 pub(crate) use events::{AxEventSubscription, AxFieldEvent};
 pub(crate) use focus::{discover_focused_field, has_text_area};
 pub(crate) use geometry::{Rect, enclosing_clip_elements, visible_frame_appkit, visible_frame_cg};
-pub(crate) use workspace::{frontmost_app, voice_over_state};
+pub(crate) use workspace::{frontmost_app, primary_screen_height, voice_over_state};
 pub(crate) use writer::{WriteConfig, WriteOutcome, write_plain_draft};

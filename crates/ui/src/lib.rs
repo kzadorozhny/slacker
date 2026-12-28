@@ -12,10 +12,11 @@ mod typography;
 
 pub use editor::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView, render_editor};
 pub use fix_panel::{
-    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_PANEL_HEIGHT,
-    MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionContent, estimate_panel_height,
-    estimate_payload_height, fix_panel_capabilities, render_fix_panel,
+    DictionaryChoicesContent, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
+    FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE, FallbackReason, FixPanelContent,
+    FixPanelPayload, FixPanelView, MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MAX_PREVIEW_LINES,
+    MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
+    estimate_panel_height, estimate_payload_height, fix_panel_capabilities, render_fix_panel,
     render_fix_panel_with_font_size,
 };
 pub use menu::{

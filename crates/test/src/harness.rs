@@ -15,8 +15,8 @@ use nsh_core::{
 };
 use serde_json::{Value as JsonValue, json};
 use slacker_ui::{
-    EditorView, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FixPanelView,
-    SETTINGS_POST_SECTION_CHANGED, SettingsView,
+    EditorView, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
+    FIX_PANEL_POST_IGNORE, FixPanelView, SETTINGS_POST_SECTION_CHANGED, SettingsView,
 };
 
 use crate::lint::viewport;
@@ -68,6 +68,7 @@ pub fn harness_capabilities() -> Capabilities {
             FIX_PANEL_POST_APPLY,
             FIX_PANEL_POST_COPY,
             FIX_PANEL_POST_DISMISS,
+            FIX_PANEL_POST_IGNORE,
             SETTINGS_POST_SECTION_CHANGED,
         ]
     });

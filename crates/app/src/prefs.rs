@@ -5,21 +5,73 @@ use std::{collections::BTreeSet, fmt};
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSString, NSUserDefaults};
 
+use crate::backend::BackendKind;
+
 pub(crate) use slacker_ui::AppEnabled;
 
 /// `NSUserDefaults` key storing the opted-in application bundle identifiers.
 pub(crate) const ENABLED_APPS_KEY: &str = "enabledBundleIds";
+/// `NSUserDefaults` key storing the configured fix-panel trigger/dismissal mode.
+pub(crate) const FIX_PANEL_TRIGGER_MODE_KEY: &str = "fixPanelTriggerMode";
+/// `NSUserDefaults` key storing the 3-state AI backend selection (ADR 0012).
+pub(crate) const AI_BACKEND_KEY: &str = "aiBackend";
 
-/// Manages Slacker's opted-in application bundle IDs backed by `NSUserDefaults`.
+/// How the user opens and dismisses underline-triggered fix panel popups.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixPanelTriggerMode {
+    /// Moving the pointer over an underline opens the panel; moving away from
+    /// both the highlight and the panel dismisses it automatically.
+    #[default]
+    Hover,
+    /// Right-clicking an underline opens the panel without moving the editor
+    /// caret; the panel stays open on pointer exit and dismisses on outside
+    /// click, Escape, `[×]`, apply, copy, or ignore.
+    RightClick,
+}
+
+impl FixPanelTriggerMode {
+    /// Human-readable label shown in Settings.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into Settings trigger mode picker")
+    )]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Hover => "Show on mouse over",
+            Self::RightClick => "Show on right click (does not move editor cursor)",
+        }
+    }
+
+    pub(crate) const fn storage_key(self) -> &'static str {
+        match self {
+            Self::Hover => "hover",
+            Self::RightClick => "right_click",
+        }
+    }
+
+    pub(crate) fn from_storage_key(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "hover" => Some(Self::Hover),
+            "right_click" => Some(Self::RightClick),
+            _ => None,
+        }
+    }
+}
+
+/// Manages Slacker's persisted preferences backed by `NSUserDefaults`.
 pub(crate) struct AppPrefs {
     defaults: Retained<NSUserDefaults>,
     enabled: BTreeSet<String>,
+    fix_panel_trigger_mode: FixPanelTriggerMode,
+    ai_backend: Option<BackendKind>,
 }
 
 impl fmt::Debug for AppPrefs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppPrefs")
             .field("enabled", &self.enabled)
+            .field("fix_panel_trigger_mode", &self.fix_panel_trigger_mode)
+            .field("ai_backend", &self.ai_backend)
             .finish_non_exhaustive()
     }
 }
@@ -33,7 +85,14 @@ impl AppPrefs {
     /// Opens preferences backed by the provided `NSUserDefaults` instance.
     pub(crate) fn for_defaults(defaults: Retained<NSUserDefaults>) -> Self {
         let enabled = load_from_defaults(&defaults, ENABLED_APPS_KEY);
-        Self { defaults, enabled }
+        let fix_panel_trigger_mode = load_trigger_mode(&defaults, FIX_PANEL_TRIGGER_MODE_KEY);
+        let ai_backend = load_ai_backend(&defaults, AI_BACKEND_KEY);
+        Self {
+            defaults,
+            enabled,
+            fix_panel_trigger_mode,
+            ai_backend,
+        }
     }
 
     /// Opens preferences backed by a named `NSUserDefaults` suite.
@@ -92,14 +151,107 @@ impl AppPrefs {
         Some(next)
     }
 
-    /// Re-reads the enabled bundle IDs from `NSUserDefaults`.
+    /// Returns the configured fix-panel trigger/dismissal mode.
+    pub(crate) const fn fix_panel_trigger_mode(&self) -> FixPanelTriggerMode {
+        self.fix_panel_trigger_mode
+    }
+
+    /// Updates and persists the fix-panel trigger/dismissal mode.
+    ///
+    /// Returns `true` if the persisted mode changed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into Settings trigger mode picker")
+    )]
+    pub(crate) fn set_fix_panel_trigger_mode(&mut self, mode: FixPanelTriggerMode) -> bool {
+        if self.fix_panel_trigger_mode == mode {
+            return false;
+        }
+        self.fix_panel_trigger_mode = mode;
+        save_string_to_defaults(
+            &self.defaults,
+            FIX_PANEL_TRIGGER_MODE_KEY,
+            mode.storage_key(),
+        );
+        true
+    }
+
+    /// Returns the persisted 3-state AI backend selection (defaults to `None` per ADR 0012).
+    pub(crate) const fn ai_backend(&self) -> Option<BackendKind> {
+        self.ai_backend
+    }
+
+    /// Updates and persists the 3-state AI backend selection.
+    ///
+    /// Returns `true` if the persisted backend changed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into Settings backend selector")
+    )]
+    pub(crate) fn set_ai_backend(&mut self, backend: Option<BackendKind>) -> bool {
+        if self.ai_backend == backend {
+            return false;
+        }
+        self.ai_backend = backend;
+        save_string_to_defaults(&self.defaults, AI_BACKEND_KEY, encode_ai_backend(backend));
+        true
+    }
+
+    /// Re-reads persisted preferences from `NSUserDefaults`.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "wired into Settings sync in slacker-3gj")
     )]
     pub(crate) fn reload(&mut self) {
         self.enabled = load_from_defaults(&self.defaults, ENABLED_APPS_KEY);
+        self.fix_panel_trigger_mode = load_trigger_mode(&self.defaults, FIX_PANEL_TRIGGER_MODE_KEY);
+        self.ai_backend = load_ai_backend(&self.defaults, AI_BACKEND_KEY);
     }
+}
+
+pub(crate) fn decode_trigger_mode(raw: Option<&str>) -> FixPanelTriggerMode {
+    raw.and_then(FixPanelTriggerMode::from_storage_key)
+        .unwrap_or_default()
+}
+
+pub(crate) const fn encode_ai_backend(backend: Option<BackendKind>) -> &'static str {
+    match backend {
+        None => "none",
+        Some(BackendKind::Claude) => "claude",
+        Some(BackendKind::AppleIntelligence) => "apple_intelligence",
+    }
+}
+
+pub(crate) fn decode_ai_backend(raw: Option<&str>) -> Option<BackendKind> {
+    match raw.map(str::trim) {
+        Some("claude") => Some(BackendKind::Claude),
+        Some("apple_intelligence") => Some(BackendKind::AppleIntelligence),
+        _ => None,
+    }
+}
+
+fn load_string_from_defaults(defaults: &NSUserDefaults, key: &str) -> Option<String> {
+    let ns_key = NSString::from_str(key);
+    defaults
+        .stringForKey(&ns_key)
+        .map(|value| value.to_string())
+}
+
+fn save_string_to_defaults(defaults: &NSUserDefaults, key: &str, value: &str) {
+    let ns_key = NSString::from_str(key);
+    let ns_value = NSString::from_str(value);
+    // SAFETY: `NSString` is a valid property-list value accepted by `NSUserDefaults`.
+    unsafe { defaults.setObject_forKey(Some(&ns_value), &ns_key) };
+}
+
+fn load_trigger_mode(defaults: &NSUserDefaults, key: &str) -> FixPanelTriggerMode {
+    let raw = load_string_from_defaults(defaults, key);
+    decode_trigger_mode(raw.as_deref())
+}
+
+fn load_ai_backend(defaults: &NSUserDefaults, key: &str) -> Option<BackendKind> {
+    let raw = load_string_from_defaults(defaults, key);
+    decode_ai_backend(raw.as_deref())
 }
 
 fn normalize_bundle_id(bundle_id: &str) -> Option<&str> {
@@ -140,7 +292,11 @@ mod tests {
 
     use objc2_foundation::{NSString, NSUserDefaults};
 
-    use super::{AppEnabled, AppPrefs, normalize_bundle_id, normalize_loaded_ids};
+    use super::{
+        AppEnabled, AppPrefs, FixPanelTriggerMode, decode_ai_backend, decode_trigger_mode,
+        encode_ai_backend, normalize_bundle_id, normalize_loaded_ids,
+    };
+    use crate::backend::BackendKind;
 
     static SUITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -233,5 +389,64 @@ mod tests {
         assert!(prefs.set_enabled("com.apple.TextEdit", AppEnabled::Disabled));
         assert!(!prefs.set_enabled("com.apple.TextEdit", AppEnabled::Disabled));
         assert!(!prefs.set_enabled("", AppEnabled::Enabled));
+    }
+
+    #[test]
+    fn encodes_and_persists_trigger_mode_and_three_state_ai_backend() {
+        assert_eq!(decode_trigger_mode(None), FixPanelTriggerMode::Hover);
+        assert_eq!(
+            decode_trigger_mode(Some("unknown")),
+            FixPanelTriggerMode::Hover
+        );
+        assert_eq!(
+            decode_trigger_mode(Some("right_click")),
+            FixPanelTriggerMode::RightClick
+        );
+        assert_eq!(
+            FixPanelTriggerMode::Hover.label(),
+            "Show on mouse over",
+            "hover trigger mode label"
+        );
+        assert_eq!(
+            FixPanelTriggerMode::RightClick.label(),
+            "Show on right click (does not move editor cursor)",
+            "right-click trigger mode label"
+        );
+
+        assert_eq!(decode_ai_backend(None), None, "unset defaults to None");
+        assert_eq!(decode_ai_backend(Some("none")), None);
+        assert_eq!(decode_ai_backend(Some("bogus")), None);
+        assert_eq!(decode_ai_backend(Some("claude")), Some(BackendKind::Claude));
+        assert_eq!(
+            decode_ai_backend(Some("apple_intelligence")),
+            Some(BackendKind::AppleIntelligence)
+        );
+        assert_eq!(encode_ai_backend(None), "none");
+        assert_eq!(encode_ai_backend(Some(BackendKind::Claude)), "claude");
+        assert_eq!(
+            encode_ai_backend(Some(BackendKind::AppleIntelligence)),
+            "apple_intelligence"
+        );
+
+        let suite = TestSuite::new();
+        let mut prefs = suite.open();
+        assert_eq!(prefs.fix_panel_trigger_mode(), FixPanelTriggerMode::Hover);
+        assert_eq!(prefs.ai_backend(), None);
+
+        assert!(prefs.set_fix_panel_trigger_mode(FixPanelTriggerMode::RightClick));
+        assert!(!prefs.set_fix_panel_trigger_mode(FixPanelTriggerMode::RightClick));
+        assert!(prefs.set_ai_backend(Some(BackendKind::Claude)));
+        assert!(!prefs.set_ai_backend(Some(BackendKind::Claude)));
+
+        let mut reloaded = suite.open();
+        assert_eq!(
+            reloaded.fix_panel_trigger_mode(),
+            FixPanelTriggerMode::RightClick
+        );
+        assert_eq!(reloaded.ai_backend(), Some(BackendKind::Claude));
+
+        assert!(reloaded.set_ai_backend(None));
+        prefs.reload();
+        assert_eq!(prefs.ai_backend(), None);
     }
 }

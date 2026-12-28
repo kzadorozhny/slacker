@@ -192,11 +192,7 @@ enum EngineCommand {
     DraftObserved(DraftSnapshot),
     FocusCleared,
     Preparing(AppInstance),
-    #[expect(
-        dead_code,
-        reason = "wired into Settings backend selector in slacker-fgz"
-    )]
-    SetChecker(Arc<dyn TextChecker>),
+    SetChecker(Option<Arc<dyn TextChecker>>),
 }
 
 struct CheckCompletion {
@@ -221,8 +217,11 @@ impl std::fmt::Debug for ActiveEditorEngine {
 
 impl ActiveEditorEngine {
     /// Spawns the coordinator task on `handle` using `debounce` and returns its event stream.
+    ///
+    /// Passing `None` starts the engine with AI checking disabled so no backend
+    /// requests are dispatched until a backend is enabled (ADR 0012).
     pub(crate) fn new(
-        checker: Arc<dyn TextChecker>,
+        checker: Option<Arc<dyn TextChecker>>,
         debounce: Duration,
         handle: &Handle,
     ) -> (Self, mpsc::UnboundedReceiver<ObserverEvent>) {
@@ -249,12 +248,9 @@ impl ActiveEditorEngine {
         let _ = self.cmd_tx.send(EngineCommand::Preparing(app));
     }
 
-    /// Swaps the active checker, cancels in-flight checks, and clears the paragraph cache.
-    #[expect(
-        dead_code,
-        reason = "wired into Settings backend selector in slacker-fgz"
-    )]
-    pub(crate) fn set_checker(&self, checker: Arc<dyn TextChecker>) {
+    /// Swaps or disables the active checker, cancels in-flight checks, clears the
+    /// paragraph cache, and emits [`ObserverEvent::Cleared`] when disabled.
+    pub(crate) fn set_checker(&self, checker: Option<Arc<dyn TextChecker>>) {
         let _ = self.cmd_tx.send(EngineCommand::SetChecker(checker));
     }
 }
@@ -276,7 +272,7 @@ impl InFlightCheck {
 }
 
 struct Coordinator {
-    checker: Arc<dyn TextChecker>,
+    checker: Option<Arc<dyn TextChecker>>,
     debounce: Duration,
     cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
     event_tx: mpsc::UnboundedSender<ObserverEvent>,
@@ -292,7 +288,7 @@ struct Coordinator {
 
 impl Coordinator {
     fn new(
-        checker: Arc<dyn TextChecker>,
+        checker: Option<Arc<dyn TextChecker>>,
         debounce: Duration,
         cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
         event_tx: mpsc::UnboundedSender<ObserverEvent>,
@@ -349,14 +345,23 @@ impl Coordinator {
             EngineCommand::SetChecker(checker) => {
                 self.generation = self.generation.wrapping_add(1);
                 self.cancel_in_flight();
+                self.pending_draft = None;
+                self.pending_deadline = None;
+                let disabled = checker.is_none();
                 self.checker = checker;
                 self.cache.clear();
                 self.last_checked = None;
+                if disabled {
+                    let _ = self.event_tx.send(ObserverEvent::Cleared);
+                }
             }
         }
     }
 
     fn handle_draft(&mut self, draft: DraftSnapshot) {
+        if self.checker.is_none() {
+            return;
+        }
         let matches_last = self
             .last_checked
             .as_ref()
@@ -389,6 +394,9 @@ impl Coordinator {
     }
 
     fn start_check(&mut self, draft: DraftSnapshot) {
+        let Some(checker) = self.checker.as_ref().map(Arc::clone) else {
+            return;
+        };
         let uncached = collect_uncached_paragraphs(&draft.paragraphs, &self.cache);
         if uncached.is_empty() {
             self.emit_snapshot_from_cache(draft);
@@ -396,7 +404,6 @@ impl Coordinator {
         }
 
         let generation = self.generation;
-        let checker = Arc::clone(&self.checker);
         let done_tx = self.done_tx.clone();
         let task = tokio::spawn(async move {
             let mut results = Vec::with_capacity(uncached.len());
@@ -621,8 +628,11 @@ mod tests {
             Ok(Correction::from_non_empty(text, text.replace("teh", "the")))
         }));
         let checker_dyn: Arc<dyn TextChecker> = Arc::<FakeChecker>::clone(&checker);
-        let (engine, mut events) =
-            ActiveEditorEngine::new(checker_dyn, Duration::from_millis(60), &Handle::current());
+        let (engine, mut events) = ActiveEditorEngine::new(
+            Some(checker_dyn),
+            Duration::from_millis(60),
+            &Handle::current(),
+        );
 
         engine.observe(draft(&["t"], 1));
         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -662,7 +672,7 @@ mod tests {
             Arc::clone(&release),
         ));
         let (engine, mut events) =
-            ActiveEditorEngine::new(checker, Duration::from_millis(15), &Handle::current());
+            ActiveEditorEngine::new(Some(checker), Duration::from_millis(15), &Handle::current());
 
         engine.observe(draft(&["slow"], 1));
         tokio::time::timeout(Duration::from_secs(1), started.notified())
@@ -701,7 +711,7 @@ mod tests {
             Arc::clone(&release),
         ));
         let (engine, mut events) =
-            ActiveEditorEngine::new(checker, Duration::from_millis(15), &Handle::current());
+            ActiveEditorEngine::new(Some(checker), Duration::from_millis(15), &Handle::current());
 
         engine.observe(draft(&["slow"], 1));
         tokio::time::timeout(Duration::from_secs(1), started.notified())
@@ -734,8 +744,11 @@ mod tests {
             ))
         }));
         let checker_dyn: Arc<dyn TextChecker> = Arc::<FakeChecker>::clone(&checker);
-        let (engine, mut events) =
-            ActiveEditorEngine::new(checker_dyn, Duration::from_millis(15), &Handle::current());
+        let (engine, mut events) = ActiveEditorEngine::new(
+            Some(checker_dyn),
+            Duration::from_millis(15),
+            &Handle::current(),
+        );
 
         engine.observe(draft(&["first ok", "second wrng"], 1));
         let first_event = tokio::time::timeout(Duration::from_secs(1), events.recv())
@@ -784,7 +797,7 @@ mod tests {
             })
         }));
         let (engine, mut events) =
-            ActiveEditorEngine::new(checker, Duration::from_millis(15), &Handle::current());
+            ActiveEditorEngine::new(Some(checker), Duration::from_millis(15), &Handle::current());
 
         engine.observe(draft(&["short draft"], 1));
         let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
@@ -886,6 +899,43 @@ mod tests {
                 },
             ],
             "UTF-16 suggestion spans should account for surrogate pairs and blank paragraphs"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_checker_dispatches_no_requests_and_clears_overlays() {
+        let checker = Arc::new(FakeChecker::new(|text| {
+            Ok(Correction::from_non_empty(text, text.replace("teh", "the")))
+        }));
+        let (engine, mut events) =
+            ActiveEditorEngine::new(None, Duration::from_millis(10), &Handle::current());
+
+        engine.observe(draft(&["teh cat"], 1));
+        let stray = tokio::time::timeout(Duration::from_millis(50), events.recv()).await;
+        assert!(stray.is_err(), "disabled engine must not emit suggestions");
+
+        let checker_dyn: Arc<dyn TextChecker> = Arc::<FakeChecker>::clone(&checker);
+        engine.set_checker(Some(checker_dyn));
+        engine.observe(draft(&["teh dog"], 1));
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("enabled check event")
+            .expect("channel open");
+        assert!(
+            matches!(event, ObserverEvent::Suggestions(_)),
+            "expected Suggestions after enabling checker"
+        );
+
+        engine.set_checker(None);
+        let cleared = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("Cleared event")
+            .expect("channel open");
+        assert_eq!(cleared, ObserverEvent::Cleared);
+        assert_eq!(
+            checker.calls(),
+            vec![String::from("teh dog")],
+            "no requests dispatched while disabled"
         );
     }
 }

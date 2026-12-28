@@ -11,7 +11,7 @@
 //! or Escape without stealing focus or selection from the target app.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     ptr::NonNull,
     rc::{Rc, Weak},
@@ -21,25 +21,31 @@ use std::{
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use nsh_platform_macos::{
-    AppOptions, AppView, Root,
+    AppOptions, AppView, Appearance, Root,
     objc2::{
-        MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        AnyThread as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
         rc::Retained,
         runtime::{AnyObject, NSObjectProtocol},
     },
     objc2_app_kit::{
-        NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSPanel,
-        NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSWindow, NSWindowCollectionBehavior,
-        NSWindowStyleMask,
+        NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua,
+        NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType,
+        NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSWindow,
+        NSWindowCollectionBehavior, NSWindowStyleMask,
     },
-    objc2_foundation::{NSObject, NSPoint, NSRect, NSSize},
+    objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, NSUserDefaults},
 };
+use objc2_application_services::{AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFAttributedString, CFRange, CFString, CFType};
+use objc2_core_graphics::CGColor;
 use serde_json::Value as JsonValue;
 use slacker_ui::{
     FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-    FixPanelContent, FixPanelPayload, FixPanelView, MIN_PANEL_HEIGHT, PANEL_WIDTH,
-    SuggestionContent, estimate_payload_height, fix_panel_capabilities,
+    FIX_PANEL_POST_IGNORE, FixPanelContent, FixPanelPayload, FixPanelView, MIN_PANEL_HEIGHT,
+    PANEL_WIDTH, SuggestionContent, estimate_payload_height, fix_panel_capabilities,
 };
+
+use crate::{ax::copy_param, prefs::FixPanelTriggerMode};
 
 /// Initial panel width in integer points (shared with [`AppOptions`]).
 const PANEL_WIDTH_PT: i32 = 420;
@@ -236,24 +242,519 @@ define_class!(
     }
 );
 
+/// Detected Light/Dark appearance applied to the fix panel `NSPanel` only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditorAppearance {
+    /// Target editor appearance could not be determined; follow macOS system appearance (`nil`).
+    #[default]
+    System,
+    /// Match a light editor surface (`NSAppearanceNameAqua`).
+    Light,
+    /// Match a dark editor surface (`NSAppearanceNameDarkAqua`).
+    Dark,
+}
+
+impl EditorAppearance {
+    pub(crate) const fn to_nsh_appearance(self) -> Appearance {
+        match self {
+            Self::System => Appearance::System,
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+        }
+    }
+
+    pub(crate) fn ns_appearance_override(self) -> Option<Retained<NSAppearance>> {
+        let name = match self {
+            Self::System => return None,
+            // SAFETY: `NSAppearanceNameAqua` is an immutable AppKit constant.
+            Self::Light => unsafe { NSAppearanceNameAqua },
+            // SAFETY: `NSAppearanceNameDarkAqua` is an immutable AppKit constant.
+            Self::Dark => unsafe { NSAppearanceNameDarkAqua },
+        };
+        NSAppearance::appearanceNamed(name)
+    }
+}
+
+/// Linearized sRGB color sample used for Light/Dark luminance classification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RgbaColor {
+    pub(crate) r: f64,
+    pub(crate) g: f64,
+    pub(crate) b: f64,
+    pub(crate) a: f64,
+}
+
+impl RgbaColor {
+    pub(crate) const fn new(r: f64, g: f64, b: f64, a: f64) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Computes relative luminance (`0.0` black .. `1.0` white) using BT.709 weights.
+    pub(crate) fn relative_luminance(self) -> f64 {
+        0.2126 * srgb_channel_to_linear(self.r)
+            + 0.7152 * srgb_channel_to_linear(self.g)
+            + 0.0722 * srgb_channel_to_linear(self.b)
+    }
+}
+
+fn srgb_channel_to_linear(value: f64) -> f64 {
+    let clamped = value.clamp(0.0, 1.0);
+    if clamped <= 0.040_45 {
+        clamped / 12.92
+    } else {
+        ((clamped + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Infers editor appearance from sampled AX background/foreground colors.
+///
+/// Background luminance takes priority; when absent or translucent, unambiguous
+/// foreground text luminance is inverted (light text implies a dark editor).
+pub(crate) fn appearance_from_colors(
+    background: Option<RgbaColor>,
+    foreground: Option<RgbaColor>,
+) -> EditorAppearance {
+    // Thresholds are in BT.709 linear sRGB luminance where perceptual mid-gray
+    // (#808080) is ~0.214, dark surfaces sit <= 0.12, and light surfaces sit >= 0.45.
+    if let Some(bg) = background.filter(|c| c.a >= 0.5) {
+        let lum = bg.relative_luminance();
+        if lum >= 0.45 {
+            return EditorAppearance::Light;
+        }
+        if lum <= 0.12 {
+            return EditorAppearance::Dark;
+        }
+    }
+    if let Some(fg) = foreground.filter(|c| c.a >= 0.5) {
+        let lum = fg.relative_luminance();
+        if lum >= 0.50 {
+            return EditorAppearance::Dark;
+        }
+        if lum <= 0.12 {
+            return EditorAppearance::Light;
+        }
+    }
+    EditorAppearance::System
+}
+
+/// Infers editor appearance from public per-app `NSUserDefaults` keys.
+pub(crate) fn appearance_from_defaults(
+    requires_aqua: Option<bool>,
+    interface_style: Option<&str>,
+) -> EditorAppearance {
+    if requires_aqua == Some(true) {
+        return EditorAppearance::Light;
+    }
+    match interface_style.map(str::trim) {
+        Some(style) if style.eq_ignore_ascii_case("dark") => EditorAppearance::Dark,
+        Some(style)
+            if style.eq_ignore_ascii_case("light") || style.eq_ignore_ascii_case("aqua") =>
+        {
+            EditorAppearance::Light
+        }
+        _ => EditorAppearance::System,
+    }
+}
+
+/// Resolves the active editor's appearance, preferring sampled AX colors over
+/// per-app defaults and falling back to [`EditorAppearance::System`].
+pub(crate) fn resolve_editor_appearance(
+    background: Option<RgbaColor>,
+    foreground: Option<RgbaColor>,
+    requires_aqua: Option<bool>,
+    interface_style: Option<&str>,
+) -> EditorAppearance {
+    let from_colors = appearance_from_colors(background, foreground);
+    if from_colors != EditorAppearance::System {
+        return from_colors;
+    }
+    appearance_from_defaults(requires_aqua, interface_style)
+}
+
+/// Detects the active text editor's Light/Dark appearance using public AX and
+/// per-app `NSUserDefaults` signals only (no private APIs or Screen Recording).
+pub(crate) fn detect_editor_appearance(
+    field: Option<&AXUIElement>,
+    bundle_id: Option<&str>,
+    probe_utf16_offset: usize,
+) -> EditorAppearance {
+    let (bg, fg) = field
+        .and_then(|el| sample_ax_text_colors(el, probe_utf16_offset))
+        .unwrap_or((None, None));
+    let (requires_aqua, interface_style) = bundle_id
+        .and_then(read_bundle_appearance_defaults)
+        .unwrap_or((None, None));
+    resolve_editor_appearance(bg, fg, requires_aqua, interface_style.as_deref())
+}
+
+fn sample_ax_text_colors(
+    element: &AXUIElement,
+    probe_utf16_offset: usize,
+) -> Option<(Option<RgbaColor>, Option<RgbaColor>)> {
+    sample_ax_text_colors_at(element, probe_utf16_offset).or_else(|| {
+        if probe_utf16_offset == 0 {
+            None
+        } else {
+            sample_ax_text_colors_at(element, 0)
+        }
+    })
+}
+
+fn sample_ax_text_colors_at(
+    element: &AXUIElement,
+    utf16_offset: usize,
+) -> Option<(Option<RgbaColor>, Option<RgbaColor>)> {
+    let location = isize::try_from(utf16_offset).ok()?;
+    let mut range = CFRange {
+        location,
+        length: 1,
+    };
+    // SAFETY: `range` is a live `CFRange` matching `AXValueType::CFRange`.
+    let ax_range = unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&mut range).cast()) }?;
+    let attr_str = copy_param(element, "AXAttributedStringForRange", &ax_range)
+        .ok()?
+        .downcast::<CFAttributedString>()
+        .ok()?;
+    if attr_str.length() <= 0 {
+        return None;
+    }
+    let bg_key = CFString::from_str("AXBackgroundColor");
+    let fg_key = CFString::from_str("AXForegroundColor");
+    // SAFETY: `index` `0` is strictly `< attr_str.length()`, and `null_mut()` omits `effectiveRange`.
+    let bg = unsafe { attr_str.attribute(0, Some(&bg_key), std::ptr::null_mut()) }
+        .and_then(|v| rgba_from_cf_type(&v));
+    // SAFETY: `index` `0` is strictly `< attr_str.length()`, and `null_mut()` omits `effectiveRange`.
+    let fg = unsafe { attr_str.attribute(0, Some(&fg_key), std::ptr::null_mut()) }
+        .and_then(|v| rgba_from_cf_type(&v));
+    (bg.is_some() || fg.is_some()).then_some((bg, fg))
+}
+
+fn rgba_from_cf_type(value: &CFType) -> Option<RgbaColor> {
+    let color = value.downcast_ref::<CGColor>()?;
+    let count = CGColor::number_of_components(Some(color));
+    let ptr = CGColor::components(Some(color));
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `CGColor::components` returns an array of `count` valid `CGFloat`s
+    // borrowed from `color` for its lifetime.
+    let components = unsafe { std::slice::from_raw_parts(ptr, count) };
+    let alpha = CGColor::alpha(Some(color));
+    match components {
+        [gray, _] => Some(RgbaColor::new(*gray, *gray, *gray, alpha)),
+        [r, g, b, _] => Some(RgbaColor::new(*r, *g, *b, alpha)),
+        _ => None,
+    }
+}
+
+fn read_bundle_appearance_defaults(bundle_id: &str) -> Option<(Option<bool>, Option<String>)> {
+    let trimmed = bundle_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let suite = NSString::from_str(trimmed);
+    let defaults = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite))?;
+    let aqua_key = NSString::from_str("NSRequiresAquaSystemAppearance");
+    let style_key = NSString::from_str("AppleInterfaceStyle");
+    let requires_aqua = defaults
+        .objectForKey(&aqua_key)
+        .map(|_| defaults.boolForKey(&aqua_key));
+    let interface_style = defaults.stringForKey(&style_key).map(|s| s.to_string());
+    Some((requires_aqua, interface_style))
+}
+
+/// Pure transition returned by [`FixPanelTriggerState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriggerAction {
+    None,
+    /// Open or switch the suggestion popup for `(field_id, span_index)`.
+    ShowSuggestion {
+        field_id: u64,
+        span_index: usize,
+        /// `true` when triggered by right-click in `RightClick` mode so the host
+        /// consumes the event without moving the editor caret.
+        consume_event: bool,
+    },
+    /// Schedule a delayed auto-dismiss in `Hover` mode.
+    ScheduleHoverDismiss,
+    /// Cancel any pending delayed hover-dismiss timer.
+    CancelHoverDismiss,
+    /// Close the panel immediately.
+    Dismiss,
+}
+
+/// Whether the pointer is currently inside or outside a tracked region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerPresence {
+    Outside,
+    Inside,
+}
+
+/// Reason a fix panel closed cleanly without auto-dismissing on pointer exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DismissCause {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "routed via FixPanel::on_dismiss")
+    )]
+    OutsideClick,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "routed via FixPanel::on_dismiss")
+    )]
+    Escape,
+    CloseButton,
+    Apply,
+    Copy,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelVisibility {
+    Closed,
+    FallbackOpen,
+    SuggestionOpen { field_id: u64, span_index: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverDismissTimer {
+    Idle,
+    Pending,
+}
+
+/// Pure state machine governing `Hover` and `RightClick` trigger/dismissal modes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixPanelTriggerState {
+    mode: FixPanelTriggerMode,
+    visibility: PanelVisibility,
+    pointer_on_highlight: PointerPresence,
+    pointer_on_panel: PointerPresence,
+    hover_dismiss_timer: HoverDismissTimer,
+}
+
+impl Default for FixPanelTriggerState {
+    fn default() -> Self {
+        Self::new(FixPanelTriggerMode::default())
+    }
+}
+
+impl FixPanelTriggerState {
+    pub(crate) const fn new(mode: FixPanelTriggerMode) -> Self {
+        Self {
+            mode,
+            visibility: PanelVisibility::Closed,
+            pointer_on_highlight: PointerPresence::Outside,
+            pointer_on_panel: PointerPresence::Outside,
+            hover_dismiss_timer: HoverDismissTimer::Idle,
+        }
+    }
+
+    pub(crate) const fn mode(&self) -> FixPanelTriggerMode {
+        self.mode
+    }
+
+    pub(crate) fn set_mode(&mut self, next: FixPanelTriggerMode) -> TriggerAction {
+        if self.mode == next {
+            return TriggerAction::None;
+        }
+        self.mode = next;
+        if next == FixPanelTriggerMode::RightClick
+            && self.hover_dismiss_timer == HoverDismissTimer::Pending
+        {
+            self.hover_dismiss_timer = HoverDismissTimer::Idle;
+            return TriggerAction::CancelHoverDismiss;
+        }
+        TriggerAction::None
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
+    pub(crate) const fn is_open(&self) -> bool {
+        !matches!(self.visibility, PanelVisibility::Closed)
+    }
+
+    /// Records that a non-underline fallback/review panel was shown (stays open on pointer exit).
+    pub(crate) fn on_show_fallback(&mut self) -> TriggerAction {
+        self.visibility = PanelVisibility::FallbackOpen;
+        if self.hover_dismiss_timer == HoverDismissTimer::Pending {
+            self.hover_dismiss_timer = HoverDismissTimer::Idle;
+            TriggerAction::CancelHoverDismiss
+        } else {
+            TriggerAction::None
+        }
+    }
+
+    /// Handles pointer hover changes on active-editor underline highlights.
+    pub(crate) fn on_hover_highlight(&mut self, span: Option<(u64, usize)>) -> TriggerAction {
+        self.pointer_on_highlight = if span.is_some() {
+            PointerPresence::Inside
+        } else {
+            PointerPresence::Outside
+        };
+        if self.mode != FixPanelTriggerMode::Hover {
+            return TriggerAction::None;
+        }
+        if let Some((field_id, span_index)) = span {
+            let was_same = self.visibility
+                == PanelVisibility::SuggestionOpen {
+                    field_id,
+                    span_index,
+                };
+            self.hover_dismiss_timer = HoverDismissTimer::Idle;
+            self.visibility = PanelVisibility::SuggestionOpen {
+                field_id,
+                span_index,
+            };
+            if was_same {
+                TriggerAction::CancelHoverDismiss
+            } else {
+                TriggerAction::ShowSuggestion {
+                    field_id,
+                    span_index,
+                    consume_event: false,
+                }
+            }
+        } else {
+            self.maybe_schedule_hover_dismiss()
+        }
+    }
+
+    /// Handles a left click on an underline highlight.
+    pub(crate) fn on_left_click_highlight(&mut self, span: (u64, usize)) -> TriggerAction {
+        if self.mode != FixPanelTriggerMode::Hover {
+            return TriggerAction::None;
+        }
+        self.pointer_on_highlight = PointerPresence::Inside;
+        self.hover_dismiss_timer = HoverDismissTimer::Idle;
+        self.visibility = PanelVisibility::SuggestionOpen {
+            field_id: span.0,
+            span_index: span.1,
+        };
+        TriggerAction::ShowSuggestion {
+            field_id: span.0,
+            span_index: span.1,
+            consume_event: false,
+        }
+    }
+
+    /// Handles a right click on an underline highlight.
+    pub(crate) fn on_right_click_highlight(&mut self, span: (u64, usize)) -> TriggerAction {
+        if self.mode != FixPanelTriggerMode::RightClick {
+            return TriggerAction::None;
+        }
+        self.hover_dismiss_timer = HoverDismissTimer::Idle;
+        self.visibility = PanelVisibility::SuggestionOpen {
+            field_id: span.0,
+            span_index: span.1,
+        };
+        TriggerAction::ShowSuggestion {
+            field_id: span.0,
+            span_index: span.1,
+            consume_event: true,
+        }
+    }
+
+    /// Handles the pointer entering or leaving the fix panel frame.
+    pub(crate) fn on_pointer_in_panel(&mut self, presence: PointerPresence) -> TriggerAction {
+        if self.pointer_on_panel == presence {
+            return TriggerAction::None;
+        }
+        self.pointer_on_panel = presence;
+        if self.mode != FixPanelTriggerMode::Hover {
+            return TriggerAction::None;
+        }
+        match presence {
+            PointerPresence::Inside => {
+                if self.hover_dismiss_timer == HoverDismissTimer::Pending {
+                    self.hover_dismiss_timer = HoverDismissTimer::Idle;
+                    TriggerAction::CancelHoverDismiss
+                } else {
+                    TriggerAction::None
+                }
+            }
+            PointerPresence::Outside => self.maybe_schedule_hover_dismiss(),
+        }
+    }
+
+    /// Fires when the hover-dismiss grace timer elapses.
+    pub(crate) fn on_hover_dismiss_timeout(&mut self) -> TriggerAction {
+        let should_dismiss = self.mode == FixPanelTriggerMode::Hover
+            && matches!(self.visibility, PanelVisibility::SuggestionOpen { .. })
+            && self.hover_dismiss_timer == HoverDismissTimer::Pending
+            && self.pointer_on_highlight == PointerPresence::Outside
+            && self.pointer_on_panel == PointerPresence::Outside;
+        if should_dismiss {
+            self.reset_closed();
+            TriggerAction::Dismiss
+        } else {
+            self.hover_dismiss_timer = HoverDismissTimer::Idle;
+            TriggerAction::None
+        }
+    }
+
+    /// Handles any explicit dismissal cause (outside click, Escape, `[×]`, apply, copy, ignore).
+    pub(crate) fn on_dismiss(&mut self, _cause: DismissCause) -> TriggerAction {
+        if matches!(self.visibility, PanelVisibility::Closed) {
+            self.hover_dismiss_timer = HoverDismissTimer::Idle;
+            TriggerAction::None
+        } else {
+            self.reset_closed();
+            TriggerAction::Dismiss
+        }
+    }
+
+    fn maybe_schedule_hover_dismiss(&mut self) -> TriggerAction {
+        let should_schedule = matches!(self.visibility, PanelVisibility::SuggestionOpen { .. })
+            && self.pointer_on_highlight == PointerPresence::Outside
+            && self.pointer_on_panel == PointerPresence::Outside;
+        if should_schedule {
+            self.hover_dismiss_timer = HoverDismissTimer::Pending;
+            TriggerAction::ScheduleHoverDismiss
+        } else {
+            TriggerAction::None
+        }
+    }
+
+    fn reset_closed(&mut self) {
+        self.visibility = PanelVisibility::Closed;
+        self.pointer_on_panel = PointerPresence::Outside;
+        self.hover_dismiss_timer = HoverDismissTimer::Idle;
+    }
+}
+
+/// Extracts the active suggestion from any non-fallback [`FixPanelPayload`].
+pub(crate) fn extract_active_suggestion(
+    payload: Option<&FixPanelPayload>,
+) -> Option<SuggestionContent> {
+    match payload? {
+        FixPanelPayload::Suggestion(current) => Some(current.clone()),
+        FixPanelPayload::DictionaryChoices(dict) => Some(dict.primary_suggestion()),
+        FixPanelPayload::SuggestionVariants(group) => {
+            group.variant_at(group.clamped_initial_index()).cloned()
+        }
+        FixPanelPayload::Fallback(_) => None,
+    }
+}
+
 #[derive(Default)]
 struct EventMonitors {
     local: Option<Retained<AnyObject>>,
     global_click: Option<Retained<AnyObject>>,
     global_key: Option<Retained<AnyObject>>,
+    global_move: Option<Retained<AnyObject>>,
 }
 
 impl EventMonitors {
-    fn take_all(&mut self) -> [Option<Retained<AnyObject>>; 3] {
+    fn take_all(&mut self) -> [Option<Retained<AnyObject>>; 4] {
         [
             self.local.take(),
             self.global_click.take(),
             self.global_key.take(),
+            self.global_move.take(),
         ]
     }
 }
 
-fn remove_monitors(monitors: [Option<Retained<AnyObject>>; 3]) {
+fn remove_monitors(monitors: [Option<Retained<AnyObject>>; 4]) {
     for monitor in monitors.into_iter().flatten() {
         // SAFETY: each monitor token was returned by `NSEvent::addLocalMonitor*`
         // or `NSEvent::addGlobalMonitor*` and is removed exactly once.
@@ -286,6 +787,7 @@ pub(crate) fn should_dismiss_for_target_change(
 type ApplyCallback = Rc<dyn Fn(&SuggestionContent)>;
 type CopyCallback = Rc<dyn Fn(&str)>;
 type DismissCallback = Rc<dyn Fn()>;
+type PanelHoverCallback = Rc<dyn Fn(PointerPresence)>;
 
 struct PanelState {
     panel: Retained<NonActivatingPanel>,
@@ -293,9 +795,13 @@ struct PanelState {
     monitors: RefCell<EventMonitors>,
     payload: RefCell<Option<FixPanelPayload>>,
     target: RefCell<Option<PopupTarget>>,
+    appearance: Cell<EditorAppearance>,
+    pointer_inside: Cell<bool>,
     on_apply: RefCell<Option<ApplyCallback>>,
     on_copy: RefCell<Option<CopyCallback>>,
-    on_dismiss: RefCell<Option<DismissCallback>>,
+    on_dismiss: RefCell<Vec<DismissCallback>>,
+    on_ignore: RefCell<Option<ApplyCallback>>,
+    on_panel_hover: RefCell<Option<PanelHoverCallback>>,
 }
 
 impl PanelState {
@@ -303,6 +809,11 @@ impl PanelState {
         let monitors = self.monitors.borrow_mut().take_all();
         remove_monitors(monitors);
         *self.target.borrow_mut() = None;
+        if self.pointer_inside.replace(false)
+            && let Some(cb) = self.on_panel_hover.borrow().clone()
+        {
+            cb(PointerPresence::Outside);
+        }
         self.panel.orderOut(None);
     }
 
@@ -310,13 +821,35 @@ impl PanelState {
         is_point_inside(Rect::from_ns_rect(self.panel.frame()), x, y)
     }
 
+    fn update_pointer_hover(&self) {
+        let loc = NSEvent::mouseLocation();
+        let inside = self.is_point_in_panel(loc.x, loc.y);
+        if self.pointer_inside.replace(inside) != inside
+            && let Some(cb) = self.on_panel_hover.borrow().clone()
+        {
+            let presence = if inside {
+                PointerPresence::Inside
+            } else {
+                PointerPresence::Outside
+            };
+            cb(presence);
+        }
+    }
+
     fn handle_apply(&self, payload_suggestion: Option<SuggestionContent>) {
-        let suggestion = payload_suggestion.or_else(|| match self.payload.borrow().as_ref() {
-            Some(FixPanelPayload::Suggestion(current)) => Some(current.clone()),
-            _ => None,
-        });
+        let suggestion = payload_suggestion
+            .or_else(|| extract_active_suggestion(self.payload.borrow().as_ref()));
         self.hide();
         if let (Some(suggestion), Some(cb)) = (suggestion, self.on_apply.borrow().clone()) {
+            cb(&suggestion);
+        }
+    }
+
+    fn handle_ignore(&self, payload_suggestion: Option<SuggestionContent>) {
+        let suggestion = payload_suggestion
+            .or_else(|| extract_active_suggestion(self.payload.borrow().as_ref()));
+        self.hide();
+        if let (Some(suggestion), Some(cb)) = (suggestion, self.on_ignore.borrow().clone()) {
             cb(&suggestion);
         }
     }
@@ -325,6 +858,10 @@ impl PanelState {
         let text = text_override.or_else(|| match self.payload.borrow().as_ref() {
             Some(FixPanelPayload::Fallback(c)) => Some(c.suggested_text.clone()),
             Some(FixPanelPayload::Suggestion(s)) => Some(s.replacement.clone()),
+            Some(FixPanelPayload::DictionaryChoices(d)) => Some(d.primary_suggestion().replacement),
+            Some(FixPanelPayload::SuggestionVariants(g)) => g
+                .variant_at(g.clamped_initial_index())
+                .map(|s| s.replacement.clone()),
             None => None,
         });
         let Some(text) = text else {
@@ -341,10 +878,11 @@ impl PanelState {
         });
     }
 
+    /// Closes the panel without recording a soft-ignore signal.
     fn handle_dismiss(&self) {
         self.hide();
-        let cb = self.on_dismiss.borrow().clone();
-        if let Some(cb) = cb {
+        let callbacks = self.on_dismiss.borrow().clone();
+        for cb in callbacks {
             cb();
         }
     }
@@ -356,21 +894,27 @@ impl PanelState {
 
         let click_mask =
             NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
-        let local_mask = click_mask | NSEventMask::KeyDown;
+        let local_mask = click_mask | NSEventMask::KeyDown | NSEventMask::MouseMoved;
 
         let weak_local = Rc::downgrade(self);
         let local_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a valid `NSEvent` pointer for the duration of the callback.
             let event = unsafe { event_ptr.as_ref() };
             if let Some(state) = weak_local.upgrade() {
-                if event.r#type() == NSEventType::KeyDown && is_escape_key(event.keyCode()) {
-                    state.handle_dismiss();
-                    return std::ptr::null_mut();
-                }
-                if event.r#type() != NSEventType::KeyDown {
-                    let loc = NSEvent::mouseLocation();
-                    if !state.is_point_in_panel(loc.x, loc.y) {
+                match event.r#type() {
+                    NSEventType::KeyDown if is_escape_key(event.keyCode()) => {
                         state.handle_dismiss();
+                        return std::ptr::null_mut();
+                    }
+                    NSEventType::MouseMoved => {
+                        state.update_pointer_hover();
+                    }
+                    NSEventType::KeyDown => {}
+                    _ => {
+                        let loc = NSEvent::mouseLocation();
+                        if !state.is_point_in_panel(loc.x, loc.y) {
+                            state.handle_dismiss();
+                        }
                     }
                 }
             }
@@ -408,10 +952,22 @@ impl PanelState {
             &key_block,
         );
 
+        let weak_move = Rc::downgrade(self);
+        let move_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
+            if let Some(state) = weak_move.upgrade() {
+                state.update_pointer_hover();
+            }
+        });
+        let global_move = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+            NSEventMask::MouseMoved,
+            &move_block,
+        );
+
         let mut monitors = self.monitors.borrow_mut();
         monitors.local = local;
         monitors.global_click = global_click;
         monitors.global_key = global_key;
+        monitors.global_move = global_move;
     }
 }
 
@@ -424,6 +980,7 @@ pub(crate) struct FixPanelWindowInfo {
     pub(crate) visible: bool,
     pub(crate) can_become_key: bool,
     pub(crate) can_become_main: bool,
+    pub(crate) appearance: EditorAppearance,
     pub(crate) frame: Rect,
 }
 
@@ -501,6 +1058,12 @@ impl FixPanel {
                 with_panel_state(id, PanelState::handle_dismiss);
             });
         });
+        channel.handle(FIX_PANEL_POST_IGNORE, move |call| {
+            let suggestion = SuggestionContent::from_json(call.data());
+            DispatchQueue::main().exec_async(move || {
+                with_panel_state(id, |state| state.handle_ignore(suggestion));
+            });
+        });
 
         app_view.load(fix_panel_root().into());
         panel.setContentView(Some(&app_view.view()));
@@ -511,9 +1074,13 @@ impl FixPanel {
             monitors: RefCell::new(EventMonitors::default()),
             payload: RefCell::new(None),
             target: RefCell::new(None),
+            appearance: Cell::new(EditorAppearance::System),
+            pointer_inside: Cell::new(false),
             on_apply: RefCell::new(None),
             on_copy: RefCell::new(None),
-            on_dismiss: RefCell::new(None),
+            on_dismiss: RefCell::new(Vec::new()),
+            on_ignore: RefCell::new(None),
+            on_panel_hover: RefCell::new(None),
         });
         PANEL_REGISTRY.with_borrow_mut(|registry| {
             registry.insert(id, Rc::downgrade(&state));
@@ -532,44 +1099,85 @@ impl FixPanel {
         *self.state.on_copy.borrow_mut() = Some(Rc::new(callback));
     }
 
-    /// Sets an optional callback run on the main thread after Dismiss, outside click, Escape,
-    /// or target text/focus change hides the panel.
+    /// Registers a callback run on the main thread after Dismiss, outside click, Escape,
+    /// or target text/focus change hides the panel. Never records a soft-ignore signal.
     pub(crate) fn on_dismiss(&self, callback: impl Fn() + 'static) {
-        *self.state.on_dismiss.borrow_mut() = Some(Rc::new(callback));
+        self.state.on_dismiss.borrow_mut().push(Rc::new(callback));
+    }
+
+    /// Sets an optional callback run on the main thread after Ignore (`fix_panel.ignore`)
+    /// hides the panel so the caller can hide the underline and record soft-ignore backoff.
+    pub(crate) fn on_ignore(&self, callback: impl Fn(&SuggestionContent) + 'static) {
+        *self.state.on_ignore.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    /// Sets an optional callback invoked when the pointer enters or leaves the visible panel.
+    pub(crate) fn on_panel_hover(&self, callback: impl Fn(PointerPresence) + 'static) {
+        *self.state.on_panel_hover.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    /// Applies an active-editor Light/Dark appearance override to this panel `NSPanel` only.
+    ///
+    /// Other Slacker windows and `NSApplication` remain on macOS system appearance.
+    /// Passing [`EditorAppearance::System`] clears the override (`setAppearance(None)`).
+    pub(crate) fn set_editor_appearance(&self, appearance: EditorAppearance) {
+        self.state.appearance.set(appearance);
+        let ns_override = appearance.ns_appearance_override();
+        self.state.panel.setAppearance(ns_override.as_deref());
+        self.state
+            .app_view
+            .set_appearance(appearance.to_nsh_appearance());
     }
 
     /// Shows or updates the floating panel in fallback mode anchored near `anchor`.
     ///
     /// Does not activate Slacker or steal key status from the target app.
     pub(crate) fn show(&self, anchor: Rect, content: FixPanelContent) {
-        self.show_payload_inner(anchor, FixPanelPayload::Fallback(content), None);
+        self.show_payload_inner(
+            anchor,
+            FixPanelPayload::Fallback(content),
+            None,
+            EditorAppearance::System,
+        );
+    }
+
+    /// Shows or updates the floating panel in fallback mode using `appearance` on this panel only.
+    pub(crate) fn show_with_appearance(
+        &self,
+        anchor: Rect,
+        content: FixPanelContent,
+        appearance: EditorAppearance,
+    ) {
+        self.show_payload_inner(anchor, FixPanelPayload::Fallback(content), None, appearance);
     }
 
     /// Shows or updates the floating panel in per-issue suggestion mode anchored near `anchor`.
     #[expect(dead_code, reason = "kept for non-target-bound suggestion callers")]
     pub(crate) fn show_suggestion(&self, anchor: Rect, suggestion: SuggestionContent) {
-        self.show_payload_inner(anchor, FixPanelPayload::Suggestion(suggestion), None);
-    }
-
-    /// Shows a per-issue suggestion card bound to `target` so subsequent text or focus
-    /// changes dismiss the popup automatically.
-    pub(crate) fn show_suggestion_for_target(
-        &self,
-        anchor: Rect,
-        suggestion: SuggestionContent,
-        target: PopupTarget,
-    ) {
         self.show_payload_inner(
             anchor,
             FixPanelPayload::Suggestion(suggestion),
-            Some(target),
+            None,
+            EditorAppearance::System,
         );
+    }
+
+    /// Shows a target-bound suggestion, dictionary quick-pick, or AI rewrite payload using
+    /// `appearance` on this panel only.
+    pub(crate) fn show_payload_for_target(
+        &self,
+        anchor: Rect,
+        payload: FixPanelPayload,
+        target: PopupTarget,
+        appearance: EditorAppearance,
+    ) {
+        self.show_payload_inner(anchor, payload, Some(target), appearance);
     }
 
     /// Shows or updates the floating panel with either a suggestion card or fallback payload.
     #[expect(dead_code, reason = "kept for generic payload callers")]
     pub(crate) fn show_payload(&self, anchor: Rect, payload: FixPanelPayload) {
-        self.show_payload_inner(anchor, payload, None);
+        self.show_payload_inner(anchor, payload, None, EditorAppearance::System);
     }
 
     fn show_payload_inner(
@@ -577,7 +1185,9 @@ impl FixPanel {
         anchor: Rect,
         payload: FixPanelPayload,
         target: Option<PopupTarget>,
+        appearance: EditorAppearance,
     ) {
+        self.set_editor_appearance(appearance);
         let height = estimate_payload_height(&payload);
         let screens = self.screen_visible_frames();
         let screen = select_screen_frame(anchor, &screens)
@@ -593,6 +1203,7 @@ impl FixPanel {
         self.state.panel.setFrame_display(frame.to_ns_rect(), true);
         self.state.panel.orderFrontRegardless();
         self.state.install_monitors();
+        self.state.update_pointer_hover();
     }
 
     /// Dismisses a target-bound popup immediately if the target field's text changed.
@@ -646,6 +1257,7 @@ impl FixPanel {
             visible: panel.isVisible(),
             can_become_key: panel.canBecomeKeyWindow(),
             can_become_main: panel.canBecomeMainWindow(),
+            appearance: self.state.appearance.get(),
             frame: Rect::from_ns_rect(panel.frame()),
         }
     }
@@ -712,9 +1324,17 @@ fn with_panel_state(id: u64, f: impl FnOnce(&PanelState)) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ANCHOR_GAP, PANEL_WIDTH, Placement, PopupTarget, Rect, SCREEN_MARGIN, copy_with_feedback,
-        is_escape_key, is_point_inside, position_panel, select_screen_frame,
-        should_dismiss_for_target_change,
+        ANCHOR_GAP, DismissCause, EditorAppearance, FixPanelTriggerState, PANEL_WIDTH, Placement,
+        PointerPresence, PopupTarget, Rect, RgbaColor, SCREEN_MARGIN, TriggerAction,
+        appearance_from_colors, appearance_from_defaults, copy_with_feedback,
+        extract_active_suggestion, is_escape_key, is_point_inside, position_panel,
+        resolve_editor_appearance, select_screen_frame, should_dismiss_for_target_change,
+    };
+    use crate::prefs::FixPanelTriggerMode;
+    use nsh_platform_macos::Appearance;
+    use slacker_ui::{
+        DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
+        SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
     };
 
     const PRIMARY: Rect = Rect::new(0.0, 0.0, 1440.0, 875.0);
@@ -865,6 +1485,242 @@ mod tests {
         assert!(
             should_dismiss_for_target_change(Some(&target), None, None),
             "expected focus loss to dismiss suggestion popup"
+        );
+    }
+
+    #[test]
+    fn resolves_active_editor_appearance_and_falls_back_to_system() {
+        let white = RgbaColor::new(1.0, 1.0, 1.0, 1.0);
+        let dark_bg = RgbaColor::new(0.11, 0.11, 0.12, 1.0);
+        let light_text = RgbaColor::new(0.95, 0.95, 0.97, 1.0);
+        let dark_text = RgbaColor::new(0.08, 0.08, 0.09, 1.0);
+        let mid_gray = RgbaColor::new(0.5, 0.5, 0.5, 1.0);
+        let translucent = RgbaColor::new(0.0, 0.0, 0.0, 0.2);
+
+        // Background color takes priority over foreground and defaults.
+        assert_eq!(
+            appearance_from_colors(Some(white), None),
+            EditorAppearance::Light
+        );
+        assert_eq!(
+            appearance_from_colors(Some(dark_bg), Some(dark_text)),
+            EditorAppearance::Dark
+        );
+        // Translucent background falls through to foreground luminance inversion.
+        assert_eq!(
+            appearance_from_colors(Some(translucent), Some(light_text)),
+            EditorAppearance::Dark
+        );
+        assert_eq!(
+            appearance_from_colors(None, Some(dark_text)),
+            EditorAppearance::Light
+        );
+        // Ambiguous colors return System so defaults or macOS system theme take over.
+        assert_eq!(
+            appearance_from_colors(Some(mid_gray), Some(mid_gray)),
+            EditorAppearance::System
+        );
+
+        assert_eq!(
+            appearance_from_defaults(Some(true), Some("Dark")),
+            EditorAppearance::Light,
+            "NSRequiresAquaSystemAppearance forces Light"
+        );
+        assert_eq!(
+            appearance_from_defaults(Some(false), Some("Dark")),
+            EditorAppearance::Dark
+        );
+        assert_eq!(
+            appearance_from_defaults(None, Some("aqua")),
+            EditorAppearance::Light
+        );
+        assert_eq!(
+            appearance_from_defaults(None, None),
+            EditorAppearance::System
+        );
+
+        // Colors override defaults; unknown falls back to System (`nil` override).
+        assert_eq!(
+            resolve_editor_appearance(Some(dark_bg), None, Some(true), Some("Light")),
+            EditorAppearance::Dark
+        );
+        assert_eq!(
+            resolve_editor_appearance(None, None, None, Some("Dark")),
+            EditorAppearance::Dark
+        );
+        assert_eq!(
+            resolve_editor_appearance(None, None, None, None),
+            EditorAppearance::System
+        );
+        assert_eq!(
+            EditorAppearance::System.to_nsh_appearance(),
+            Appearance::System
+        );
+        assert_eq!(
+            EditorAppearance::Light.to_nsh_appearance(),
+            Appearance::Light
+        );
+        assert_eq!(EditorAppearance::Dark.to_nsh_appearance(), Appearance::Dark);
+        assert!(
+            EditorAppearance::System.ns_appearance_override().is_none(),
+            "System fallback must clear NSAppearance override (nil)"
+        );
+    }
+
+    #[test]
+    fn trigger_state_hover_mode_dismisses_only_after_exiting_highlight_and_panel() {
+        let mut state = FixPanelTriggerState::new(FixPanelTriggerMode::Hover);
+        assert!(!state.is_open());
+
+        assert_eq!(
+            state.on_hover_highlight(Some((1, 0))),
+            TriggerAction::ShowSuggestion {
+                field_id: 1,
+                span_index: 0,
+                consume_event: false,
+            }
+        );
+        assert!(state.is_open());
+
+        // Right-click does nothing in Hover mode.
+        assert_eq!(state.on_right_click_highlight((1, 0)), TriggerAction::None);
+
+        // Leaving highlight while not on panel schedules hover dismiss.
+        assert_eq!(
+            state.on_hover_highlight(None),
+            TriggerAction::ScheduleHoverDismiss
+        );
+
+        // Moving onto the panel cancels pending hover dismiss and keeps panel open.
+        assert_eq!(
+            state.on_pointer_in_panel(PointerPresence::Inside),
+            TriggerAction::CancelHoverDismiss
+        );
+        assert_eq!(state.on_hover_dismiss_timeout(), TriggerAction::None);
+        assert!(state.is_open());
+
+        // Leaving the panel while off highlight schedules dismiss; timeout closes it.
+        assert_eq!(
+            state.on_pointer_in_panel(PointerPresence::Outside),
+            TriggerAction::ScheduleHoverDismiss
+        );
+        assert_eq!(state.on_hover_dismiss_timeout(), TriggerAction::Dismiss);
+        assert!(!state.is_open());
+
+        // Fallback panel stays open on pointer exit even in Hover mode.
+        assert_eq!(state.on_show_fallback(), TriggerAction::None);
+        assert_eq!(state.on_hover_highlight(None), TriggerAction::None);
+        assert_eq!(
+            state.on_pointer_in_panel(PointerPresence::Outside),
+            TriggerAction::None
+        );
+        assert!(state.is_open());
+        assert_eq!(state.on_dismiss(DismissCause::Copy), TriggerAction::Dismiss);
+        assert!(!state.is_open());
+    }
+
+    #[test]
+    fn trigger_state_right_click_mode_stays_open_on_pointer_exit_and_dismisses_explicitly() {
+        let mut state = FixPanelTriggerState::new(FixPanelTriggerMode::RightClick);
+
+        // Hover and left click do not open the popup in RightClick mode.
+        assert_eq!(state.on_hover_highlight(Some((2, 1))), TriggerAction::None);
+        assert_eq!(state.on_left_click_highlight((2, 1)), TriggerAction::None);
+        assert!(!state.is_open());
+
+        // Right click opens the popup and signals event consumption (caret does not move).
+        assert_eq!(
+            state.on_right_click_highlight((2, 1)),
+            TriggerAction::ShowSuggestion {
+                field_id: 2,
+                span_index: 1,
+                consume_event: true,
+            }
+        );
+        assert!(state.is_open());
+
+        // Pointer exit never dismisses in RightClick mode.
+        assert_eq!(state.on_hover_highlight(None), TriggerAction::None);
+        assert_eq!(
+            state.on_pointer_in_panel(PointerPresence::Inside),
+            TriggerAction::None
+        );
+        assert_eq!(
+            state.on_pointer_in_panel(PointerPresence::Outside),
+            TriggerAction::None
+        );
+        assert_eq!(state.on_hover_dismiss_timeout(), TriggerAction::None);
+        assert!(state.is_open());
+
+        // Explicit dismissal actions close cleanly.
+        for cause in [
+            DismissCause::OutsideClick,
+            DismissCause::Escape,
+            DismissCause::CloseButton,
+            DismissCause::Apply,
+            DismissCause::Copy,
+            DismissCause::Ignore,
+        ] {
+            let _ = state.on_right_click_highlight((2, 1));
+            assert_eq!(state.on_dismiss(cause), TriggerAction::Dismiss);
+            assert!(!state.is_open());
+        }
+    }
+
+    #[test]
+    fn extracts_active_suggestion_across_all_payload_modes() {
+        let base = SuggestionContent {
+            paragraph_index: 0,
+            span_index: 2,
+            start_utf16: 4,
+            end_utf16: 7,
+            original: String::from("teh"),
+            replacement: String::from("the"),
+            explanation: SuggestionContent::default_explanation("teh", "the"),
+            detail: None,
+        };
+        let second = SuggestionContent {
+            replacement: String::from("ten"),
+            ..base.clone()
+        };
+
+        assert_eq!(
+            extract_active_suggestion(Some(&FixPanelPayload::Suggestion(base.clone()))),
+            Some(base.clone())
+        );
+
+        let dict = DictionaryChoicesContent {
+            paragraph_index: 0,
+            span_index: 2,
+            start_utf16: 4,
+            end_utf16: 7,
+            original: String::from("teh"),
+            choices: vec![String::from("the"), String::from("ten")],
+            explanation: DictionaryChoicesContent::default_explanation("teh"),
+            detail: None,
+        };
+        assert_eq!(
+            extract_active_suggestion(Some(&FixPanelPayload::DictionaryChoices(dict.clone()))),
+            Some(dict.primary_suggestion())
+        );
+
+        let variants = SuggestionVariantsContent {
+            badge: SuggestionBadge::AiRewrite,
+            initial_index: 1,
+            variants: vec![base, second.clone()],
+        };
+        assert_eq!(
+            extract_active_suggestion(Some(&FixPanelPayload::SuggestionVariants(variants))),
+            Some(second)
+        );
+
+        assert_eq!(
+            extract_active_suggestion(Some(&FixPanelPayload::Fallback(FixPanelContent {
+                reason: FallbackReason::StaleText,
+                suggested_text: String::from("the"),
+                detail: None,
+            }))),
+            None
         );
     }
 }

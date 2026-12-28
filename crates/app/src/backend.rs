@@ -197,13 +197,6 @@ pub(crate) enum BackendKind {
 
 impl BackendKind {
     /// Human-readable name for UI selectors.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into Settings backend selector in slacker-fgz"
-        )
-    )]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
