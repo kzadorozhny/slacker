@@ -1,11 +1,11 @@
 # <View Name> (`crates/ui/src/<view_snake>.rs`)
 
-<!-- - **Status:** final -- uncomment once verified and approved to mark this spec read-only. -->
-
 - **Beads:** `slacker-xxx`
 - **Fixtures:** `crates/test/src/fixtures.rs` (`<view-kebab>-*`)
 - **Tier 1 Suite:** `crates/test/tests/<view_snake>.rs`
 - **Tier 2 Suite:** `crates/test/visual/<view-kebab>.test.ts`
+- **Status:**
+  - [ ] `[OPEN]`
 
 ## Intent
 
