@@ -2,12 +2,13 @@
 
 ## What goes where
 
-| Path                         | Holds                                           | How it changes                            |
-| ---------------------------- | ----------------------------------------------- | ----------------------------------------- |
-| `design.md`                  | How Slacker is designed now, and open questions | Rewritten in place; no history            |
-| `decisions/NNNN-slug.md`     | One choice and why it was made                  | New file per choice                       |
-| `findings/topic.md`          | Measured behavior of OS and other apps          | Updated in place, with dates and versions |
-| `history/YYYY-MM-DD-slug.md` | Point-in-time snapshots                         | Body never rewritten                      |
+| Path                         | Holds                                                             | How it changes                            |
+| ---------------------------- | ----------------------------------------------------------------- | ----------------------------------------- |
+| `design.md`                  | How Slacker is designed now, and open questions                   | Rewritten in place; no history            |
+| `specs/ui/<view>.md`         | Per-view UI intent and CNL contract (from `specs/ui_template.md`) | Updated in place as the view evolves      |
+| `decisions/NNNN-slug.md`     | One choice and why it was made                                    | New file per choice                       |
+| `findings/topic.md`          | Measured behavior of OS and other apps                            | Updated in place, with dates and versions |
+| `history/YYYY-MM-DD-slug.md` | Point-in-time snapshots                                           | Body never rewritten                      |
 
 ## Decisions
 
@@ -66,6 +67,7 @@ If one file in `docs/` links to another, the second links back.
 - Add both ends in the same change.
 - When you rename, move or delete a file, update every file that links to it.
 - Name Beads issues by ID, such as `slacker-0h5`, and add a note on the issue pointing back to the document.
+- `specs/ui_template.md` is a template and needs no live return links.
 
 Links from code, the root `AGENTS.md` or external sites need no return link.
 

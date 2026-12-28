@@ -40,6 +40,16 @@ Follow the workspace crate naming convention:
 
 Before creating or editing anything in `docs/`, read and follow [`docs/AGENTS.md`](docs/AGENTS.md). It covers checking a new decision against earlier ones, recording what it supersedes and keeping links two-way.
 
+### UI spec workflow
+
+Every new or substantially redesigned UI surface gets a spec at `docs/specs/ui/<view-kebab>.md`, copied from [`docs/specs/ui_template.md`](docs/specs/ui_template.md) and tracked in Beads.
+
+- **Two-part structure:** A single `---` separates human intent from the implementation contract.
+  - **The sections above `---` (`## Intent`, `## Stories`, `## Open Questions`)** are human-authored. Agents may propose additions or resolve open questions with user approval, but must not silently rewrite intent or stories.
+  - **The CNL sections below `---` (`## Layout & Appearance`, `## Interactions`, `## State Matrix`)** plus `## Verification` govern `crates/ui`, `crates/test/src/fixtures.rs`, Tier 1 (`crates/test/tests/`), and Tier 2 (`crates/test/visual/`).
+- **Final specs:** Leave `- **Status:**` omitted while a spec is in progress. Once verified and approved, add `- **Status:** final`. If a spec in `docs/specs/ui/` has `- **Status:** final`, treat it as read-only: never modify the spec or change its rendered behavior during refactors of shared `crates/ui` primitives without explicit user approval. If a refactor breaks a final view's Tier 1 or Tier 2 tests, fix the refactor — not the spec.
+- **Keep contract and code in sync:** Update the CNL sections below `---` in the same change as any layout, interaction, capability, or fixture change. Verify with `mise run check`, `mise run visual-test -- --filter "<test title>" --reporter json`, `mise run storybook`, `mise run app-test` (when AppKit/AX host behavior changes), and `beautiful-rust:rust-review` on modified `crates/**/*.rs`.
+
 ### Work on `main`, no feature branches
 
 Commit changes directly on `main`; do not create feature branches.
@@ -83,7 +93,7 @@ bd close <id>         # Complete work
 
 ### Rules
 
-- **Source of truth:** for this repo, track all work in Beads (`bd`) and keep durable project knowledge in `docs/` (`design.md`, `decisions/`, `findings/`, `history/`). This overrides any global external issue-tracking or knowledge-base rules — do not create or update external tracker items or wiki pages for this repo.
+- **Source of truth:** for this repo, track all work in Beads (`bd`) and keep durable project knowledge in `docs/` (`design.md`, `specs/`, `decisions/`, `findings/`, `history/`). This overrides any global external issue-tracking or knowledge-base rules — do not create or update external tracker items or wiki pages for this repo.
 - Use `bd` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
 - Run `bd prime` for detailed command reference and session close protocol
 - Use `bd remember` for durable project facts — not per-tool memory files, which fragment across accounts; keep per-operator preferences in your harness's own memory

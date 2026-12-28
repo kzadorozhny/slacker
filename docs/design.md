@@ -21,7 +21,7 @@ UI surfaces stay decoupled from Accessibility and model-backend internals, inter
 
 - **Menu bar:** Background menu bar presence showing current state and last failure reason, per-app opt-in toggles, live Accessibility trust status, and access to the editor window, settings, and quit.
 - **Editor window:** Standalone writing and review window opened via the global hotkey or menu bar ([0009](decisions/0009-editor-hotkey-and-live-active-editor.md)).
-- **Active-editor overlays:** Transparent click-through underlines over issues in opted-in external fields, paired with non-activating suggestion popups to apply, copy, or dismiss fixes — explicitly no floating field button or badge ([0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md)).
+- **Active-editor overlays:** Transparent click-through underlines over issues in opted-in external fields, paired with non-activating suggestion popups ([fix-panel.md](specs/ui/fix-panel.md)) to apply, copy, or dismiss fixes — explicitly no floating field button or badge ([0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md)).
 - **Settings window:** Single-instance preferences window for general behavior, model backend selection, and per-app opt-in / permission status ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
 
 ### Active-Editor Flow
@@ -48,7 +48,7 @@ Slacker is built as a native Rust/macOS application with native UI bindings ([00
 
 ### Testing & Verification
 
-Pure UI components are isolated from macOS host, Accessibility, and model-backend layers so views can be verified independently ([0004](decisions/0004-rust-and-nsh-for-further-ui.md), [0010](decisions/0010-three-tier-visual-testing-and-ui-crate.md)). Verification is layered into three tiers plus an interactive Storybook walkthrough (`mise run storybook`) sharing a single fixture catalog across all UI surfaces ([0010](decisions/0010-three-tier-visual-testing-and-ui-crate.md), [0013](decisions/0013-storybook-and-tier3-app-test-hook.md)): fast headless layout, theme-contrast, accessibility-tree, and render-work invariants on every check; off-screen native macOS visual rendering and screenshot capture; and live app smoke checks (`mise run app-test`) driven by an opt-in hook that stays inert on normal launches ([0013](decisions/0013-storybook-and-tier3-app-test-hook.md)).
+Pure UI components are isolated from macOS host, Accessibility, and model-backend layers so views can be verified independently ([0004](decisions/0004-rust-and-nsh-for-further-ui.md), [0010](decisions/0010-three-tier-visual-testing-and-ui-crate.md)). Each UI view is governed by a two-part spec under `docs/specs/ui/` separating human intent from its CNL contract, with approved views marked `final` and treated as read-only during refactors ([0014](decisions/0014-ui-spec-contract-and-workflow.md)). Verification is layered into three tiers plus an interactive Storybook walkthrough (`mise run storybook`) sharing a single fixture catalog across all UI surfaces ([0010](decisions/0010-three-tier-visual-testing-and-ui-crate.md), [0013](decisions/0013-storybook-and-tier3-app-test-hook.md)): fast headless layout, theme-contrast, accessibility-tree, and render-work invariants on every check; off-screen native macOS visual rendering and screenshot capture; and live app smoke checks (`mise run app-test`) driven by an opt-in hook that stays inert on normal launches ([0013](decisions/0013-storybook-and-tier3-app-test-hook.md)).
 
 ## Open Questions
 
@@ -71,4 +71,6 @@ Pure UI components are isolated from macOS host, Accessibility, and model-backen
 - [0011: Use short crate folder names with slacker-prefixed Cargo package names](decisions/0011-workspace-crate-naming.md)
 - [0012: Default to 3-state AI backend selection and standardize on claude terminology](decisions/0012-three-state-ai-backend-selection.md)
 - [0013: Add interactive Storybook, split crates/test layout, and gate Tier 3 app-test on an opt-in hook](decisions/0013-storybook-and-tier3-app-test-hook.md)
+- [0014: Track per-view UI contracts in two-part specs with read-only final status](decisions/0014-ui-spec-contract-and-workflow.md)
+- [fix-panel.md](specs/ui/fix-panel.md)
 - [slack-composer.md](findings/slack-composer.md)
