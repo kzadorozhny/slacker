@@ -76,3 +76,4 @@ Links from code, the root `AGENTS.md` or external sites need no return link.
 - Every changed link resolves and has its return link.
 - Both sides of each relation agree.
 - `design.md` says nothing that contradicts a decision in force.
+- Specs in `docs/specs/` state target intent only — no inline progress, status, or migration annotations (`(planned)`, `(deferred)`, `(not yet ...)`, `"when implementing"`).
