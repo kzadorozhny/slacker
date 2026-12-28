@@ -9,8 +9,9 @@ use slacker_test::{
     start_core_text, start_core_text_macos_windowed, viewport,
 };
 use slacker_ui::{
-    AppState, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FlashStyle,
-    POPUP_ANCHOR_GAP, SETTINGS_POST_SECTION_CHANGED, SettingsSection, UNDERLINE_RGBA_HEX,
+    AppState, DEFAULT_UI_FONT_SIZE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
+    FIX_PANEL_POST_DISMISS, FlashStyle, POPUP_ANCHOR_GAP, SETTINGS_POST_SECTION_CHANGED,
+    SettingsSection, UNDERLINE_RGBA_HEX, UiTypeScale,
 };
 
 fn storybook_viewport() -> nsh_core::geometry::Size<nsh_core::geometry::Points> {
@@ -618,18 +619,10 @@ enum FontControlBounds {
 
 fn assert_font_buttons_state(screen: &nsh_testing::Screen, bounds: FontControlBounds) {
     let a11y = accessibility_tree(screen, None).expect("accessibility root");
-    let dec = find_accessibility_node(
-        &a11y,
-        AccessibilityRole::Button,
-        "Decrease interface font size",
-    )
-    .expect("decrease font size button should exist");
-    let inc = find_accessibility_node(
-        &a11y,
-        AccessibilityRole::Button,
-        "Increase interface font size",
-    )
-    .expect("increase font size button should exist");
+    let dec = find_accessibility_node(&a11y, AccessibilityRole::Button, "Decrease UI font size")
+        .expect("decrease font size button should exist");
+    let inc = find_accessibility_node(&a11y, AccessibilityRole::Button, "Increase UI font size")
+        .expect("increase font size button should exist");
     let (dec_disabled, inc_disabled) = match bounds {
         FontControlBounds::Middle => (false, false),
         FontControlBounds::AtMin => (true, false),
@@ -639,8 +632,93 @@ fn assert_font_buttons_state(screen: &nsh_testing::Screen, bounds: FontControlBo
     assert_eq!(inc.disabled, inc_disabled, "increase button disabled state");
 }
 
+fn assert_preview_ui_font_scale(
+    app: &mut nsh_testing::Headless,
+    size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+    base_pt: f32,
+    label: &str,
+) {
+    let scale = UiTypeScale::new(base_pt);
+
+    // Editor preview
+    app.press("id:storybook-fixture-editor-default")
+        .expect("select editor fixture");
+    app.wait_for("Ready — press ⌃⌥G in an enabled app")
+        .expect("expected editor fixture rendered");
+    assert_font_pt(
+        span_font_size(app.screen(), "id:storybook-viewport-frame >> text:Slacker"),
+        scale.title(),
+        &format!("{label} editor title"),
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), "id:storybook-viewport-frame >> text:⌃⌥G"),
+        scale.body(),
+        &format!("{label} editor hint"),
+    );
+    assert_chrome_font_scale_and_contrast(
+        app.screen(),
+        size,
+        DEFAULT_UI_FONT_SIZE,
+        &format!("{label} chrome on editor"),
+    );
+
+    // FixPanel preview
+    app.press("id:storybook-fixture-fix-panel-mention-guard")
+        .expect("select fix panel mention guard fixture");
+    app.wait_for("Mention protected")
+        .expect("expected fix panel fixture rendered");
+    assert_font_pt(
+        span_font_size(
+            app.screen(),
+            "id:fix-panel-header >> text:Mention protected",
+        ),
+        scale.heading(),
+        &format!("{label} fix panel title"),
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), "id:fix-panel-body >> text:Hi @alice"),
+        scale.body(),
+        &format!("{label} fix panel body"),
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), "id:fix-panel-dismiss >> text:Dismiss"),
+        scale.secondary(),
+        &format!("{label} fix panel dismiss button"),
+    );
+
+    // Settings preview
+    app.press("id:storybook-fixture-settings-default-general")
+        .expect("select settings default general fixture");
+    app.wait_for(SettingsSection::General.placeholder_heading())
+        .expect("expected settings fixture rendered");
+    assert_font_pt(
+        span_font_size(app.screen(), "id:settings-sidebar >> text:Slacker"),
+        scale.heading(),
+        &format!("{label} settings sidebar brand"),
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), "id:settings-content >> text:/^General$/"),
+        scale.title(),
+        &format!("{label} settings content title"),
+    );
+    assert_font_pt(
+        span_font_size(
+            app.screen(),
+            "id:settings-content >> text:General preferences plug in here",
+        ),
+        scale.body(),
+        &format!("{label} settings placeholder heading"),
+    );
+
+    // Restore Editor fixture so toolbar title matches "Ready" for subsequent assertions.
+    app.press("id:storybook-fixture-editor-default")
+        .expect("restore editor fixture");
+    app.wait_for("Ready — press ⌃⌥G in an enabled app")
+        .expect("expected editor fixture restored");
+}
+
 #[test]
-fn storybook_font_size_controls_scale_chrome_without_affecting_preview() {
+fn storybook_font_size_controls_scale_native_ui_without_affecting_chrome() {
     let size = storybook_viewport();
     let mut app = start_core_text(
         Root::of::<StorybookView>(),
@@ -648,14 +726,12 @@ fn storybook_font_size_controls_scale_chrome_without_affecting_preview() {
         ColorScheme::Light,
         HostChannel::new(),
     );
-    let preview_title_selector = "id:storybook-viewport-frame >> text:Slacker";
-    let native_preview_font = span_font_size(app.screen(), preview_title_selector);
 
-    assert_chrome_font_scale_and_contrast(
-        app.screen(),
+    assert_preview_ui_font_scale(
+        &mut app,
         size,
         StorybookState::DEFAULT_FONT_SIZE,
-        "Storybook default font",
+        "Storybook default UI font",
     );
     assert_font_buttons_state(app.screen(), FontControlBounds::Middle);
     assert_labeled_controls(&accessibility_tree(app.screen(), None).expect("default a11y root"));
@@ -664,16 +740,11 @@ fn storybook_font_size_controls_scale_chrome_without_affecting_preview() {
         app.press("id:storybook-font-decrease")
             .expect("decrease button should be pressable above minimum");
     }
-    assert_chrome_font_scale_and_contrast(
-        app.screen(),
+    assert_preview_ui_font_scale(
+        &mut app,
         size,
         StorybookState::MIN_FONT_SIZE,
-        "Storybook min font",
-    );
-    assert_font_pt(
-        span_font_size(app.screen(), preview_title_selector),
-        native_preview_font,
-        "preview canvas font size unchanged at min chrome size",
+        "Storybook min UI font",
     );
     assert_font_buttons_state(app.screen(), FontControlBounds::AtMin);
     assert!(
@@ -685,16 +756,11 @@ fn storybook_font_size_controls_scale_chrome_without_affecting_preview() {
         app.press("id:storybook-font-increase")
             .expect("increase button should be pressable below maximum");
     }
-    assert_chrome_font_scale_and_contrast(
-        app.screen(),
+    assert_preview_ui_font_scale(
+        &mut app,
         size,
         StorybookState::MAX_FONT_SIZE,
-        "Storybook max font",
-    );
-    assert_font_pt(
-        span_font_size(app.screen(), preview_title_selector),
-        native_preview_font,
-        "preview canvas font size unchanged at max chrome size",
+        "Storybook max UI font",
     );
     assert_font_buttons_state(app.screen(), FontControlBounds::AtMax);
     assert!(
@@ -726,8 +792,8 @@ fn storybook_all_fixtures_fit_cleanly_at_max_font_size() {
     assert_chrome_font_scale_and_contrast(
         app.screen(),
         size,
-        StorybookState::MAX_FONT_SIZE,
-        "Storybook Dark max font",
+        DEFAULT_UI_FONT_SIZE,
+        "Storybook Dark chrome at max UI font",
     );
 
     let total = all_fixtures().len();

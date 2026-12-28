@@ -9,14 +9,15 @@ use nsh_core::{AccessibilityRole, platform::ColorScheme};
 use nsh_engine::{HostChannel, Root};
 use nsh_testing::Headless;
 use slacker_test::{
-    LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
+    LAYOUT_TOLERANCE, LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
     assert_labeled_controls, assert_text_contrast, assert_theme_differs, find_accessibility_node,
     measure_work, set_color_scheme, start_core_text, start_core_text_macos_windowed, viewport,
 };
 use slacker_ui::{
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
-    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
-    SettingsView, settings_capabilities,
+    DEFAULT_UI_FONT_SIZE, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
+    SETTINGS_EVENT_SELECT_SECTION, SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH,
+    SETTINGS_POST_SECTION_CHANGED, SettingsSection, SettingsView, UiTypeScale,
+    settings_capabilities,
 };
 
 fn settings_root() -> Root {
@@ -93,6 +94,52 @@ fn headless_renders_shell_with_all_sections_and_default_general_pane() {
         !app.shows(SettingsSection::AppsAndPermissions.placeholder_heading()),
         "expected Apps & Permissions placeholder hidden initially"
     );
+
+    let scale = UiTypeScale::new(DEFAULT_UI_FONT_SIZE);
+    let checks = [
+        (
+            "id:settings-sidebar >> text:Slacker",
+            scale.heading(),
+            "sidebar brand",
+        ),
+        (
+            "id:settings-sidebar >> text:Settings",
+            scale.secondary(),
+            "sidebar subtitle",
+        ),
+        (
+            "id:settings-tab-general >> text:General",
+            scale.body(),
+            "sidebar tab",
+        ),
+        (
+            "id:settings-content >> text:/^General$/",
+            scale.title(),
+            "section title",
+        ),
+        (
+            "id:settings-content >> text:Shortcuts, launch behavior, and check preferences.",
+            scale.body(),
+            "section summary",
+        ),
+        (
+            "id:settings-content >> text:General preferences plug in here",
+            scale.body(),
+            "placeholder heading",
+        ),
+    ];
+    for (selector, expected, label) in checks {
+        let actual = app
+            .screen()
+            .span_style(selector)
+            .unwrap_or_else(|err| panic!("failed to read span_style({selector:?}): {err}"))
+            .font_size
+            .0;
+        assert!(
+            (actual - expected).abs() <= LAYOUT_TOLERANCE,
+            "SettingsView default {label}: expected {expected}pt, got {actual}pt"
+        );
+    }
 }
 
 /// Moved from `crates/app/src/settings_window.rs::tests::headless_switches_sections_on_tab_press_and_posts_to_host`.

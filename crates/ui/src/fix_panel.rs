@@ -13,6 +13,8 @@ use nsh_core::{
 };
 use serde_json::{Value as JsonValue, json};
 
+use crate::typography::{DEFAULT_UI_FONT_SIZE, type_scale};
+
 /// Default panel width in `AppKit` points.
 pub const PANEL_WIDTH: f64 = 420.0;
 /// Minimum panel height in `AppKit` points.
@@ -470,7 +472,20 @@ pub fn FixPanelView() -> impl IntoElement {
     render_fix_panel(state, host_post)
 }
 
-/// Renders the controlled [`FixPanelView`] backed by `state` and `on_post`.
+/// Renders the controlled [`FixPanelView`] backed by `state` and `on_post`
+/// using [`DEFAULT_UI_FONT_SIZE`].
+///
+/// Invokes `on_post` with the same event names (`fix_panel.apply`, `fix_panel.copy`,
+/// `fix_panel.dismiss`) and JSON payloads that [`FixPanelView`] posts to its host.
+pub fn render_fix_panel(
+    state: Signal<FixPanelPayload>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let font_size = signal(DEFAULT_UI_FONT_SIZE);
+    render_fix_panel_with_font_size(state, font_size, on_post)
+}
+
+/// Renders the controlled [`FixPanelView`] backed by `state`, `font_size`, and `on_post`.
 ///
 /// Invokes `on_post` with the same event names (`fix_panel.apply`, `fix_panel.copy`,
 /// `fix_panel.dismiss`) and JSON payloads that [`FixPanelView`] posts to its host.
@@ -478,8 +493,9 @@ pub fn FixPanelView() -> impl IntoElement {
     clippy::too_many_lines,
     reason = "declarative NSH view tree extracted directly from FixPanelView"
 )]
-pub fn render_fix_panel(
+pub fn render_fix_panel_with_font_size(
     state: Signal<FixPanelPayload>,
+    font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
     let dismiss_state = state;
@@ -508,7 +524,7 @@ pub fn render_fix_panel(
                 .gap(px(8.0))
                 .child(
                     text(move || state.get().title())
-                        .text_size(px(13.0))
+                        .text_size(move || px(type_scale(font_size).heading()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().popover_foreground),
                 )
@@ -520,7 +536,7 @@ pub fn render_fix_panel(
                         .py(px(2.0))
                         .child(
                             text(move || state.get().badge())
-                                .text_size(px(11.0))
+                                .text_size(move || px(type_scale(font_size).meta()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().secondary_foreground),
                         ),
@@ -532,14 +548,14 @@ pub fn render_fix_panel(
                 .gap(px(2.0))
                 .child(
                     text(move || state.get().message())
-                        .text_size(px(12.0))
+                        .text_size(move || px(type_scale(font_size).secondary()))
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(when(
                     move || state.get().detail().is_some(),
                     move || {
                         text(move || state.get().detail().unwrap_or_default().to_owned())
-                            .text_size(px(11.0))
+                            .text_size(move || px(type_scale(font_size).meta()))
                             .text_color(move || theme().muted_foreground)
                     },
                 )),
@@ -569,7 +585,9 @@ pub fn render_fix_panel(
                                             .gap(px(2.0))
                                             .child(
                                                 text("Original")
-                                                    .text_size(px(11.0))
+                                                    .text_size(move || {
+                                                        px(type_scale(font_size).meta())
+                                                    })
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(move || theme().muted_foreground),
                                             )
@@ -577,7 +595,7 @@ pub fn render_fix_panel(
                                                 text(move || {
                                                     suggestion_original_display(&state.get())
                                                 })
-                                                .text_size(px(13.0))
+                                                .text_size(move || px(type_scale(font_size).body()))
                                                 .text_color(move || theme().foreground),
                                             ),
                                     )
@@ -587,7 +605,9 @@ pub fn render_fix_panel(
                                             .gap(px(2.0))
                                             .child(
                                                 text("Suggested")
-                                                    .text_size(px(11.0))
+                                                    .text_size(move || {
+                                                        px(type_scale(font_size).meta())
+                                                    })
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(move || theme().muted_foreground),
                                             )
@@ -595,7 +615,7 @@ pub fn render_fix_panel(
                                                 text(move || {
                                                     suggestion_replacement_display(&state.get())
                                                 })
-                                                .text_size(px(13.0))
+                                                .text_size(move || px(type_scale(font_size).body()))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || theme().foreground),
                                             ),
@@ -606,7 +626,7 @@ pub fn render_fix_panel(
                             move || !state.get().is_suggestion(),
                             move || {
                                 text(move || fallback_suggested_text(&state.get()))
-                                    .text_size(px(13.0))
+                                    .text_size(move || px(type_scale(font_size).body()))
                                     .text_color(move || theme().foreground)
                             },
                         )),
@@ -621,10 +641,11 @@ pub fn render_fix_panel(
                 .child(
                     text("Esc to close")
                         .flex_1()
-                        .text_size(px(11.0))
+                        .text_size(move || px(type_scale(font_size).meta()))
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(panel_button(
+                    font_size,
                     "Dismiss",
                     "Dismiss",
                     "Closes the panel without making changes",
@@ -642,6 +663,7 @@ pub fn render_fix_panel(
                     move || state.get().is_suggestion(),
                     move || {
                         panel_button(
+                            font_size,
                             "Apply",
                             "Apply suggested fix",
                             "Applies the suggested fix in place and closes the panel",
@@ -659,6 +681,7 @@ pub fn render_fix_panel(
                     move || !state.get().is_suggestion(),
                     move || {
                         panel_button(
+                            font_size,
                             "Copy",
                             "Copy suggested fix",
                             "Copies the suggested text to the clipboard and closes the panel",
@@ -685,6 +708,7 @@ enum ButtonVariant {
 }
 
 fn panel_button(
+    font_size: Signal<f32>,
     title: &'static str,
     accessibility_label: &'static str,
     accessibility_hint: &'static str,
@@ -701,7 +725,7 @@ fn panel_button(
         .flex_row()
         .items_center()
         .justify_center()
-        .h(px(28.0))
+        .h(move || px(type_scale(font_size).control_height()))
         .px(px(14.0))
         .rounded(move || Length::from(theme().radius))
         .border(px(1.0))
@@ -723,7 +747,7 @@ fn panel_button(
         .active(|s| s.opacity(0.8))
         .child(
             text(title)
-                .text_size(px(12.0))
+                .text_size(move || px(type_scale(font_size).secondary()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if primary {

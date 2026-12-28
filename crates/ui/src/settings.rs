@@ -13,6 +13,8 @@ use nsh_core::{
 };
 use serde_json::{Value as JsonValue, json};
 
+use crate::typography::{DEFAULT_UI_FONT_SIZE, type_scale};
+
 /// Default Settings window width in points.
 pub const SETTINGS_DEFAULT_WIDTH: u16 = 680;
 /// Default Settings window height in points.
@@ -163,12 +165,27 @@ pub fn SettingsView() -> impl IntoElement {
     })
 }
 
-/// Renders the controlled [`SettingsView`] shell backed by `selected` and `on_section_changed`.
+/// Renders the controlled [`SettingsView`] shell backed by `selected` and `on_section_changed`
+/// using [`DEFAULT_UI_FONT_SIZE`].
 ///
 /// Updates `selected` and invokes `on_section_changed` only when the user picks a
 /// different section, matching [`SettingsView`]'s host-channel deduplication behavior.
 pub fn render_settings(
     selected: Signal<SettingsSection>,
+    on_section_changed: impl Fn(SettingsSection) + Copy + 'static,
+) -> impl IntoElement {
+    let font_size = signal(DEFAULT_UI_FONT_SIZE);
+    render_settings_with_font_size(selected, font_size, on_section_changed)
+}
+
+/// Renders the controlled [`SettingsView`] shell backed by `selected`, `font_size`, and
+/// `on_section_changed`.
+///
+/// Updates `selected` and invokes `on_section_changed` only when the user picks a
+/// different section, matching [`SettingsView`]'s host-channel deduplication behavior.
+pub fn render_settings_with_font_size(
+    selected: Signal<SettingsSection>,
+    font_size: Signal<f32>,
     on_section_changed: impl Fn(SettingsSection) + Copy + 'static,
 ) -> impl IntoElement {
     let on_select = move |section: SettingsSection| {
@@ -186,12 +203,13 @@ pub fn render_settings(
         .flex_row()
         .bg(move || theme().background)
         .overflow_hidden()
-        .child(sidebar(selected, on_select))
-        .child(content_pane(selected))
+        .child(sidebar(selected, font_size, on_select))
+        .child(content_pane(selected, font_size))
 }
 
 fn sidebar(
     selected: Signal<SettingsSection>,
+    font_size: Signal<f32>,
     on_select: impl Fn(SettingsSection) + Copy + 'static,
 ) -> impl IntoElement {
     let mut tab_list = tabs()
@@ -200,7 +218,7 @@ fn sidebar(
         .flex_col()
         .gap(px(4.0));
     for section in SettingsSection::ALL {
-        tab_list = tab_list.child(sidebar_tab(section, selected, on_select));
+        tab_list = tab_list.child(sidebar_tab(section, selected, font_size, on_select));
     }
 
     view()
@@ -220,13 +238,13 @@ fn sidebar(
                 .gap(px(2.0))
                 .child(
                     text("Slacker")
-                        .text_size(px(14.0))
+                        .text_size(move || px(type_scale(font_size).heading()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().sidebar_foreground),
                 )
                 .child(
                     text("Settings")
-                        .text_size(px(11.0))
+                        .text_size(move || px(type_scale(font_size).secondary()))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
@@ -236,6 +254,7 @@ fn sidebar(
 fn sidebar_tab(
     section: SettingsSection,
     selected: Signal<SettingsSection>,
+    font_size: Signal<f32>,
     on_select: impl Fn(SettingsSection) + 'static,
 ) -> impl IntoElement {
     tab()
@@ -262,7 +281,7 @@ fn sidebar_tab(
         .child(
             view()
                 .w(px(3.0))
-                .h(px(14.0))
+                .h(move || px((type_scale(font_size).body() * 1.1).max(14.0)))
                 .rounded(px(2.0))
                 .bg(move || theme().sidebar_primary)
                 .opacity(move || {
@@ -275,7 +294,8 @@ fn sidebar_tab(
         )
         .child(
             text(section.title())
-                .text_size(px(13.0))
+                .flex_1()
+                .text_size(move || px(type_scale(font_size).body()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if selected.get() == section {
@@ -287,7 +307,7 @@ fn sidebar_tab(
         )
 }
 
-fn content_pane(selected: Signal<SettingsSection>) -> impl IntoElement {
+fn content_pane(selected: Signal<SettingsSection>, font_size: Signal<f32>) -> impl IntoElement {
     view()
         .test_id("settings-content")
         .role(AccessibilityRole::TabPanel)
@@ -302,15 +322,15 @@ fn content_pane(selected: Signal<SettingsSection>) -> impl IntoElement {
                 .p(px(24.0))
                 .child(when(
                     move || selected.get() == SettingsSection::General,
-                    || section_pane(SettingsSection::General),
+                    move || section_pane(SettingsSection::General, font_size),
                 ))
                 .child(when(
                     move || selected.get() == SettingsSection::ModelBackend,
-                    || section_pane(SettingsSection::ModelBackend),
+                    move || section_pane(SettingsSection::ModelBackend, font_size),
                 ))
                 .child(when(
                     move || selected.get() == SettingsSection::AppsAndPermissions,
-                    || section_pane(SettingsSection::AppsAndPermissions),
+                    move || section_pane(SettingsSection::AppsAndPermissions, font_size),
                 )),
         )
 }
@@ -319,7 +339,7 @@ fn content_pane(selected: Signal<SettingsSection>) -> impl IntoElement {
 ///
 /// Future feature beads replace the placeholder card body per section without
 /// modifying window management or sidebar navigation.
-fn section_pane(section: SettingsSection) -> impl IntoElement {
+fn section_pane(section: SettingsSection, font_size: Signal<f32>) -> impl IntoElement {
     view()
         .flex_col()
         .gap(px(20.0))
@@ -331,20 +351,20 @@ fn section_pane(section: SettingsSection) -> impl IntoElement {
                 .border_b_color(move || theme().border)
                 .child(
                     text(section.title())
-                        .text_size(px(20.0))
+                        .text_size(move || px(type_scale(font_size).title()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
                 .child(
                     text(section.summary())
-                        .text_size(px(13.0))
+                        .text_size(move || px(type_scale(font_size).body()))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(section_placeholder_card(section))
+        .child(section_placeholder_card(section, font_size))
 }
 
-fn section_placeholder_card(section: SettingsSection) -> impl IntoElement {
+fn section_placeholder_card(section: SettingsSection, font_size: Signal<f32>) -> impl IntoElement {
     view()
         .flex_col()
         .gap(px(6.0))
@@ -355,13 +375,13 @@ fn section_placeholder_card(section: SettingsSection) -> impl IntoElement {
         .bg(move || theme().card)
         .child(
             text(section.placeholder_heading())
-                .text_size(px(13.0))
+                .text_size(move || px(type_scale(font_size).body()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().card_foreground),
         )
         .child(
             text(section.placeholder_body())
-                .text_size(px(12.0))
+                .text_size(move || px(type_scale(font_size).secondary()))
                 .text_color(move || theme().muted_foreground),
         )
 }

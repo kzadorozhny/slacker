@@ -7,7 +7,9 @@ use slacker_test::{
     assert_labeled_controls, assert_text_contrast, assert_theme_differs, measure_work,
     set_color_scheme, start_core_text, viewport,
 };
-use slacker_ui::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView};
+use slacker_ui::{
+    DEFAULT_UI_FONT_SIZE, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView, UiTypeScale,
+};
 
 fn app_viewport() -> nsh_core::geometry::Size<nsh_core::geometry::Points> {
     viewport(
@@ -33,6 +35,35 @@ fn root_renders_title_and_status() {
     assert!(
         texts.iter().any(|line| line.contains("⌃⌥G")),
         "expected hotkey hint in rendered texts: {texts:?}"
+    );
+
+    let scale = UiTypeScale::default();
+    let title_pt = app
+        .screen()
+        .span_style("text:Slacker")
+        .expect("read title span style")
+        .font_size
+        .0;
+    let hint_pt = app
+        .screen()
+        .span_style("text:⌃⌥G")
+        .expect("read hint span style")
+        .font_size
+        .0;
+    assert!(
+        (scale.base() - DEFAULT_UI_FONT_SIZE).abs() < f32::EPSILON,
+        "expected default UI font size {DEFAULT_UI_FONT_SIZE}pt, got {}pt",
+        scale.base()
+    );
+    assert!(
+        (title_pt - scale.title()).abs() <= slacker_test::LAYOUT_TOLERANCE,
+        "expected EditorView title at {}pt, got {title_pt}pt",
+        scale.title()
+    );
+    assert!(
+        (hint_pt - scale.body()).abs() <= slacker_test::LAYOUT_TOLERANCE,
+        "expected EditorView hint at {}pt, got {hint_pt}pt",
+        scale.body()
     );
 }
 

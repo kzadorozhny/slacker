@@ -8,13 +8,15 @@ mod fix_panel;
 mod menu;
 mod overlay;
 mod settings;
+mod typography;
 
-pub use editor::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView};
+pub use editor::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView, render_editor};
 pub use fix_panel::{
     FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
     FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_PANEL_HEIGHT,
     MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionContent, estimate_panel_height,
     estimate_payload_height, fix_panel_capabilities, render_fix_panel,
+    render_fix_panel_with_font_size,
 };
 pub use menu::{
     AppEnabled, AppInfo, AppMenuEntry, AppRunning, AppState, DEFAULT_ACCESSIBILITY_DESC,
@@ -30,5 +32,8 @@ pub use overlay::{
 pub use settings::{
     SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
     SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
-    SettingsView, render_settings, settings_capabilities,
+    SettingsView, render_settings, render_settings_with_font_size, settings_capabilities,
+};
+pub use typography::{
+    DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, UI_FONT_SIZE_STEP, UiTypeScale,
 };

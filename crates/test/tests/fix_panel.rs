@@ -16,10 +16,10 @@ use slacker_test::{
     start_core_text, trace_batches, viewport,
 };
 use slacker_ui::{
-    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_PANEL_HEIGHT,
-    MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionContent, estimate_panel_height,
-    estimate_payload_height, fix_panel_capabilities,
+    DEFAULT_UI_FONT_SIZE, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
+    FIX_PANEL_POST_DISMISS, FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView,
+    MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionContent, UiTypeScale,
+    estimate_panel_height, estimate_payload_height, fix_panel_capabilities,
 };
 
 #[expect(
@@ -144,6 +144,71 @@ fn headless_renders_fallback_cases_and_posts_actions() {
     };
     show_payload(&mut app, &stale_payload);
     assert!(app.shows("Outdated"), "expected Outdated badge");
+}
+
+#[test]
+fn fix_panel_uses_default_16pt_ui_type_scale() {
+    let channel = HostChannel::new();
+    let payload = FixPanelContent {
+        reason: FallbackReason::LargeRewrite {
+            distance_percent: Some(42),
+        },
+        suggested_text: String::from("Fixed draft text ready to copy."),
+        detail: Some(String::from("Edit distance exceeded guardrail.")),
+    };
+    channel
+        .send(FIX_PANEL_EVENT_SHOW, payload.to_json())
+        .expect("send initial show event");
+
+    let mut app = start_core_text(
+        fix_panel_root(),
+        panel_viewport(estimate_panel_height(
+            &payload.suggested_text,
+            payload.detail.as_deref(),
+        )),
+        ColorScheme::Light,
+        channel,
+    );
+    app.wait_for("Large rewrite")
+        .expect("expected Large rewrite heading");
+
+    let scale = UiTypeScale::new(DEFAULT_UI_FONT_SIZE);
+    let checks = [
+        ("text:Large rewrite", scale.heading(), "title"),
+        (
+            "id:fix-panel-header >> text:/^Review$/",
+            scale.meta(),
+            "badge",
+        ),
+        (
+            "text:Edit distance exceeded guardrail.",
+            scale.meta(),
+            "detail",
+        ),
+        (
+            "id:fix-panel-body >> text:Fixed draft text ready to copy.",
+            scale.body(),
+            "suggested text",
+        ),
+        ("id:fix-panel-copy >> text:Copy", scale.secondary(), "Copy"),
+        (
+            "id:fix-panel-dismiss >> text:Dismiss",
+            scale.secondary(),
+            "Dismiss",
+        ),
+    ];
+    for (selector, expected, label) in checks {
+        let actual = app
+            .screen()
+            .span_style(selector)
+            .unwrap_or_else(|err| panic!("failed to read span_style({selector:?}): {err}"))
+            .font_size
+            .0;
+        assert!(
+            (actual - expected).abs() <= LAYOUT_TOLERANCE,
+            "FixPanelView default {label}: expected {expected}pt, got {actual}pt"
+        );
+    }
 }
 
 #[test]
