@@ -1,6 +1,6 @@
 # <View Name> (`crates/ui/src/<view_snake>.rs`)
 
-<!-- Add `- **Status:** final` once verified and approved to mark this spec read-only. -->
+<!-- - **Status:** final -- uncomment once verified and approved to mark this spec read-only. -->
 
 - **Beads:** `slacker-xxx`
 - **Fixtures:** `crates/test/src/fixtures.rs` (`<view-kebab>-*`)
