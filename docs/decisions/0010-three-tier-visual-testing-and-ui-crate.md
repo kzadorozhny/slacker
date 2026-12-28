@@ -1,7 +1,7 @@
 # 0010: Verify UI with a three-tier visual testing strategy and dedicated UI/testing crates
 
 - **Date:** 2026-12-26
-- **Amended by:** [0011](0011-workspace-crate-naming.md): crate folder/package naming (`crates/ui`, `crates/test`, `crates/app`, `crates/build`)
+- **Amended by:** [0011](0011-workspace-crate-naming.md): crate folder/package naming (`crates/ui`, `crates/test`, `crates/app`, `crates/build`); [0013](0013-storybook-and-tier3-app-test-hook.md): adds interactive Storybook, splits Rust/TypeScript test layout, renames Tier 3 to app-test with opt-in file-IPC hook
 - **Depends on:** [0004](0004-rust-and-nsh-for-further-ui.md), [0005](0005-mise-and-cargo-build-tooling.md)
 - **Related:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [design.md](../design.md)
 

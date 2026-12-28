@@ -2,6 +2,7 @@
 
 - **Date:** 2026-12-26
 - **Amends:** [0005](0005-mise-and-cargo-build-tooling.md): crate folder/package naming and explicit workspace members; [0010](0010-three-tier-visual-testing-and-ui-crate.md): crate folder/package naming (`crates/ui`, `crates/test`, `crates/app`, `crates/build`)
+- **Required by:** [0013](0013-storybook-and-tier3-app-test-hook.md)
 - **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [design.md](../design.md)
 
 ## Context

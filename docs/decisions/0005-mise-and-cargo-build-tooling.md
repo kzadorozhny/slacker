@@ -3,7 +3,7 @@
 - **Date:** 2026-12-25
 - **Amended by:** [0011](0011-workspace-crate-naming.md): crate folder/package naming and explicit workspace members
 - **Required by:** [0010](0010-three-tier-visual-testing-and-ui-crate.md)
-- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [design.md](../design.md)
+- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [0013](0013-storybook-and-tier3-app-test-hook.md), [design.md](../design.md)
 
 ## Context
 
