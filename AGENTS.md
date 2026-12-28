@@ -25,6 +25,10 @@ This is application code: prefer concrete types, `anyhow`-style errors and no sp
 
 When the current structure makes a change awkward, propose a preparatory refactor and wait for approval. It lands as its own `refactor:` commit. File a declined or out-of-scope refactor in Beads.
 
+### File naming
+
+Do not use `kebab-case` for filenames except Markdown (`.md`) files. Use `snake_case` for all non-Markdown source, test, and script files (e.g., `crates/ui/src/fix_panel.rs`, `crates/app/src/windows/fix_panel.rs`, `crates/test/tests/fix_panel.rs`, `crates/test/visual/fix_panel.test.ts`). Markdown files (e.g., `docs/specs/ui/<view-kebab>.md`, `docs/decisions/NNNN-slug.md`) may use `kebab-case`.
+
 ### Workspace layout
 
 Follow the workspace crate naming convention:
