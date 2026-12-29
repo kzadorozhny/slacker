@@ -1,6 +1,6 @@
 # Fix Panel (`crates/ui/src/fix_panel.rs`)
 
-- **Beads:** `slacker-540`, `slacker-1eo`, `slacker-4pn`, `slacker-sif`, `slacker-edg`, `slacker-ecc`
+- **Beads:** `slacker-540`, `slacker-1eo`, `slacker-4pn`, `slacker-sif`, `slacker-edg`, `slacker-ecc`, `slacker-che`
 - **Fixtures:** `crates/test/src/fixtures.rs` (`fix-panel-*`)
 - **Tier 1 Suite:** `crates/test/tests/fix_panel.rs`
 - **Tier 2 Suite:** `crates/test/visual/fix_panel.test.ts`
@@ -26,6 +26,8 @@
 - As a user, I should see a panel that matches the active text editor's theme.
 - As a user, I should never have to scroll over long rewritten drafts inside the panel; previews stay capped at 4 lines so controls remain pinned and clickable.
 - As a user, I can see why a direct edit was blocked or flagged (mention guard, embedded object, structure guard, marker/focus failure, large rewrite, or stale draft) with hover/click-to-apply disabled on the preview text and an explicit Copy button instead.
+- As a user in hotkey-activated mode, I can close the panel with Esc, choose among dictionary or rewrite variants with Up/Down arrows, step between underlined issues with Left/Right arrows, accept the suggestion and move to the next underline with Enter, or soft-ignore it and move to the next underline with Del.
+- As a user pressing the global hotkey when text is selected or no active suggestions remain, the panel opens with an inline AI rewrite of the selection, the entire editor field, or (when the text exceeds the length limit) the last paragraph up to that limit from my current cursor position.
 
 ## Open Questions
 
@@ -84,10 +86,12 @@
 - When the user clicks `id:fix-panel-copy` (`role:button[Copy suggested fix]`, Fallback mode only), the view posts `host_post(FIX_PANEL_POST_COPY, { "text": content.suggested_text })` (`"fix_panel.copy"`), sending the full `suggested_text` even when the preview snippet is truncated. Hovering or clicking the preview text in Fallback mode has no hover state and posts nothing.
 - When the user clicks `id:fix-panel-dismiss` (`×`, `role:button[Close]`), the view posts `host_post(FIX_PANEL_POST_DISMISS, suggestion.to_json() | null)` (`"fix_panel.dismiss"`), closing the panel without recording a soft-ignore signal.
 - When the user hovers any icon-only button (`id:fix-panel-ignore`, `id:fix-panel-dismiss`, `id:fix-panel-prev-variant`, `id:fix-panel-next-variant`), its popup hint (`"Ignore"`, `"Close"`, `"Previous variant"`, `"Next variant"`) appears in a click-through floating overlay outside the panel bounds without stealing focus from the target editor.
+- In hotkey-activated mode, `Up`/`Down` select the active dictionary choice or AI rewrite variant; `Enter` posts `fix_panel.apply` and advances to the next active underline (closing when none remain); `Del` posts `fix_panel.ignore` and advances to the next active underline (closing when none remain); `Left`/`Right` step to the previous/next underline; and `Esc` posts `fix_panel.dismiss` to close without ignoring.
 - When the host sends `on_host_event(FIX_PANEL_EVENT_SHOW, payload)` (`"fix_panel.show"`), the view decodes via `FixPanelPayload::from_json_with_placement` (defaulting omitted `"placement"` to `PanelPlacement::Above`), resets the active variant index to `0` (or the payload's clamped initial index), updates the band orientation, and transitions mode/content cleanly.
-- **Host window (`crates/app/src/windows/fix_panel.rs`):** Borderless non-activating `NSPanel` that never steals editor focus, anchors to the highlighted/underlined text span rect (not the enclosing edit control; falls back to the edit control's visible frame only when no span rect exists, including preferring the span rect on apply-time fallbacks), sizes dynamically via `estimate_payload_size`, forwards computed `Placement::Below | Above` into `fix_panel.show` via `to_json_with_placement`, applies any detected active-editor Light/Dark appearance override to this panel window only, always closes on `Escape` or `[×]`, and supports two configurable trigger/dismissal modes:
+- **Host window (`crates/app/src/windows/fix_panel.rs`):** Borderless non-activating `NSPanel` that never steals editor focus, anchors to the highlighted/underlined text span rect (not the enclosing edit control; falls back to the edit control's visible frame only when no span rect exists, including preferring the span rect on apply-time fallbacks), sizes dynamically via `estimate_payload_size`, forwards computed `Placement::Below | Above` into `fix_panel.show` via `to_json_with_placement`, applies any detected active-editor Light/Dark appearance override to this panel window only, always closes on `Escape` or `[×]`, and supports three trigger/dismissal modes:
   1. **Show on mouse over:** Moving the pointer away from both the editor highlight and the panel dismisses the panel automatically.
   2. **Show on right click (does not move editor cursor):** Right-clicking an underline opens the panel without moving the editor caret; the panel stays open on pointer exit and dismisses on outside click, `Escape`, `[×]`, or applying/copying.
+  3. **Hotkey-activated keyboard mode:** Pressing the Slacker global hotkey inside an opted-in active text field opens the panel on the first underline (or opens an inline AI rewrite of the selection, entire field, or cursor-bounded last paragraph up to the length limit when text is selected or no active suggestions remain), intercepting `Esc`, `Up`/`Down`, `Left`/`Right`, `Enter`, and `Del` without leaking them to the editor or moving the caret.
 - **Capabilities:** `fix_panel_capabilities()` grants `fix_panel.apply`, `fix_panel.copy`, `fix_panel.dismiss`, and `fix_panel.ignore` (mirrored in `crates/test/src/harness.rs` `harness_capabilities()` and `crates/test/nsh.json`).
 
 ## State Matrix
@@ -132,6 +136,7 @@ Every row has a matching kebab-case fixture in `crates/test/src/fixtures.rs` and
   - [x] All `fix-panel-*` fixtures visually reviewed across `Light` / `Dark` and `UiTypeScale` (`+/-`, `12pt`–`24pt`).
 - **Tier 3 (`mise run app-test` — milestone only):**
   - [ ] Verified inside `dist/Slacker.app` for `NonActivatingPanel` focus preservation (including while hovering icon-button popup hints without clipping inside panel bounds), dynamic content-fitted sizing, `Below`/`Above` band inversion, panel-only active-editor Light/Dark theme override, mouse-wheel active-choice cycling with wrap-around (dictionary choices only), Escape/`[×]` dismissal, mouse-over trigger (pointer exit dismiss), right-click trigger (does not move editor cursor), and click-through overlay positioning.
+  - [ ] Hotkey-activated keyboard mode (`Esc`, `Up`/`Down`, `Left`/`Right`, `Enter`, `Del`) and selection / full-field / cursor-bounded last-paragraph AI rewrite activation verified in unit tests and inside `dist/Slacker.app`.
 
 ## Related
 
@@ -140,3 +145,5 @@ Every row has a matching kebab-case fixture in `crates/test/src/fixtures.rs` and
 - [0009: Open the editor window via global hotkey and use live active-editor integration](../../decisions/0009-editor-hotkey-and-live-active-editor.md)
 - [0013: Add interactive Storybook, split crates/test layout, and gate Tier 3 app-test on an opt-in hook](../../decisions/0013-storybook-and-tier3-app-test-hook.md)
 - [0014: Track per-view UI contracts in two-part specs with read-only final status](../../decisions/0014-ui-spec-contract-and-workflow.md)
+- [0015: Use the global hotkey for keyboard-driven active-editor corrections and inline AI rewrites](../../decisions/0015-hotkey-keyboard-correction-workflow.md)
+- [active-editor-overlay.md](active-editor-overlay.md)

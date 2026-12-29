@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-19
 - **Amended by:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md): rich-draft editing and fallback presentation
-- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md), [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md), [2026-11-21-rich-text-spike.md](../history/2026-11-21-rich-text-spike.md)
+- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md), [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md), [2026-11-21-rich-text-spike.md](../history/2026-11-21-rich-text-spike.md)
 
 ## Context
 

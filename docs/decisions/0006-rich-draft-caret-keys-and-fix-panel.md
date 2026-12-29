@@ -4,7 +4,7 @@
 - **Amends:** [0001](0001-plain-draft-write-only.md): rich-draft editing and fallback presentation
 - **Amended by:** [0009](0009-editor-hotkey-and-live-active-editor.md): expands overlay surface from fallback-only review to live underlines and per-issue suggestion popups
 - **Depends on:** [0004](0004-rust-and-nsh-for-further-ui.md)
-- **Related:** [0007](0007-tokio-async-gateway.md), [0008](0008-model-backend-abstraction.md), [0010](0010-three-tier-visual-testing-and-ui-crate.md), [0014](0014-ui-spec-contract-and-workflow.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md), [fix-panel.md](../specs/ui/fix-panel.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md)
+- **Related:** [0007](0007-tokio-async-gateway.md), [0008](0008-model-backend-abstraction.md), [0010](0010-three-tier-visual-testing-and-ui-crate.md), [0014](0014-ui-spec-contract-and-workflow.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md), [fix-panel.md](../specs/ui/fix-panel.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md)
 
 ## Context
 
