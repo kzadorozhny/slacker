@@ -3,7 +3,7 @@
 - **Beads:** `slacker-540`, `slacker-1eo`, `slacker-4pn`, `slacker-sif`, `slacker-edg`, `slacker-ecc`
 - **Fixtures:** `crates/test/src/fixtures.rs` (`fix-panel-*`)
 - **Tier 1 Suite:** `crates/test/tests/fix_panel.rs`
-- **Tier 2 Suite:** `crates/test/visual/fix-panel.test.ts`
+- **Tier 2 Suite:** `crates/test/visual/fix_panel.test.ts`
 - **Status:**
   - [x] `[OPEN]`
 

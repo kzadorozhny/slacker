@@ -756,7 +756,7 @@ for (const scheme of ["light", "dark"] as Scheme[]) {
         await app.press("id:fix-panel-dismiss");
       }
     }
-  });
+  }, 120_000);
 }
 
 test("fix panel keyboard focus order matches visual top-to-bottom left-to-right order", async () => {

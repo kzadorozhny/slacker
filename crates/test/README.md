@@ -10,7 +10,7 @@ Shared UI testing harness, headless CoreText lint helpers, fixture catalog, and 
 - `src/fixtures.rs` — shared visual-state fixture catalog reused by Storybook and Tier 1 suites.
 - `src/storybook/` — interactive Storybook walkthrough shell (`mod.rs`), menu bar preview (`menu_bar.rs`), and active-editor overlay preview (`overlay.rs`).
 - `tests/` — Tier 1 Rust integration tests grouped by view (`editor.rs`, `fix_panel.rs`, `settings.rs`, `storybook.rs`).
-- `visual/` — Tier 2 NSH TypeScript specs (`fix-panel.test.ts`, `settings.test.ts`) plus shared `layout.ts` and `accessibility.ts` assertions.
+- `visual/` — Tier 2 NSH TypeScript specs (`fix_panel.test.ts`, `settings.test.ts`) plus shared `layout.ts` and `accessibility.ts` assertions.
 
 ## Running
 
