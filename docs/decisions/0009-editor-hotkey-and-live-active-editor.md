@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-26
 - **Amends:** [0002](0002-carbon-hotkey.md): global hotkey opens the editor window instead of triggering an in-place check; [0004](0004-rust-and-nsh-for-further-ui.md): commits to the editor window and live active-editor overlays; [0006](0006-rich-draft-caret-keys-and-fix-panel.md): expands overlay surface from fallback-only review to live underlines and per-issue suggestion popups
-- **Related:** [0001](0001-plain-draft-write-only.md), [0008](0008-model-backend-abstraction.md), [0010](0010-three-tier-visual-testing-and-ui-crate.md), [0012](0012-three-state-ai-backend-selection.md), [0014](0014-ui-spec-contract-and-workflow.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md), [fix-panel.md](../specs/ui/fix-panel.md)
+- **Related:** [0001](0001-plain-draft-write-only.md), [0008](0008-model-backend-abstraction.md), [0010](0010-three-tier-visual-testing-and-ui-crate.md), [0012](0012-three-state-ai-backend-selection.md), [0014](0014-ui-spec-contract-and-workflow.md), [design.md](../design.md), [slack-composer.md](../findings/slack-composer.md), [fix-panel.md](../specs/ui/fix-panel.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md)
 
 ## Context
 

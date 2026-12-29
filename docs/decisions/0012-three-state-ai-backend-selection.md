@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-27
 - **Amends:** [0008](0008-model-backend-abstraction.md): 3-state backend selection defaulting to None (AI disabled) and claude module naming
-- **Related:** [0003](0003-nsurlsession-gateway.md), [0007](0007-tokio-async-gateway.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [design.md](../design.md)
+- **Related:** [0003](0003-nsurlsession-gateway.md), [0007](0007-tokio-async-gateway.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [design.md](../design.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md)
 
 ## Context
 

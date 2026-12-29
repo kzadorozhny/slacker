@@ -21,7 +21,7 @@ UI surfaces stay decoupled from Accessibility and model-backend internals, inter
 
 - **Menu bar:** Background menu bar presence showing current state and last failure reason, per-app opt-in toggles, live Accessibility trust status, and access to the editor window, settings, and quit.
 - **Editor window:** Standalone writing and review window opened via the global hotkey or menu bar ([0009](decisions/0009-editor-hotkey-and-live-active-editor.md)).
-- **Active-editor overlays:** Transparent click-through underlines over issues in opted-in external fields, paired with non-activating suggestion popups ([fix-panel.md](specs/ui/fix-panel.md)) to apply, copy, or dismiss fixes — explicitly no floating field button or badge ([0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md)).
+- **Active-editor overlays:** Transparent click-through underlines ([active-editor-overlay.md](specs/ui/active-editor-overlay.md)) over issues in opted-in external fields, paired with non-activating suggestion popups ([fix-panel.md](specs/ui/fix-panel.md)) to apply, copy, or dismiss fixes — explicitly no floating field button or badge ([0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md)).
 - **Settings window:** Single-instance preferences window for general behavior, model backend selection, and per-app opt-in / permission status ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
 
 ### Active-Editor Flow
@@ -72,5 +72,6 @@ Pure UI components are isolated from macOS host, Accessibility, and model-backen
 - [0012: Default to 3-state AI backend selection and standardize on claude terminology](decisions/0012-three-state-ai-backend-selection.md)
 - [0013: Add interactive Storybook, split crates/test layout, and gate Tier 3 app-test on an opt-in hook](decisions/0013-storybook-and-tier3-app-test-hook.md)
 - [0014: Track per-view UI contracts in two-part specs with read-only final status](decisions/0014-ui-spec-contract-and-workflow.md)
+- [active-editor-overlay.md](specs/ui/active-editor-overlay.md)
 - [fix-panel.md](specs/ui/fix-panel.md)
 - [slack-composer.md](findings/slack-composer.md)

@@ -66,3 +66,4 @@ Measured across two spikes in `examples/ax_spike.rs` (commits `702a0f1`, `505399
 - [0009: Open the editor window via global hotkey and use live active-editor integration](../decisions/0009-editor-hotkey-and-live-active-editor.md)
 - [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md)
 - [2026-11-21-rich-text-spike.md](../history/2026-11-21-rich-text-spike.md)
+- [active-editor-overlay.md](../specs/ui/active-editor-overlay.md)
