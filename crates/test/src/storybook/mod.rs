@@ -4,19 +4,23 @@
 //! the real `slacker_ui` components, a Light/Dark theme toggle, keyboard prev/next
 //! stepping, and an inline host-action event log.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use nsh_base::{button, theme};
 use nsh_core::{
     element::Signal,
+    geometry::{Bounds, Point, Points},
     platform::Appearance,
     prelude::{
-        AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
-        Length, ParentElement, SharedString, Styled, component, computed, dark, dynamic, on_key,
-        px, scroll, set_color_scheme, signal, text, view, when,
+        AccessibilityRole, Accessible, ComponentBuilder, Element, ElementRef, FontWeight,
+        Interactive, IntoElement, Length, ParentElement, ScrollEvent, SharedString, Spawned,
+        Stored, Styled, announce_for_accessibility, component, computed, dark, dynamic, effect,
+        element_ref, on_key, px, scroll, set_clipboard_text, set_color_scheme, set_timeout, signal,
+        stored, text, view, watch_scroll, when,
     },
 };
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use slacker_ui::{
     DEFAULT_UI_FONT_SIZE, FixPanelPayload, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, PanelPlacement,
     SETTINGS_POST_SECTION_CHANGED, SettingsSection, UI_FONT_SIZE_STEP,
@@ -36,6 +40,16 @@ const SIDEBAR_WIDTH: f32 = 256.0;
 const EVENT_LOG_HEIGHT: f32 = 140.0;
 /// Maximum number of host-action entries retained in the inline event log.
 pub const MAX_EVENT_LOG: usize = 50;
+/// Host action name logged when copying the active fixture's stable ID in Storybook.
+pub const STORYBOOK_POST_COPY_ID: &str = "storybook.copy_id";
+/// Padding inside the sidebar scroll container in points.
+const SIDEBAR_SCROLL_PAD: f32 = 10.0;
+/// Minimum layout delta in points before recording a geometry change.
+const LAYOUT_CHANGE_EPSILON: f32 = 0.01;
+/// Tolerance in points when deciding whether a sidebar row is already in view.
+const SCROLL_INTO_VIEW_EPSILON: f32 = 0.5;
+/// Duration for which the toolbar Copy ID control shows "Copied" confirmation.
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 const DEFAULT_FONT_SIZE_PT: u8 = 16;
 const MIN_FONT_SIZE_PT: u8 = 12;
@@ -104,6 +118,7 @@ pub struct StorybookState {
     appearance: Appearance,
     font_size_pt: u8,
     collapsed_surfaces: HashSet<FixtureSurface>,
+    copied_fixture_id: Option<&'static str>,
     next_event_seq: u64,
     events: Vec<HostEventEntry>,
 }
@@ -134,6 +149,7 @@ impl StorybookState {
             appearance,
             font_size_pt: DEFAULT_FONT_SIZE_PT,
             collapsed_surfaces: HashSet::new(),
+            copied_fixture_id: None,
             next_event_seq: 1,
             events: Vec::new(),
         }
@@ -221,6 +237,29 @@ impl StorybookState {
         &self.events
     }
 
+    /// Returns the fixture ID currently showing "Copied" feedback, if any.
+    pub const fn copied_fixture_id(&self) -> Option<&'static str> {
+        self.copied_fixture_id
+    }
+
+    /// Returns `true` when the active fixture's ID is currently showing "Copied" feedback.
+    pub fn is_selected_id_copied(&self) -> bool {
+        self.copied_fixture_id == Some(self.selected().id)
+    }
+
+    /// Marks the active fixture's ID as copied, logs [`STORYBOOK_POST_COPY_ID`], and returns the ID.
+    pub fn mark_selected_id_copied(&mut self) -> &'static str {
+        let id = self.selected().id;
+        self.copied_fixture_id = Some(id);
+        self.record_event(STORYBOOK_POST_COPY_ID, &json!({ "id": id }));
+        id
+    }
+
+    /// Clears any active "Copied" confirmation feedback.
+    pub const fn clear_copied_feedback(&mut self) {
+        self.copied_fixture_id = None;
+    }
+
     /// Selects the fixture at `index` if in bounds, expanding its surface section if collapsed.
     ///
     /// Returns `true` when the selection or collapsed state changed.
@@ -233,6 +272,7 @@ impl StorybookState {
             expanded
         } else {
             self.selected_index = index;
+            self.copied_fixture_id = None;
             true
         }
     }
@@ -251,7 +291,11 @@ impl StorybookState {
     /// and expands its surface section if collapsed.
     pub fn step_prev(&mut self) -> usize {
         let len = self.fixtures.len();
-        self.selected_index = (self.selected_index + len - 1) % len;
+        let next = (self.selected_index + len - 1) % len;
+        if self.selected_index != next {
+            self.copied_fixture_id = None;
+        }
+        self.selected_index = next;
         self.expand_surface(self.fixtures[self.selected_index].group);
         self.selected_index
     }
@@ -259,7 +303,11 @@ impl StorybookState {
     /// Steps forward to the next fixture, wrapping from the last to the first,
     /// and expands its surface section if collapsed.
     pub fn step_next(&mut self) -> usize {
-        self.selected_index = (self.selected_index + 1) % self.fixtures.len();
+        let next = (self.selected_index + 1) % self.fixtures.len();
+        if self.selected_index != next {
+            self.copied_fixture_id = None;
+        }
+        self.selected_index = next;
         self.expand_surface(self.fixtures[self.selected_index].group);
         self.selected_index
     }
@@ -294,6 +342,255 @@ impl StorybookState {
 /// Formats a host-action JSON payload as a compact single-line string.
 pub fn format_event_payload(payload: &JsonValue) -> String {
     serde_json::to_string(payload).unwrap_or_else(|_| String::from("<unserializable>"))
+}
+
+fn compute_scroll_into_view_offset(
+    row_top: f32,
+    row_height: f32,
+    scroll_offset: f32,
+    viewport_height: f32,
+    content_height: f32,
+    padding: f32,
+) -> Option<f32> {
+    if !row_top.is_finite()
+        || !row_height.is_finite()
+        || !scroll_offset.is_finite()
+        || !viewport_height.is_finite()
+        || !content_height.is_finite()
+        || !padding.is_finite()
+        || row_height <= 0.0
+        || viewport_height <= 0.0
+    {
+        return None;
+    }
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    let current = scroll_offset.clamp(0.0, max_scroll);
+    let row_bottom = row_top + row_height;
+    if row_height >= viewport_height {
+        let covers_viewport = row_top <= current + SCROLL_INTO_VIEW_EPSILON
+            && row_bottom >= current + viewport_height - SCROLL_INTO_VIEW_EPSILON;
+        if covers_viewport {
+            return None;
+        }
+        let target = row_top.clamp(0.0, max_scroll);
+        return ((target - current).abs() > SCROLL_INTO_VIEW_EPSILON).then_some(target);
+    }
+    let already_visible = row_top >= current - SCROLL_INTO_VIEW_EPSILON
+        && row_bottom <= current + viewport_height + SCROLL_INTO_VIEW_EPSILON;
+    if already_visible {
+        return None;
+    }
+    let margin = padding.max(0.0).min((viewport_height - row_height) * 0.5);
+    let target = if row_top < current {
+        (row_top - margin).clamp(0.0, max_scroll)
+    } else {
+        (row_bottom + margin - viewport_height).clamp(0.0, max_scroll)
+    };
+    ((target - current).abs() > SCROLL_INTO_VIEW_EPSILON).then_some(target)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SidebarRevealPlan {
+    PendingLayout,
+    AlreadyVisible,
+    ScrollTo(f32),
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+struct SidebarScrollGeometry {
+    viewport_height: f32,
+    content_height: f32,
+    groups_col_y: Option<f32>,
+    groups_col_height: Option<f32>,
+    group_y: HashMap<FixtureSurface, f32>,
+    items_col_y: HashMap<FixtureSurface, f32>,
+    row_bounds: HashMap<usize, (f32, f32)>,
+}
+
+impl SidebarScrollGeometry {
+    fn clear_surface_items(&mut self, surface: FixtureSurface, indices: &[usize]) {
+        self.items_col_y.remove(&surface);
+        for index in indices {
+            self.row_bounds.remove(index);
+        }
+    }
+
+    fn effective_content_height(&self) -> f32 {
+        if let (Some(y), Some(height)) = (self.groups_col_y, self.groups_col_height)
+            && height > 0.0
+        {
+            y + height + SIDEBAR_SCROLL_PAD
+        } else {
+            self.content_height
+        }
+    }
+
+    fn row_vertical_span(&self, index: usize, surface: FixtureSurface) -> Option<(f32, f32)> {
+        let container_y = self.groups_col_y?;
+        let group_y = self.group_y.get(&surface).copied()?;
+        let items_y = self.items_col_y.get(&surface).copied()?;
+        let (row_y, row_height) = self.row_bounds.get(&index).copied()?;
+        Some((container_y + group_y + items_y + row_y, row_height))
+    }
+
+    fn reveal_plan(
+        &self,
+        index: usize,
+        surface: FixtureSurface,
+        current_scroll_y: f32,
+    ) -> SidebarRevealPlan {
+        if self.viewport_height <= 0.0 {
+            return SidebarRevealPlan::PendingLayout;
+        }
+        let Some((row_top, row_height)) = self.row_vertical_span(index, surface) else {
+            return SidebarRevealPlan::PendingLayout;
+        };
+        let content_height = self.effective_content_height();
+        if content_height + SCROLL_INTO_VIEW_EPSILON < row_top + row_height {
+            return SidebarRevealPlan::PendingLayout;
+        }
+        let Some(mut target) = compute_scroll_into_view_offset(
+            row_top,
+            row_height,
+            current_scroll_y,
+            self.viewport_height,
+            content_height,
+            SIDEBAR_SCROLL_PAD,
+        ) else {
+            return SidebarRevealPlan::AlreadyVisible;
+        };
+        if index == 0 && row_top + row_height <= self.viewport_height {
+            target = 0.0;
+        }
+        SidebarRevealPlan::ScrollTo(target)
+    }
+}
+
+fn scalar_changed(prev: Option<f32>, next: f32) -> bool {
+    next.is_finite() && prev.is_none_or(|value| (value - next).abs() > LAYOUT_CHANGE_EPSILON)
+}
+
+fn bounds_pair_changed(prev: Option<(f32, f32)>, next: (f32, f32)) -> bool {
+    next.0.is_finite()
+        && next.1.is_finite()
+        && prev.is_none_or(|(py, ph)| {
+            (py - next.0).abs() > LAYOUT_CHANGE_EPSILON
+                || (ph - next.1).abs() > LAYOUT_CHANGE_EPSILON
+        })
+}
+
+fn record_sidebar_scroll_event(
+    geometry: Signal<SidebarScrollGeometry>,
+    scroll_offset_y: Stored<f32>,
+    event: &ScrollEvent,
+) {
+    let next_offset = event.offset.y.0;
+    if next_offset.is_finite() {
+        scroll_offset_y.with(|y| *y = next_offset);
+    }
+    let next_viewport = event.size.height.0;
+    let next_content = event.content_size.height.0;
+    let (viewport_changed, content_changed) = geometry.with_untracked(|g| {
+        (
+            next_viewport > 0.0 && scalar_changed(Some(g.viewport_height), next_viewport),
+            next_content > 0.0 && scalar_changed(Some(g.content_height), next_content),
+        )
+    });
+    if viewport_changed || content_changed {
+        geometry.update(|g| {
+            if viewport_changed {
+                g.viewport_height = next_viewport;
+            }
+            if content_changed {
+                g.content_height = next_content;
+            }
+        });
+    }
+}
+
+fn record_groups_col_layout(geometry: Signal<SidebarScrollGeometry>, bounds: &Bounds<Points>) {
+    let next_y = bounds.origin.y.0;
+    let next_h = bounds.size.height.0;
+    let needs_update = geometry.with_untracked(|g| {
+        scalar_changed(g.groups_col_y, next_y) || scalar_changed(g.groups_col_height, next_h)
+    });
+    if needs_update {
+        geometry.update(|g| {
+            if next_y.is_finite() {
+                g.groups_col_y = Some(next_y);
+            }
+            if next_h.is_finite() {
+                g.groups_col_height = Some(next_h);
+            }
+        });
+    }
+}
+
+fn record_surface_y(
+    geometry: Signal<SidebarScrollGeometry>,
+    surface: FixtureSurface,
+    map: fn(&mut SidebarScrollGeometry) -> &mut HashMap<FixtureSurface, f32>,
+    read: fn(&SidebarScrollGeometry) -> &HashMap<FixtureSurface, f32>,
+    bounds: &Bounds<Points>,
+) {
+    let next_y = bounds.origin.y.0;
+    if geometry.with_untracked(|g| scalar_changed(read(g).get(&surface).copied(), next_y)) {
+        geometry.update(|g| {
+            map(g).insert(surface, next_y);
+        });
+    }
+}
+
+fn record_row_bounds(
+    geometry: Signal<SidebarScrollGeometry>,
+    index: usize,
+    bounds: &Bounds<Points>,
+) {
+    let next = (bounds.origin.y.0, bounds.size.height.0);
+    if geometry.with_untracked(|g| bounds_pair_changed(g.row_bounds.get(&index).copied(), next)) {
+        geometry.update(|g| {
+            g.row_bounds.insert(index, next);
+        });
+    }
+}
+
+fn setup_sidebar_scroll_reveal(
+    state: Signal<StorybookState>,
+    reveal_target: Signal<Option<usize>>,
+    scroll_ref: ElementRef,
+    geometry: Signal<SidebarScrollGeometry>,
+    scroll_offset_y: Stored<f32>,
+) {
+    watch_scroll(
+        move || scroll_ref.node(),
+        move |event: &ScrollEvent| {
+            record_sidebar_scroll_event(geometry, scroll_offset_y, event);
+        },
+    );
+    effect(move || {
+        let Some(target_index) = reveal_target.get() else {
+            return;
+        };
+        if scroll_ref.node().is_none() {
+            return;
+        }
+        let Some(surface) = state.with(|s| {
+            let fixture = s.fixtures().get(target_index)?;
+            (!s.is_surface_collapsed(fixture.group)).then_some(fixture.group)
+        }) else {
+            return;
+        };
+        let current_scroll_y = scroll_offset_y.with(|y| *y);
+        match geometry.with(|g| g.reveal_plan(target_index, surface, current_scroll_y)) {
+            SidebarRevealPlan::PendingLayout => {}
+            SidebarRevealPlan::AlreadyVisible => reveal_target.set(None),
+            SidebarRevealPlan::ScrollTo(next_y) => {
+                reveal_target.set(None);
+                scroll_offset_y.with(|y| *y = next_y);
+                scroll_ref.scroll_to(Point::new(Points(0.0), Points(next_y)), false);
+            }
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -412,6 +709,8 @@ pub fn StorybookView() -> impl IntoElement {
 
     let state = signal(StorybookState::new(fixtures, initial_appearance));
     let ui_font_size = signal(state.with_untracked(StorybookState::font_size));
+    let reveal_target: Signal<Option<usize>> = signal(None);
+    let copy_feedback_timer: Stored<Option<Spawned<()>>> = stored(None);
     let overlay_state = signal(initial_overlay);
     let fix_panel = FixPanelPreviewSignals {
         payload: signal(initial_fix_panel),
@@ -420,14 +719,27 @@ pub fn StorybookView() -> impl IntoElement {
     let settings_state = signal(initial_settings);
     let menu_bar_state = signal(initial_menu_bar);
 
+    let cancel_copy_feedback_timer = move || {
+        if let Some(task) = copy_feedback_timer.with(Option::take) {
+            task.cancel();
+        }
+    };
+
     let select_fixture = move |index: usize| {
         let mut selected = None;
+        let mut changed_index = false;
         state.update(|s| {
+            let prev_index = s.selected_index();
             if s.select_index(index) {
                 selected = Some(s.selected().clone());
+                changed_index = s.selected_index() != prev_index;
             }
         });
         if let Some(fixture) = selected {
+            if changed_index {
+                cancel_copy_feedback_timer();
+                reveal_target.set(Some(index));
+            }
             sync_preview_signals(
                 &fixture,
                 overlay_state,
@@ -440,10 +752,18 @@ pub fn StorybookView() -> impl IntoElement {
 
     let step_prev = move || {
         let mut selected = None;
+        let mut next_index = 0;
+        let mut changed_index = false;
         state.update(|s| {
-            s.step_prev();
+            let prev_index = s.selected_index();
+            next_index = s.step_prev();
+            changed_index = next_index != prev_index;
             selected = Some(s.selected().clone());
         });
+        if changed_index {
+            cancel_copy_feedback_timer();
+        }
+        reveal_target.set(Some(next_index));
         if let Some(fixture) = selected {
             sync_preview_signals(
                 &fixture,
@@ -457,10 +777,18 @@ pub fn StorybookView() -> impl IntoElement {
 
     let step_next = move || {
         let mut selected = None;
+        let mut next_index = 0;
+        let mut changed_index = false;
         state.update(|s| {
-            s.step_next();
+            let prev_index = s.selected_index();
+            next_index = s.step_next();
+            changed_index = next_index != prev_index;
             selected = Some(s.selected().clone());
         });
+        if changed_index {
+            cancel_copy_feedback_timer();
+        }
+        reveal_target.set(Some(next_index));
         if let Some(fixture) = selected {
             sync_preview_signals(
                 &fixture,
@@ -470,6 +798,21 @@ pub fn StorybookView() -> impl IntoElement {
                 menu_bar_state,
             );
         }
+    };
+
+    let copy_selected_id = move || {
+        let mut copied_id = "";
+        state.update(|s| {
+            copied_id = s.mark_selected_id_copied();
+        });
+        drop(set_clipboard_text(copied_id));
+        announce_for_accessibility(format!("Copied fixture ID {copied_id}"));
+        cancel_copy_feedback_timer();
+        let task = set_timeout(COPY_FEEDBACK_DURATION, move || {
+            copy_feedback_timer.with(|slot| *slot = None);
+            state.update(StorybookState::clear_copied_feedback);
+        });
+        copy_feedback_timer.with(|slot| *slot = Some(task));
     };
 
     let toggle_theme = move || {
@@ -508,6 +851,7 @@ pub fn StorybookView() -> impl IntoElement {
     for key in ["]", "alt+down", "down"] {
         on_key(key, move |_| step_next());
     }
+    on_key("mod+shift+c", move |_| copy_selected_id());
 
     view()
         .test_id("storybook-root")
@@ -517,7 +861,7 @@ pub fn StorybookView() -> impl IntoElement {
         .flex_row()
         .bg(move || theme().background)
         .overflow_hidden()
-        .child(storybook_sidebar(state, select_fixture))
+        .child(storybook_sidebar(state, select_fixture, reveal_target))
         .child(
             view()
                 .flex_1()
@@ -526,6 +870,7 @@ pub fn StorybookView() -> impl IntoElement {
                 .overflow_hidden()
                 .child(storybook_toolbar(
                     state,
+                    copy_selected_id,
                     step_prev,
                     step_next,
                     decrease_font_size,
@@ -548,39 +893,26 @@ pub fn StorybookView() -> impl IntoElement {
 fn storybook_sidebar(
     state: Signal<StorybookState>,
     select_fixture: impl Fn(usize) + Copy + 'static,
+    reveal_target: Signal<Option<usize>>,
 ) -> impl IntoElement {
     let fixtures = state.with_untracked(|s| s.fixtures().to_vec());
+    let scroll_ref = element_ref();
+    let geometry = signal(SidebarScrollGeometry::default());
+    let scroll_offset_y = stored(0.0_f32);
+    setup_sidebar_scroll_reveal(state, reveal_target, scroll_ref, geometry, scroll_offset_y);
 
-    let mut groups_col = view().flex_col().gap(px(16.0));
+    let mut groups_col = view()
+        .flex_col()
+        .gap(px(16.0))
+        .on_layout(move |bounds: &Bounds<Points>| record_groups_col_layout(geometry, bounds));
     for surface in FixtureSurface::ALL {
-        let group_fixtures: Vec<(usize, Fixture)> = fixtures
-            .iter()
-            .enumerate()
-            .filter(|(_, fixture)| fixture.group == surface)
-            .map(|(index, fixture)| (index, fixture.clone()))
-            .collect();
-
-        groups_col = groups_col.child(
-            view()
-                .flex_col()
-                .gap(px(4.0))
-                .child(sidebar_group_header(surface, state))
-                .child(when(
-                    move || !state.with(|s| s.is_surface_collapsed(surface)),
-                    move || {
-                        let mut items_col = view().flex_col().gap(px(2.0));
-                        for (index, fixture) in &group_fixtures {
-                            items_col = items_col.child(sidebar_fixture_row(
-                                *index,
-                                fixture,
-                                state,
-                                select_fixture,
-                            ));
-                        }
-                        items_col
-                    },
-                )),
-        );
+        groups_col = groups_col.child(sidebar_group_section(
+            surface,
+            &fixtures,
+            state,
+            geometry,
+            select_fixture,
+        ));
     }
 
     view()
@@ -612,12 +944,93 @@ fn storybook_sidebar(
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(scroll().flex_1().p(px(10.0)).child(groups_col))
+        .child(
+            scroll()
+                .test_id("storybook-sidebar-scroll")
+                .element_ref(&scroll_ref)
+                .flex_1()
+                .p(px(SIDEBAR_SCROLL_PAD))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let next_h = bounds.size.height.0;
+                    if next_h > 0.0
+                        && geometry
+                            .with_untracked(|g| scalar_changed(Some(g.viewport_height), next_h))
+                    {
+                        geometry.update(|g| g.viewport_height = next_h);
+                    }
+                })
+                .child(groups_col),
+        )
+}
+
+fn sidebar_group_section(
+    surface: FixtureSurface,
+    fixtures: &[Fixture],
+    state: Signal<StorybookState>,
+    geometry: Signal<SidebarScrollGeometry>,
+    select_fixture: impl Fn(usize) + Copy + 'static,
+) -> impl IntoElement {
+    let group_fixtures: Vec<(usize, Fixture)> = fixtures
+        .iter()
+        .enumerate()
+        .filter(|(_, fixture)| fixture.group == surface)
+        .map(|(index, fixture)| (index, fixture.clone()))
+        .collect();
+    let surface_indices: Vec<usize> = group_fixtures.iter().map(|(index, _)| *index).collect();
+
+    view()
+        .flex_col()
+        .gap(px(4.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            record_surface_y(
+                geometry,
+                surface,
+                |g| &mut g.group_y,
+                |g| &g.group_y,
+                bounds,
+            );
+        })
+        .child(sidebar_group_header(
+            surface,
+            surface_indices,
+            state,
+            geometry,
+        ))
+        .child(when(
+            move || !state.with(|s| s.is_surface_collapsed(surface)),
+            move || {
+                let mut items_col =
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            record_surface_y(
+                                geometry,
+                                surface,
+                                |g| &mut g.items_col_y,
+                                |g| &g.items_col_y,
+                                bounds,
+                            );
+                        });
+                for (index, fixture) in &group_fixtures {
+                    items_col = items_col.child(sidebar_fixture_row(
+                        *index,
+                        fixture,
+                        state,
+                        geometry,
+                        select_fixture,
+                    ));
+                }
+                items_col
+            },
+        ))
 }
 
 fn sidebar_group_header(
     surface: FixtureSurface,
+    surface_indices: Vec<usize>,
     state: Signal<StorybookState>,
+    geometry: Signal<SidebarScrollGeometry>,
 ) -> impl IntoElement {
     let title = surface.title();
     let test_id = format!("storybook-group-{}", surface.id());
@@ -642,9 +1055,13 @@ fn sidebar_group_header(
             Some(SharedString::from(hint))
         })
         .on_press(move || {
+            let mut collapsed = false;
             state.update(|s| {
-                s.toggle_surface_collapsed(surface);
+                collapsed = s.toggle_surface_collapsed(surface);
             });
+            if collapsed {
+                geometry.update(|g| g.clear_surface_items(surface, &surface_indices));
+            }
         })
         .flex_row()
         .items_center()
@@ -680,6 +1097,7 @@ fn sidebar_fixture_row(
     index: usize,
     fixture: &Fixture,
     state: Signal<StorybookState>,
+    geometry: Signal<SidebarScrollGeometry>,
     select_fixture: impl Fn(usize) + Copy + 'static,
 ) -> impl IntoElement {
     let dims = format_dimensions(fixture);
@@ -691,6 +1109,7 @@ fn sidebar_fixture_row(
         .test_id(&row_test_id)
         .accessibility_label(format!("{}: {label}", fixture.group.title()))
         .accessibility_hint(fixture.subtitle)
+        .on_layout(move |bounds: &Bounds<Points>| record_row_bounds(geometry, index, bounds))
         .on_press(move || select_fixture(index))
         .flex_row()
         .items_center()
@@ -748,6 +1167,7 @@ fn sidebar_fixture_row(
 
 fn storybook_toolbar(
     state: Signal<StorybookState>,
+    copy_selected_id: impl Fn() + Copy + 'static,
     step_prev: impl Fn() + Copy + 'static,
     step_next: impl Fn() + Copy + 'static,
     decrease_font_size: impl Fn() + Copy + 'static,
@@ -789,7 +1209,8 @@ fn storybook_toolbar(
                         }))
                         .child(pill_badge(move || {
                             state.with(|s| format_dimensions(s.selected()))
-                        })),
+                        }))
+                        .child(copy_id_button(state, copy_selected_id)),
                 )
                 .child(
                     text(move || state.with(|s| s.selected().subtitle))
@@ -910,6 +1331,52 @@ fn theme_toggle_button(
                 )
             })
             .text_size(px(CHROME_SCALE.body()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().secondary_foreground),
+        )
+}
+
+fn copy_id_button(
+    state: Signal<StorybookState>,
+    on_press: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id("storybook-copy-id")
+        .accessibility_label(move || {
+            Some(SharedString::from(state.with(|s| {
+                let id = s.selected().id;
+                if s.is_selected_id_copied() {
+                    format!("Copied fixture ID {id}")
+                } else {
+                    format!("Copy fixture ID {id}")
+                }
+            })))
+        })
+        .accessibility_hint("Copy stable fixture ID to clipboard (⌘⇧C)")
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .bg(move || theme().secondary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .child(
+            text(move || {
+                state.with(|s| {
+                    let id = s.selected().id;
+                    if s.is_selected_id_copied() {
+                        format!("Copied: {id}")
+                    } else {
+                        format!("Copy ID: {id}")
+                    }
+                })
+            })
+            .text_size(px(CHROME_SCALE.meta()))
             .font_weight(FontWeight::MEDIUM)
             .text_color(move || theme().secondary_foreground),
         )
@@ -1132,7 +1599,9 @@ mod tests {
 
     use super::{
         ChromeTypeScale, DEFAULT_FONT_SIZE_PT, FONT_SIZE_STEP_PT, MAX_EVENT_LOG, MAX_FONT_SIZE_PT,
-        MIN_FONT_SIZE_PT, StorybookState, format_event_payload,
+        MIN_FONT_SIZE_PT, SIDEBAR_SCROLL_PAD, STORYBOOK_POST_COPY_ID, SidebarRevealPlan,
+        SidebarScrollGeometry, StorybookState, compute_scroll_into_view_offset,
+        format_event_payload,
     };
 
     fn assert_pt(actual: f32, expected: f32, label: &str) {
@@ -1352,5 +1821,241 @@ mod tests {
         assert_pt(max.body(), 21.0, "max body");
         assert_pt(max.secondary(), 18.0, "max secondary");
         assert_pt(max.meta(), 15.0, "max meta");
+    }
+
+    #[test]
+    fn scroll_into_view_offset_minimally_scrolls_and_skips_visible_rows() {
+        // Already visible rows at top, middle, bottom, and within epsilon do not scroll.
+        assert_eq!(
+            compute_scroll_into_view_offset(10.0, 40.0, 0.0, 200.0, 600.0, 10.0),
+            None,
+            "row near top should stay put"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(100.0, 40.0, 60.0, 200.0, 600.0, 10.0),
+            None,
+            "row in middle of viewport should stay put"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(220.0, 40.0, 60.0, 200.0, 600.0, 10.0),
+            None,
+            "row flush with bottom edge should stay put"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(59.6, 40.0, 60.0, 200.0, 600.0, 10.0),
+            None,
+            "row within epsilon of top edge should stay put"
+        );
+
+        // Above viewport and partially clipped top scroll minimally upward with padding.
+        assert_eq!(
+            compute_scroll_into_view_offset(30.0, 40.0, 100.0, 200.0, 600.0, 10.0),
+            Some(20.0),
+            "row above viewport should scroll up to reveal row plus padding"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(90.0, 40.0, 100.0, 200.0, 600.0, 10.0),
+            Some(80.0),
+            "partially clipped top row should scroll up minimally"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(4.0, 40.0, 100.0, 200.0, 600.0, 10.0),
+            Some(0.0),
+            "scroll offset above top should clamp to 0"
+        );
+
+        // Below viewport and partially clipped bottom scroll minimally downward with padding.
+        assert_eq!(
+            compute_scroll_into_view_offset(300.0, 40.0, 60.0, 200.0, 600.0, 10.0),
+            Some(150.0),
+            "row below viewport should scroll down to show bottom plus padding"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(240.0, 40.0, 60.0, 200.0, 600.0, 10.0),
+            Some(90.0),
+            "partially clipped bottom row should scroll down minimally"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(560.0, 40.0, 100.0, 200.0, 600.0, 10.0),
+            Some(400.0),
+            "scroll offset past end should clamp to max_scroll"
+        );
+
+        // Content shorter than viewport never scrolls.
+        assert_eq!(
+            compute_scroll_into_view_offset(80.0, 40.0, 0.0, 300.0, 180.0, 10.0),
+            None,
+            "short content should never scroll"
+        );
+
+        // Row taller than viewport avoids scrolling when it already spans the viewport.
+        assert_eq!(
+            compute_scroll_into_view_offset(50.0, 300.0, 80.0, 200.0, 600.0, 10.0),
+            None,
+            "tall row covering viewport should stay put"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(200.0, 300.0, 0.0, 200.0, 600.0, 10.0),
+            Some(200.0),
+            "tall row below viewport should align top edge"
+        );
+
+        // Invalid dimensions and non-finite inputs safely return None.
+        assert_eq!(
+            compute_scroll_into_view_offset(f32::NAN, 40.0, 0.0, 200.0, 600.0, 10.0),
+            None,
+            "NaN row_top should return None"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(10.0, 0.0, 0.0, 200.0, 600.0, 10.0),
+            None,
+            "zero row_height should return None"
+        );
+        assert_eq!(
+            compute_scroll_into_view_offset(10.0, 40.0, 0.0, 0.0, 600.0, 10.0),
+            None,
+            "zero viewport_height should return None"
+        );
+    }
+
+    #[test]
+    fn sidebar_scroll_geometry_plans_reveal_and_waits_for_collapsed_layout() {
+        let mut geometry = SidebarScrollGeometry::default();
+        assert_eq!(
+            geometry.reveal_plan(0, FixtureSurface::ActiveEditorOverlay, 0.0),
+            SidebarRevealPlan::PendingLayout,
+            "unmeasured geometry should remain pending"
+        );
+
+        geometry.viewport_height = 200.0;
+        geometry.groups_col_y = Some(SIDEBAR_SCROLL_PAD);
+        geometry.groups_col_height = Some(600.0);
+        geometry
+            .group_y
+            .insert(FixtureSurface::ActiveEditorOverlay, 0.0);
+        geometry
+            .items_col_y
+            .insert(FixtureSurface::ActiveEditorOverlay, 24.0);
+        geometry.row_bounds.insert(0, (0.0, 40.0));
+        geometry.group_y.insert(FixtureSurface::Settings, 480.0);
+        geometry.items_col_y.insert(FixtureSurface::Settings, 24.0);
+        geometry.row_bounds.insert(20, (40.0, 40.0));
+
+        assert_eq!(
+            geometry.reveal_plan(0, FixtureSurface::ActiveEditorOverlay, 0.0),
+            SidebarRevealPlan::AlreadyVisible,
+            "top row at scroll 0 should already be visible"
+        );
+        assert_eq!(
+            geometry.reveal_plan(0, FixtureSurface::ActiveEditorOverlay, 300.0),
+            SidebarRevealPlan::ScrollTo(0.0),
+            "wrapping back to fixture 0 should scroll all the way to 0 to reveal group header"
+        );
+        assert_eq!(
+            geometry.reveal_plan(20, FixtureSurface::Settings, 0.0),
+            SidebarRevealPlan::ScrollTo(404.0),
+            "off-screen bottom row should scroll minimally into view with padding"
+        );
+
+        // Collapsing a surface clears its items and rows so re-expansion waits for fresh layout.
+        geometry.clear_surface_items(FixtureSurface::Settings, &[20]);
+        assert_eq!(
+            geometry.reveal_plan(20, FixtureSurface::Settings, 0.0),
+            SidebarRevealPlan::PendingLayout,
+            "collapsed surface should wait for fresh layout after clearing"
+        );
+        geometry.items_col_y.insert(FixtureSurface::Settings, 24.0);
+        geometry.row_bounds.insert(20, (40.0, 40.0));
+        assert_eq!(
+            geometry.reveal_plan(20, FixtureSurface::Settings, 0.0),
+            SidebarRevealPlan::ScrollTo(404.0),
+            "fresh layout after expanding should compute the reveal offset"
+        );
+    }
+
+    #[test]
+    fn storybook_state_marks_logs_and_clears_copied_fixture_id() {
+        let mut state = StorybookState::new(all_fixtures(), Appearance::Light);
+        assert_eq!(
+            state.copied_fixture_id(),
+            None,
+            "copied_fixture_id should start as None"
+        );
+        assert!(
+            !state.is_selected_id_copied(),
+            "selected fixture should not start marked copied"
+        );
+
+        let copied = state.mark_selected_id_copied();
+        assert_eq!(
+            copied, "overlay-no-issues",
+            "should return active fixture ID"
+        );
+        assert_eq!(
+            state.copied_fixture_id(),
+            Some("overlay-no-issues"),
+            "should track copied fixture ID"
+        );
+        assert!(
+            state.is_selected_id_copied(),
+            "active fixture should report copied"
+        );
+        assert_eq!(
+            state.events().len(),
+            1,
+            "marking copied should record one host action entry"
+        );
+        assert_eq!(
+            state.events()[0].name,
+            STORYBOOK_POST_COPY_ID,
+            "host action name should match STORYBOOK_POST_COPY_ID"
+        );
+        assert_eq!(
+            state.events()[0].payload,
+            format_event_payload(&json!({ "id": "overlay-no-issues" })),
+            "host action payload should contain the copied fixture ID"
+        );
+
+        // Re-selecting the same index keeps feedback active.
+        assert!(
+            !state.select_index(0),
+            "re-selecting the same index should report unchanged"
+        );
+        assert!(
+            state.is_selected_id_copied(),
+            "re-selecting the same fixture should keep copied feedback"
+        );
+
+        // Stepping or selecting another fixture clears copied feedback.
+        state.step_next();
+        assert_eq!(
+            state.copied_fixture_id(),
+            None,
+            "step_next should clear copied feedback"
+        );
+
+        state.mark_selected_id_copied();
+        state.step_prev();
+        assert_eq!(
+            state.copied_fixture_id(),
+            None,
+            "step_prev should clear copied feedback"
+        );
+
+        state.mark_selected_id_copied();
+        assert!(state.select_index(3), "selecting fixture 3 should succeed");
+        assert_eq!(
+            state.copied_fixture_id(),
+            None,
+            "select_index to another fixture should clear copied feedback"
+        );
+
+        state.mark_selected_id_copied();
+        state.clear_copied_feedback();
+        assert_eq!(
+            state.copied_fixture_id(),
+            None,
+            "clear_copied_feedback should clear copied state"
+        );
     }
 }

@@ -14,11 +14,12 @@ use nsh_core::{
     MouseEvent,
     color::rgba,
     element::Signal,
-    geometry::{Bounds, Points},
+    geometry::{Bounds, Point, Points},
     prelude::{
         AccessibilityRole, Accessible, ComponentBuilder, Element, ElementRef, FontWeight,
-        Interactive, IntoElement, Memo, ParentElement, ScrollEvent, Styled, computed, dynamic,
-        effect, element_ref, px, scroll, signal, stored, text, view, watch_scroll, when,
+        Interactive, IntoElement, Memo, ParentElement, ScrollEvent, Scrollable, Styled, WheelEvent,
+        computed, dynamic, effect, element_ref, px, scroll, signal, stored, text, view,
+        watch_scroll, when,
     },
 };
 use serde_json::Value as JsonValue;
@@ -387,6 +388,20 @@ impl OverlayPreviewState {
     pub fn apply_active(&mut self) {
         self.active_span = None;
         self.dismissed = false;
+    }
+
+    /// Hides any open suggestion popup and clears hover highlight when the target
+    /// text field scrolls, keeping underlines visible without marking the popup dismissed.
+    ///
+    /// Returns `true` when an open popup or hover highlight was cleared.
+    pub fn on_field_scroll(&mut self) -> bool {
+        if self.active_span.is_none() && self.hovered_span.is_none() {
+            return false;
+        }
+        self.active_span = None;
+        self.hovered_span = None;
+        self.dismissed = false;
+        true
     }
 
     /// Returns the popup frame and placement (`Below` or `Above`) for the open suggestion
@@ -906,6 +921,14 @@ fn record_scroll_offset(geometry: Signal<MeasuredOverlayGeometry>, event: &Scrol
     }
 }
 
+fn hide_popup_on_scroll(state: Signal<OverlayPreviewState>) {
+    if state.with_untracked(|s| s.is_popup_open() || s.hovered_span().is_some()) {
+        state.update(|s| {
+            s.on_field_scroll();
+        });
+    }
+}
+
 fn record_origin(
     geometry: Signal<MeasuredOverlayGeometry>,
     slot: fn(&mut MeasuredOverlayGeometry) -> &mut Option<(f64, f64)>,
@@ -1158,6 +1181,12 @@ fn target_text_field(
                         bounds,
                     );
                 })
+                .on_scroll(move |event: &ScrollEvent| {
+                    record_scroll_offset(geometry, event);
+                    hide_popup_on_scroll(state);
+                })
+                .on_scroll_drag_start(move |_: &Point<Points>| hide_popup_on_scroll(state))
+                .on_wheel(move |_: &WheelEvent| hide_popup_on_scroll(state))
                 .child(col)
         }))
 }
@@ -1445,6 +1474,56 @@ mod tests {
             .find(|spec| spec.id == id)
             .unwrap_or_else(|| panic!("missing overlay fixture {id:?}"));
         OverlayPreviewState::new(spec.fixture)
+    }
+
+    #[test]
+    fn field_scroll_hides_open_popup_without_marking_dismissed() {
+        let mut state = fixture_by_id("overlay-rich-draft");
+        assert!(
+            !state.on_field_scroll(),
+            "scrolling with no popup or hover active should report unchanged"
+        );
+
+        state.on_click_underline(1);
+        assert_eq!(
+            state.active_span(),
+            Some(1),
+            "clicking underline opens popup"
+        );
+        assert_eq!(
+            state.hovered_span(),
+            Some(1),
+            "clicking underline sets hover highlight"
+        );
+
+        assert!(
+            state.on_field_scroll(),
+            "scrolling with an open popup should clear popup state"
+        );
+        assert_eq!(state.active_span(), None, "scroll should close open popup");
+        assert_eq!(
+            state.hovered_span(),
+            None,
+            "scroll should clear hover highlight"
+        );
+        assert!(
+            !state.is_dismissed(),
+            "scroll should not mark the popup as explicitly dismissed"
+        );
+        assert!(
+            !state.on_field_scroll(),
+            "subsequent scroll with popup already closed should report unchanged"
+        );
+
+        let mut dismissed = fixture_by_id("overlay-dismissed");
+        assert!(
+            !dismissed.on_field_scroll(),
+            "scrolling an already-dismissed fixture should report unchanged"
+        );
+        assert!(
+            dismissed.is_dismissed(),
+            "scrolling must preserve dismissed state when no popup is open"
+        );
     }
 
     #[test]

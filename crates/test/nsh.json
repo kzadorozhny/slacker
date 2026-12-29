@@ -6,6 +6,7 @@
   "root": "VisualHarness",
   "capabilities": {
     "windows": { "max": 1 },
+    "clipboard": true,
     "host": [
       "fix_panel.apply",
       "fix_panel.copy",

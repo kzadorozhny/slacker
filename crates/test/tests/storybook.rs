@@ -1,13 +1,19 @@
 //! Tier 1 CoreText headless UI-lint tests for [`slacker_test::StorybookView`].
 
-use nsh_core::{AccessibilityRole, geometry::Points, platform::ColorScheme};
+use std::time::Duration;
+
+use nsh_core::{
+    AccessibilityRole,
+    geometry::{Point, Points},
+    platform::ColorScheme,
+};
 use nsh_engine::{HostChannel, Root};
 use slacker_test::{
-    FixtureSurface, LAYOUT_TOLERANCE, LayoutLintOptions, StorybookState, StorybookView,
-    WCAG_AA_NORMAL, accessibility_tree, all_fixtures, assert_clean_layout, assert_labeled_controls,
-    assert_text_contrast, assert_theme_differs, find_accessibility_node, find_layout_node,
-    start_core_text, start_core_text_desktop_manual_clock, start_core_text_macos_windowed,
-    viewport,
+    FixtureSurface, LAYOUT_TOLERANCE, LayoutLintOptions, STORYBOOK_POST_COPY_ID, StorybookState,
+    StorybookView, WCAG_AA_NORMAL, accessibility_tree, all_fixtures, assert_clean_layout,
+    assert_labeled_controls, assert_text_contrast, assert_theme_differs, find_accessibility_node,
+    find_layout_node, harness_capabilities, start_core_text, start_core_text_desktop_manual_clock,
+    start_core_text_macos_windowed, viewport,
 };
 use slacker_ui::{
     AppState, DEFAULT_UI_FONT_SIZE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
@@ -259,6 +265,16 @@ fn storybook_supports_keyboard_prev_next_stepping_on_macos() {
         .expect("alt+down should wrap back to first fixture");
     app.wait_for(&format!("1 / {total}"))
         .expect("expected wrap back to first fixture after alt+down");
+
+    app.press_key("cmd+shift+c")
+        .expect("cmd+shift+c should copy active fixture ID");
+    app.wait_for(STORYBOOK_POST_COPY_ID)
+        .expect("expected storybook.copy_id logged after cmd+shift+c");
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("overlay-no-issues"),
+        "expected cmd+shift+c to copy active fixture ID to clipboard"
+    );
 }
 
 #[test]
@@ -502,8 +518,19 @@ fn storybook_overlay_preview_anchors_popup_above_and_flips_below() {
     );
 }
 
+fn assert_span_within_scroll_viewport(screen: &nsh_testing::Screen, span_id: &str, context: &str) {
+    let nodes = screen.layout_nodes();
+    let scroll_bounds = find_layout_node(&nodes, "overlay-field-scroll").bounds;
+    let span_bounds = find_layout_node(&nodes, span_id).bounds;
+    assert!(
+        span_bounds.top().0 >= scroll_bounds.top().0 - LAYOUT_TOLERANCE
+            && span_bounds.bottom().0 <= scroll_bounds.bottom().0 + LAYOUT_TOLERANCE,
+        "{context}: expected {span_id} within visible scroll viewport: scroll={scroll_bounds:?}, span={span_bounds:?}"
+    );
+}
+
 #[test]
-fn storybook_overlay_rich_draft_anchors_popup_above_scrolled_span_and_clips_offscreen() {
+fn storybook_overlay_rich_draft_anchors_popup_above_scrolled_span_and_hides_on_scroll() {
     let size = storybook_viewport();
     let mut app = start_core_text(
         Root::of::<StorybookView>(),
@@ -517,26 +544,21 @@ fn storybook_overlay_rich_draft_anchors_popup_above_scrolled_span_and_clips_offs
         .expect("select rich draft overlay fixture");
     app.wait_for("Slack — #design-review")
         .expect("expected rich draft chrome title");
-    let initial_nodes = app.screen().layout_nodes();
-    let unscrolled_recieve_top = find_layout_node(&initial_nodes, "overlay-underline-1")
-        .bounds
-        .top()
-        .0;
+    let unscrolled_recieve_top =
+        find_layout_node(&app.screen().layout_nodes(), "overlay-underline-1")
+            .bounds
+            .top()
+            .0;
 
     app.scroll("id:overlay-field-scroll", Points(80.0))
         .expect("scroll rich draft down to reveal recieve");
-    let scrolled_nodes = app.screen().layout_nodes();
-    let scroll_bounds = find_layout_node(&scrolled_nodes, "overlay-field-scroll").bounds;
-    let scrolled_recieve = find_layout_node(&scrolled_nodes, "overlay-underline-1").bounds;
+    let scrolled_recieve =
+        find_layout_node(&app.screen().layout_nodes(), "overlay-underline-1").bounds;
     assert!(
         scrolled_recieve.top().0 < unscrolled_recieve_top,
         "expected recieve to move up after scrolling: before={unscrolled_recieve_top}, after={scrolled_recieve:?}"
     );
-    assert!(
-        scrolled_recieve.top().0 >= scroll_bounds.top().0 - LAYOUT_TOLERANCE
-            && scrolled_recieve.bottom().0 <= scroll_bounds.bottom().0 + LAYOUT_TOLERANCE,
-        "expected scrolled recieve within visible scroll viewport: scroll={scroll_bounds:?}, recieve={scrolled_recieve:?}"
-    );
+    assert_span_within_scroll_viewport(app.screen(), "overlay-underline-1", "scrolled recieve");
 
     app.press("id:overlay-underline-1")
         .expect("press scrolled recieve underline");
@@ -551,7 +573,44 @@ fn storybook_overlay_rich_draft_anchors_popup_above_scrolled_span_and_clips_offs
         "scrolled recieve (press)",
     );
 
-    // 2. Close recieve's popup, scroll back to top, open popup on "teh", scroll out, then restore (H3).
+    // 2. Small scroll while popup is open hides popup immediately even though recieve stays visible.
+    app.scroll("id:overlay-field-scroll", Points(-10.0))
+        .expect("scroll slightly while recieve popup is open");
+    app.wait_for("Hover or click an underline")
+        .expect("expected popup status cleared immediately on scroll");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-popup-container"),
+        "expected popup hidden immediately on scroll even while span remains visible"
+    );
+    assert_span_within_scroll_viewport(
+        app.screen(),
+        "overlay-underline-1",
+        "recieve after small scroll",
+    );
+    assert!(
+        has_layout_test_id(app.screen(), "overlay-underline-bar-1"),
+        "expected underline bar to remain visible after scroll hides popup"
+    );
+
+    // Scrolling back does not re-open the hidden popup; clicking re-opens and re-anchors cleanly.
+    app.scroll("id:overlay-field-scroll", Points(10.0))
+        .expect("scroll back after popup hid");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-popup-container"),
+        "expected popup to stay hidden after scrolling back"
+    );
+    app.press("id:overlay-underline-1")
+        .expect("press recieve underline again after scroll");
+    app.wait_for("Popup above span")
+        .expect("expected popup to re-open above recieve");
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_popup_anchored_above_span(
+        app.screen(),
+        "overlay-underline-1",
+        "scrolled recieve (re-opened after scroll)",
+    );
+
+    // 3. Open popup on "teh" at top, scroll down -> popup hides and stays hidden on scroll back.
     app.press("role:button[Close]")
         .expect("close recieve popup before scrolling back to teh");
     app.scroll("id:overlay-field-scroll", Points(-200.0))
@@ -565,26 +624,23 @@ fn storybook_overlay_rich_draft_anchors_popup_above_scrolled_span_and_clips_offs
 
     app.scroll("id:overlay-field-scroll", Points(80.0))
         .expect("scroll teh out of the clipped field viewport");
-    let hidden_nodes = app.screen().layout_nodes();
-    let hidden_scroll = find_layout_node(&hidden_nodes, "overlay-field-scroll").bounds;
-    let hidden_teh = find_layout_node(&hidden_nodes, "overlay-underline-0").bounds;
-    assert!(
-        hidden_teh.bottom().0 <= hidden_scroll.top().0 + LAYOUT_TOLERANCE,
-        "expected teh scrolled above viewport top: scroll={hidden_scroll:?}, teh={hidden_teh:?}"
-    );
     app.wait_for("Hover or click an underline")
-        .expect("expected popup status cleared while active span is offscreen");
+        .expect("expected popup status cleared immediately on scroll");
     assert!(
         !has_layout_test_id(app.screen(), "overlay-popup-container"),
-        "expected popup hidden while active span is scrolled out of view"
+        "expected popup hidden when scrolling teh out of view"
+    );
+    assert!(
+        has_layout_test_id(app.screen(), "overlay-underline-bar-0"),
+        "expected teh underline bar to stay in tree after scroll"
     );
 
     app.scroll("id:overlay-field-scroll", Points(-200.0))
         .expect("scroll teh back into view");
-    app.wait_for("Popup above span")
-        .expect("expected popup restored when active span scrolls back into view");
-    assert_clean_storybook_layout(app.screen(), size);
-    assert_popup_anchored_above_span(app.screen(), "overlay-underline-0", "restored teh");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-popup-container"),
+        "expected popup not to restore automatically after scrolling teh back into view"
+    );
 }
 
 #[test]
@@ -670,6 +726,24 @@ fn storybook_overlay_rich_draft_resets_scroll_on_switch_and_anchors_on_hover() {
         desktop.screen(),
         "overlay-underline-1",
         "scrolled recieve (hover)",
+    );
+
+    desktop
+        .wheel(
+            "id:overlay-field-scroll",
+            Point::new(Points(0.0), Points(-10.0)),
+        )
+        .expect("wheel scroll should hide hovered popup");
+    desktop
+        .wait_for("Hover or click an underline")
+        .expect("expected hovered popup status cleared after wheel scroll");
+    assert!(
+        !has_layout_test_id(desktop.screen(), "overlay-popup-container"),
+        "expected hovered popup hidden immediately on wheel scroll"
+    );
+    assert!(
+        has_layout_test_id(desktop.screen(), "overlay-underline-bar-1"),
+        "expected underline bar to remain visible after wheel scroll"
     );
 }
 
@@ -1406,4 +1480,276 @@ fn storybook_state_select_index_and_id_respect_bounds_and_expand_collapsed_group
     );
     assert!(!state.select_id("nonexistent-fixture"));
     assert!(state.is_surface_collapsed(FixtureSurface::MenuBar));
+}
+
+fn assert_sidebar_row_visible(screen: &nsh_testing::Screen, fixture_id: &str, context: &str) {
+    let nodes = screen.layout_nodes();
+    let scroll = find_layout_node(&nodes, "storybook-sidebar-scroll").bounds;
+    let row = find_layout_node(&nodes, &format!("storybook-fixture-{fixture_id}")).bounds;
+    assert!(
+        row.top().0 >= scroll.top().0 - LAYOUT_TOLERANCE
+            && row.bottom().0 <= scroll.bottom().0 + LAYOUT_TOLERANCE,
+        "{context}: expected sidebar row {fixture_id:?} visible within scroll viewport: scroll={scroll:?}, row={row:?}"
+    );
+}
+
+#[test]
+fn storybook_sidebar_scrolls_active_fixture_into_view_without_unnecessary_jumps() {
+    let fixtures = all_fixtures();
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    let first_id = fixtures[0].id;
+    assert_sidebar_row_visible(app.screen(), first_id, "initial fixture 0");
+    let first_top_before = find_layout_node(
+        &app.screen().layout_nodes(),
+        &format!("storybook-fixture-{first_id}"),
+    )
+    .bounds
+    .top()
+    .0;
+
+    // Stepping to an already-visible fixture must not jump the sidebar scroll position.
+    app.press("id:storybook-next")
+        .expect("step to already-visible fixture 1");
+    app.wait_for(&format!("2 / {}", fixtures.len()))
+        .expect("expected position updated to 2");
+    assert_sidebar_row_visible(app.screen(), fixtures[1].id, "already-visible fixture 1");
+    let first_top_after = find_layout_node(
+        &app.screen().layout_nodes(),
+        &format!("storybook-fixture-{first_id}"),
+    )
+    .bounds
+    .top()
+    .0;
+    assert!(
+        (first_top_after - first_top_before).abs() <= LAYOUT_TOLERANCE,
+        "expected no unnecessary scroll when stepping to visible row: before={first_top_before}, after={first_top_after}"
+    );
+
+    // Stepping through every fixture keeps the active row visible and scrolls down.
+    for (idx, fixture) in fixtures.iter().enumerate().skip(2) {
+        app.press("id:storybook-next")
+            .expect("press Next to advance fixture");
+        app.wait_for(&format!("{} / {}", idx + 1, fixtures.len()))
+            .expect("expected position updated while stepping");
+        assert_sidebar_row_visible(
+            app.screen(),
+            fixture.id,
+            &format!("stepped to fixture {idx}"),
+        );
+    }
+
+    let first_top_at_end = find_layout_node(
+        &app.screen().layout_nodes(),
+        &format!("storybook-fixture-{first_id}"),
+    )
+    .bounds
+    .top()
+    .0;
+    assert!(
+        first_top_at_end < first_top_before - LAYOUT_TOLERANCE,
+        "expected sidebar to have scrolled down by final fixture: initial={first_top_before}, at_end={first_top_at_end}"
+    );
+
+    // Wrapping back to fixture 0 reveals both fixture 0 and its top group header.
+    app.press("id:storybook-next")
+        .expect("press Next at end to wrap to fixture 0");
+    app.wait_for(&format!("1 / {}", fixtures.len()))
+        .expect("expected wrap back to position 1");
+    assert_sidebar_row_visible(app.screen(), first_id, "wrapped to fixture 0");
+    let wrap_nodes = app.screen().layout_nodes();
+    let wrap_scroll = find_layout_node(&wrap_nodes, "storybook-sidebar-scroll").bounds;
+    let top_header = find_layout_node(&wrap_nodes, "storybook-group-active-editor-overlay").bounds;
+    assert!(
+        top_header.top().0 >= wrap_scroll.top().0 - LAYOUT_TOLERANCE,
+        "expected top group header visible after wrapping to fixture 0: scroll={wrap_scroll:?}, header={top_header:?}"
+    );
+
+    // Manual scrolling stays put until the user steps again.
+    app.scroll("id:storybook-sidebar-scroll", Points(300.0))
+        .expect("manually scroll sidebar down");
+    let scrolled_nodes = app.screen().layout_nodes();
+    let scrolled_viewport = find_layout_node(&scrolled_nodes, "storybook-sidebar-scroll").bounds;
+    let first_after_manual_scroll =
+        find_layout_node(&scrolled_nodes, &format!("storybook-fixture-{first_id}")).bounds;
+    assert!(
+        first_after_manual_scroll.bottom().0 <= scrolled_viewport.top().0 + LAYOUT_TOLERANCE,
+        "expected manual scroll to move fixture 0 above viewport without snapping back: scroll={scrolled_viewport:?}, row={first_after_manual_scroll:?}"
+    );
+
+    app.press("id:storybook-next")
+        .expect("step to fixture 1 after manual scroll");
+    app.wait_for(&format!("2 / {}", fixtures.len()))
+        .expect("expected position updated to 2 after manual scroll");
+    assert_sidebar_row_visible(
+        app.screen(),
+        fixtures[1].id,
+        "fixture 1 revealed after manual scroll",
+    );
+}
+
+#[test]
+fn storybook_sidebar_keyboard_wrap_and_auto_expand_scroll_into_view() {
+    let fixtures = all_fixtures();
+    let last_id = fixtures.last().expect("fixtures non-empty").id;
+    let first_id = fixtures[0].id;
+    let mut mac_app = start_core_text_macos_windowed::<StorybookView>(
+        storybook_viewport(),
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    mac_app
+        .press("id:storybook-group-settings")
+        .expect("collapse Settings section");
+    assert_group_header_state(
+        mac_app.screen(),
+        FixtureSurface::Settings,
+        SectionState::Collapsed,
+    );
+
+    mac_app
+        .press_key("alt+up")
+        .expect("alt+up wraps to last fixture in collapsed Settings section");
+    mac_app
+        .wait_for(&format!("{} / {}", fixtures.len(), fixtures.len()))
+        .expect("expected wrapped position on last fixture");
+    assert_group_header_state(
+        mac_app.screen(),
+        FixtureSurface::Settings,
+        SectionState::Expanded,
+    );
+    assert_sidebar_row_visible(
+        mac_app.screen(),
+        last_id,
+        "wrapped to auto-expanded Settings last fixture",
+    );
+
+    mac_app
+        .press_key("alt+down")
+        .expect("alt+down wraps back to fixture 0");
+    mac_app
+        .wait_for(&format!("1 / {}", fixtures.len()))
+        .expect("expected wrapped position back on fixture 0");
+    assert_sidebar_row_visible(mac_app.screen(), first_id, "wrapped back to fixture 0");
+}
+
+fn assert_copy_id_button_a11y(screen: &nsh_testing::Screen, expected_label: &str, context: &str) {
+    let node = screen
+        .accessibility(Some("id:storybook-copy-id"))
+        .expect("query Copy ID accessibility")
+        .expect("Copy ID accessibility node should exist");
+    assert_eq!(
+        node.role,
+        Some(AccessibilityRole::Button),
+        "{context}: expected Copy ID control to expose button role"
+    );
+    assert_eq!(
+        node.label.as_deref(),
+        Some(expected_label),
+        "{context}: unexpected Copy ID accessible label"
+    );
+}
+
+#[test]
+fn storybook_toolbar_copies_active_fixture_id_with_feedback_contrast_and_layout() {
+    let size = storybook_viewport();
+    let root = Root::of::<StorybookView>().capabilities(harness_capabilities());
+    let mut app =
+        start_core_text_desktop_manual_clock(root, size, ColorScheme::Light, HostChannel::new());
+
+    assert!(
+        app.shows("Copy ID: overlay-no-issues"),
+        "expected Copy ID button to show active fixture ID initially"
+    );
+    assert_copy_id_button_a11y(
+        app.screen(),
+        "Copy fixture ID overlay-no-issues",
+        "initial state",
+    );
+    assert_text_contrast(
+        app.screen(),
+        "id:storybook-copy-id >> text:Copy ID: overlay-no-issues",
+        "id:storybook-copy-id",
+        WCAG_AA_NORMAL,
+        "Storybook Light Copy ID button",
+    );
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    app.press("id:storybook-copy-id")
+        .expect("press Copy ID button");
+    app.wait_for("Copied: overlay-no-issues")
+        .expect("expected Copied confirmation label");
+    app.wait_for(STORYBOOK_POST_COPY_ID)
+        .expect("expected storybook.copy_id logged in host action log");
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("overlay-no-issues"),
+        "expected clipboard to receive initial fixture ID"
+    );
+    assert_copy_id_button_a11y(
+        app.screen(),
+        "Copied fixture ID overlay-no-issues",
+        "after copy",
+    );
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    app.fast_forward(Duration::from_millis(1600))
+        .expect("fast-forward past Copy ID confirmation timeout");
+    app.wait_for("Copy ID: overlay-no-issues")
+        .expect("expected Copy ID label restored after timeout");
+    assert_copy_id_button_a11y(
+        app.screen(),
+        "Copy fixture ID overlay-no-issues",
+        "after timeout",
+    );
+
+    // Switch fixture, copy new ID, then switch again before timeout to confirm feedback clears.
+    app.press("id:storybook-fixture-overlay-rich-draft")
+        .expect("select overlay-rich-draft fixture");
+    app.wait_for("Copy ID: overlay-rich-draft")
+        .expect("expected Copy ID button updated for overlay-rich-draft");
+    app.press("id:storybook-copy-id")
+        .expect("press Copy ID for overlay-rich-draft");
+    app.wait_for("Copied: overlay-rich-draft")
+        .expect("expected Copied confirmation for overlay-rich-draft");
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("overlay-rich-draft"),
+        "expected clipboard updated to overlay-rich-draft"
+    );
+
+    app.press("id:storybook-fixture-fix-panel-mention-guard")
+        .expect("switch to fix-panel-mention-guard before timeout");
+    app.wait_for("Copy ID: fix-panel-mention-guard")
+        .expect("expected switching fixture to clear Copied feedback immediately");
+
+    let (light_text, light_surface) = assert_text_contrast(
+        app.screen(),
+        "id:storybook-copy-id >> text:Copy ID: fix-panel-mention-guard",
+        "id:storybook-copy-id",
+        WCAG_AA_NORMAL,
+        "Storybook Light Copy ID button on mention guard",
+    );
+
+    app.press("id:storybook-theme-toggle")
+        .expect("toggle to Dark theme");
+    app.wait_for("Theme: Dark")
+        .expect("expected Dark theme label");
+    let (dark_text, dark_surface) = assert_text_contrast(
+        app.screen(),
+        "id:storybook-copy-id >> text:Copy ID: fix-panel-mention-guard",
+        "id:storybook-copy-id",
+        WCAG_AA_NORMAL,
+        "Storybook Dark Copy ID button on mention guard",
+    );
+    assert_theme_differs(light_text, dark_text, "Storybook Copy ID foreground");
+    assert_theme_differs(light_surface, dark_surface, "Storybook Copy ID background");
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
 }

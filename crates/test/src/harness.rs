@@ -56,7 +56,8 @@ impl HarnessView {
 
 /// Builds least-privilege NSH host capabilities for [`VisualHarness`].
 ///
-/// Grants only the host post names emitted by [`FixPanelView`] and [`SettingsView`].
+/// Grants only clipboard access (for Storybook's Copy ID control) and the host
+/// post names emitted by [`FixPanelView`] and [`SettingsView`].
 ///
 /// # Panics
 ///
@@ -64,6 +65,7 @@ impl HarnessView {
 pub fn harness_capabilities() -> Capabilities {
     let grants = json!({
         "windows": { "max": 1 },
+        "clipboard": true,
         "host": [
             FIX_PANEL_POST_APPLY,
             FIX_PANEL_POST_COPY,
@@ -163,6 +165,14 @@ mod tests {
             HarnessView::from_json(&json!({})),
             None,
             "expected missing view field to be ignored"
+        );
+    }
+
+    #[test]
+    fn harness_capabilities_grants_clipboard_for_storybook_copy_id() {
+        assert!(
+            harness_capabilities().clipboard,
+            "harness_capabilities must grant clipboard access for Storybook's Copy ID button"
         );
     }
 
