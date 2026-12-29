@@ -10,8 +10,9 @@ use nsh_engine::{HostChannel, Root};
 use nsh_testing::Headless;
 use slacker_test::{
     LAYOUT_TOLERANCE, LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
-    assert_labeled_controls, assert_text_contrast, assert_theme_differs, find_accessibility_node,
-    measure_work, set_color_scheme, start_core_text, start_core_text_macos_windowed, viewport,
+    assert_icon_button_tooltips, assert_labeled_controls, assert_text_contrast,
+    assert_theme_differs, find_accessibility_node, measure_work, set_color_scheme, start_core_text,
+    start_core_text_macos_windowed, viewport,
 };
 use slacker_ui::{
     DEFAULT_UI_FONT_SIZE, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
@@ -274,6 +275,7 @@ fn settings_passes_layout_contrast_a11y_and_work_invariants() {
                 let a11y = accessibility_tree(app.screen(), None)
                     .expect("accessibility root should exist");
                 assert_labeled_controls(&a11y);
+                assert_icon_button_tooltips(&mut app);
                 assert!(
                     find_accessibility_node(&a11y, AccessibilityRole::Tablist, "Settings sections")
                         .is_some(),

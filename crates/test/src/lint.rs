@@ -4,13 +4,18 @@
 //! sibling overlap, Light/Dark WCAG contrast, accessibility trees, render-work
 //! budgets, and mount-batch traces with real macOS CoreText metrics.
 
-use std::{collections::HashMap, io::Write, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    time::{Duration, SystemTime},
+};
 
 use nsh_core::{
     AccessibilityRole, MountBatch, NodeId, WorkCounts,
     element::Component,
     geometry::{Bounds, Point, Points, Size},
-    platform::{ColorScheme, Os},
+    platform::{ColorScheme, Idiom, Os},
+    time::Clock,
 };
 use nsh_engine::{EngineConfig, HostChannel, Root};
 use nsh_platform_macos::CoreTextEngine;
@@ -50,6 +55,39 @@ pub fn start_core_text(
         .expect("viewport should update to requested size");
     app.first_render()
         .expect("initial CoreText render should complete");
+    app
+}
+
+/// Starts a desktop headless engine with a manual [`Clock`] and [`CoreTextEngine`].
+///
+/// Uses `Os::Web` + `Idiom::Desktop` so any bare `Root::of::<View>()` renders
+/// directly into the viewport with a desktop mouse pointer (`hover(...)`) and
+/// instant `fast_forward(...)` progression for tooltip and timer invariants
+/// without wall-clock sleeps.
+///
+/// # Panics
+///
+/// Panics if the headless engine fails to start, resize to `size`, or finish its initial render.
+pub fn start_core_text_desktop_manual_clock(
+    root: Root,
+    size: Size<Points>,
+    color_scheme: ColorScheme,
+    host: HostChannel,
+) -> Headless {
+    let mut config = EngineConfig::new(root);
+    config.host = host;
+    config.ui_sets = vec![nsh_base::registry()];
+    config.viewport = size;
+    config.environment.os = Os::Web;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.color_scheme = color_scheme;
+    config.clock = Clock::manual(SystemTime::UNIX_EPOCH).with_frames();
+    let mut app = Headless::start_with_text_engine(config, CoreTextEngine::default)
+        .expect("headless desktop manual-clock NSH engine with CoreTextEngine should start");
+    app.set_viewport(size)
+        .expect("viewport should update to requested size");
+    app.first_render()
+        .expect("initial desktop CoreText render should complete");
     app
 }
 
@@ -171,9 +209,12 @@ pub fn assert_clean_layout(screen: &Screen, size: Size<Points>, options: &Layout
             continue;
         }
         let desc = describe_node(node);
+        let parent_desc = by_id
+            .get(&node.parent)
+            .map_or_else(|| format!("root#{}", node.parent), |p| describe_node(p));
         assert!(
             node.bounds.size.width.0 > 0.0 && node.bounds.size.height.0 > 0.0,
-            "zero-size visible node {desc} at bounds {:?}",
+            "zero-size visible node {desc} (parent {parent_desc}) at bounds {:?}",
             node.bounds
         );
 
@@ -440,6 +481,189 @@ pub fn assert_labeled_controls(root: &A11yNode) {
     }
 }
 
+/// Returns `true` when a button's visible text is icon-only or symbol-only.
+///
+/// A button whose visible text contains no alphanumeric characters (for example
+/// `"×"`, `"⊘"`, `"<"`, `">"`, `"+"`, `"-"`, or empty text for a pure graphic
+/// icon) is classified as icon-only. Any button with a word or number label
+/// (for example `"Copy"`, `"the"`, `"teh → the"`) returns `false`.
+pub fn is_icon_only_label(visible_text: &str) -> bool {
+    !visible_text.chars().any(char::is_alphanumeric)
+}
+
+/// Verifies Slacker's app-wide UI rule that every visible icon-only button
+/// exposes a non-empty popup hint (tooltip) on pointer hover.
+///
+/// Returns `(selector, tooltip_text)` pairs for all icon-only buttons discovered
+/// on screen so callers can also assert exact tooltip copy. Text-labeled buttons
+/// (any visible label containing at least one alphanumeric character) are skipped.
+///
+/// Requires a desktop [`Headless`] session (such as [`start_core_text_desktop_manual_clock`]);
+/// when a manual clock is configured, tooltip hover delays advance instantaneously
+/// via [`Headless::fast_forward`]. Call after [`assert_clean_layout`] because
+/// hovering leaves the final icon button's tooltip overlay mounted.
+///
+/// # Panics
+///
+/// Panics if any visible icon-only button fails to hover or does not reveal a
+/// non-empty tooltip text after the hover delay.
+pub fn assert_icon_button_tooltips(app: &mut Headless) -> Vec<(String, String)> {
+    let icon_buttons = collect_icon_only_buttons(app.screen());
+    if icon_buttons.is_empty() {
+        return Vec::new();
+    }
+
+    let baseline_counts = text_counts(app.screen());
+    let mut verified = Vec::with_capacity(icon_buttons.len());
+
+    for (selector, visible_text) in icon_buttons {
+        app.hover(&selector).unwrap_or_else(|err| {
+            panic!(
+                "icon-only button {selector} (visible glyph {visible_text:?}) failed to hover: {err}"
+            )
+        });
+
+        // Past NSH's default 500 ms `HINT_DELAY`; instant under a manual clock.
+        if app.fast_forward(Duration::from_millis(600)).is_err() {
+            let _ = app.wait_until(
+                "icon-only button tooltip should appear on hover",
+                Duration::from_millis(900),
+                |screen| !added_texts(&baseline_counts, screen).is_empty(),
+            );
+        }
+
+        let added = added_texts(&baseline_counts, app.screen());
+        assert!(
+            !added.is_empty(),
+            "icon-only button {selector} (visible glyph {visible_text:?}) did not show a popup hint (tooltip) on hover"
+        );
+        verified.push((selector, added.join(" ")));
+    }
+
+    verified
+}
+
+fn collect_icon_only_buttons(screen: &Screen) -> Vec<(String, String)> {
+    let nodes = screen.layout_nodes();
+    let mut children_by_parent: HashMap<NodeId, Vec<&LayoutNode>> = HashMap::new();
+    let mut by_id: HashMap<NodeId, &LayoutNode> = HashMap::new();
+    for node in &nodes {
+        by_id.insert(node.id, node);
+        children_by_parent
+            .entry(node.parent)
+            .or_default()
+            .push(node);
+    }
+
+    let mut seen_ids = HashSet::new();
+    let mut results = Vec::new();
+
+    for node in &nodes {
+        if node.hidden {
+            continue;
+        }
+        let Some(test_id) = node.test_id.as_deref() else {
+            continue;
+        };
+        let selector = format!("id:{test_id}");
+        let is_button = screen
+            .accessibility(Some(&selector))
+            .ok()
+            .flatten()
+            .is_some_and(|a11y| a11y.role == Some(AccessibilityRole::Button));
+        if !is_button {
+            continue;
+        }
+        seen_ids.insert(node.id);
+        let visible_text = collect_subtree_text(node, &children_by_parent);
+        if is_icon_only_label(&visible_text) {
+            results.push((selector, visible_text));
+        }
+    }
+
+    if let Some(root_a11y) = accessibility_tree(screen, None) {
+        for a11y in collect_accessibility_nodes(&root_a11y) {
+            if a11y.role != Some(AccessibilityRole::Button) || a11y.name.trim().is_empty() {
+                continue;
+            }
+            let selector = format!("role:button[{}]", a11y.name);
+            let Ok(node_id) = screen.id(&selector) else {
+                continue;
+            };
+            if !seen_ids.insert(node_id) {
+                continue;
+            }
+            let Some(node) = by_id.get(&node_id) else {
+                continue;
+            };
+            if node.hidden {
+                continue;
+            }
+            let visible_text = collect_subtree_text(node, &children_by_parent);
+            if is_icon_only_label(&visible_text) {
+                results.push((selector, visible_text));
+            }
+        }
+    }
+
+    results
+}
+
+fn collect_subtree_text(
+    root: &LayoutNode,
+    children_by_parent: &HashMap<NodeId, Vec<&LayoutNode>>,
+) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.hidden {
+            continue;
+        }
+        if let Some(layout_text) = &node.text {
+            let trimmed = layout_text.text.text.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+            }
+        }
+        if let Some(children) = children_by_parent.get(&node.id) {
+            stack.extend(children.iter().rev());
+        }
+    }
+    out
+}
+
+fn text_counts(screen: &Screen) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for text in screen.texts() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            *counts.entry(trimmed.to_owned()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn added_texts(baseline: &HashMap<String, usize>, screen: &Screen) -> Vec<String> {
+    let mut current: HashMap<&str, usize> = HashMap::new();
+    let mut added = Vec::new();
+    for text in screen.texts() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let seen = current.entry(trimmed).or_insert(0);
+        *seen += 1;
+        let base = baseline.get(trimmed).copied().unwrap_or(0);
+        if *seen > base {
+            added.push(trimmed.to_owned());
+        }
+    }
+    added
+}
+
 /// Difference between two [`WorkCounts`] snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkDelta {
@@ -536,4 +760,125 @@ pub fn trace_batches(
         count += 1;
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_base::{button, theme, tooltip};
+    use nsh_core::{
+        platform::ColorScheme,
+        prelude::{
+            ComponentBuilder, IntoElement, ParentElement, Styled, component, px, text, view,
+        },
+    };
+    use nsh_engine::{HostChannel, Root};
+
+    use super::{
+        assert_icon_button_tooltips, is_icon_only_label, start_core_text_desktop_manual_clock,
+        viewport,
+    };
+
+    #[component]
+    fn ValidButtonsFixture() -> impl IntoElement {
+        view()
+            .flex_row()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .bg(move || theme().background)
+            .child(
+                button()
+                    .test_id("text-apply")
+                    .accessibility_label("Apply")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .child(text("Apply")),
+            )
+            .child(
+                button()
+                    .test_id("icon-close")
+                    .accessibility_label("Close")
+                    .tooltip(tooltip().child(text("Close")))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .child(text("×")),
+            )
+            .child(
+                button()
+                    .test_id("icon-prev-disabled")
+                    .accessibility_label("Previous suggestion variant")
+                    .disabled(true)
+                    .tooltip(tooltip().child(text("Previous variant")))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .child(text("<")),
+            )
+    }
+
+    #[component]
+    fn MissingTooltipIconFixture() -> impl IntoElement {
+        view()
+            .flex_row()
+            .p(px(12.0))
+            .bg(move || theme().background)
+            .child(
+                button()
+                    .test_id("icon-no-tooltip")
+                    .accessibility_label("Ignore suggestion")
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .child(text("⊘")),
+            )
+    }
+
+    #[test]
+    fn classifies_icon_only_vs_text_labels_without_false_positives() {
+        for glyph in ["⊘", "×", "<", ">", "+", "-", "⋯", "✕", "", "   "] {
+            assert!(
+                is_icon_only_label(glyph),
+                "expected {glyph:?} to be classified as icon-only"
+            );
+        }
+        for label in ["Copy", "the", "teh → the", "Ignore", "General", "1", "16pt"] {
+            assert!(
+                !is_icon_only_label(label),
+                "expected {label:?} to be classified as text-labeled"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_button_tooltip_lint_passes_valid_icon_and_text_buttons() {
+        let size = viewport(320.0, 120.0);
+        let mut app = start_core_text_desktop_manual_clock(
+            Root::of::<ValidButtonsFixture>(),
+            size,
+            ColorScheme::Light,
+            HostChannel::new(),
+        );
+        super::assert_clean_layout(app.screen(), size, &super::LayoutLintOptions::default());
+        let tooltips = assert_icon_button_tooltips(&mut app);
+        assert_eq!(
+            tooltips,
+            vec![
+                ("id:icon-close".to_owned(), "Close".to_owned()),
+                (
+                    "id:icon-prev-disabled".to_owned(),
+                    "Previous variant".to_owned(),
+                ),
+            ],
+            "expected only icon-only buttons to be checked and both enabled and disabled tooltips to resolve"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "did not show a popup hint (tooltip) on hover")]
+    fn icon_button_tooltip_lint_flags_icon_button_without_tooltip() {
+        let mut app = start_core_text_desktop_manual_clock(
+            Root::of::<MissingTooltipIconFixture>(),
+            viewport(200.0, 120.0),
+            ColorScheme::Light,
+            HostChannel::new(),
+        );
+        let _ = assert_icon_button_tooltips(&mut app);
+    }
 }

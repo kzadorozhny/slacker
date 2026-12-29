@@ -3,12 +3,15 @@ import { expect, open, test } from "nsh/test";
 import { type A11yNode, collectA11yNodes } from "./accessibility";
 import { type LayoutNode, assertCleanLayoutTree, findLayoutNodeByTestId } from "./layout";
 
+const MIN_PANEL_WIDTH = 260;
 const PANEL_WIDTH = 420;
-const MIN_PANEL_HEIGHT = 188;
-const MAX_PANEL_HEIGHT = 320;
+const MIN_PANEL_HEIGHT = 84;
+const MAX_PANEL_HEIGHT = 260;
 const MAX_DICTIONARY_CHOICES = 5;
+const SINGLE_LINE_ROW_HEIGHT = 28;
 
 type Scheme = "light" | "dark";
+type Placement = "below" | "above";
 
 interface ViewStyleSnapshot {
   backgroundColor?: string;
@@ -20,15 +23,16 @@ interface ViewStyleSnapshot {
 interface FixPanelCase {
   slug: string;
   mode: "dictionary" | "suggestion" | "variants" | "fallback";
+  placement: Placement;
   payload: Record<string, unknown>;
-  title: string;
-  badge: string;
-  detail: string | null;
-  distancePercent?: number | null;
+  metaLabel: string;
   choices?: string[];
   variantCount?: number;
-  variantExplanations?: string[];
+  variantSnippets?: string[];
+  width: number;
   height: number;
+  isSingleWord?: boolean;
+  isMultiline?: boolean;
 }
 
 const LONG_TEXT = Array.from(
@@ -42,37 +46,62 @@ const LONG_TEXT = Array.from(
 const MEDIUM_TEXT =
   "This is a medium-length draft spanning multiple lines so CoreText wrapping and estimate_panel_height must both grow beyond the minimum panel height without causing internal scrollbars.";
 
+const DICT_BASIC_PAYLOAD = {
+  kind: "dictionary_choices",
+  paragraph_index: 0,
+  span_index: 0,
+  start_utf16: 0,
+  end_utf16: 3,
+  original: "teh",
+  choices: ["the", "ten", "tea"],
+  explanation: 'Choose a replacement for "teh".',
+  detail: "Unknown word in paragraph 1.",
+};
+
+const SUGGESTION_SINGLE_PAYLOAD = {
+  kind: "suggestion",
+  paragraph_index: 1,
+  span_index: 2,
+  start_utf16: 10,
+  end_utf16: 13,
+  original: "teh",
+  replacement: "the",
+  explanation: 'Replace "teh" with "the".',
+  detail: "Spelling error in paragraph 2.",
+};
+
 const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "dictionary-choices",
     mode: "dictionary",
-    title: "Spelling suggestions",
-    badge: "Suggestion",
-    detail: "Unknown word in paragraph 1.",
+    placement: "above",
+    metaLabel: 'Spelling · "teh"',
     choices: ["the", "ten", "tea"],
-    height: 222,
-    payload: {
-      kind: "dictionary_choices",
-      paragraph_index: 0,
-      span_index: 0,
-      start_utf16: 0,
-      end_utf16: 3,
-      original: "teh",
-      choices: ["the", "ten", "tea"],
-      explanation: 'Choose a replacement for "teh".',
-      detail: "Unknown word in paragraph 1.",
-    },
+    width: 260,
+    height: 150,
+    payload: { ...DICT_BASIC_PAYLOAD, placement: "above" },
+  },
+  {
+    slug: "dictionary-below",
+    mode: "dictionary",
+    placement: "below",
+    metaLabel: 'Spelling · "teh"',
+    choices: ["the", "ten", "tea"],
+    width: 260,
+    height: 150,
+    payload: { ...DICT_BASIC_PAYLOAD, placement: "below" },
   },
   {
     slug: "dictionary-choices-capped",
     mode: "dictionary",
-    title: "Spelling suggestions",
-    badge: "Suggestion",
-    detail: "Showing top 5 of 8 suggestions.",
+    placement: "above",
+    metaLabel: 'Spelling · "ther"',
     choices: ["their", "there", "therefore", "other", "either", "rather", "tether", "three"],
-    height: 290,
+    width: 260,
+    height: 214,
     payload: {
       kind: "dictionary_choices",
+      placement: "above",
       paragraph_index: 0,
       span_index: 1,
       start_utf16: 8,
@@ -86,31 +115,33 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "suggestion-replace",
     mode: "suggestion",
-    title: "Suggested fix",
-    badge: "Suggestion",
-    detail: "Spelling error in paragraph 2.",
-    height: 216,
-    payload: {
-      kind: "suggestion",
-      paragraph_index: 1,
-      span_index: 2,
-      start_utf16: 10,
-      end_utf16: 13,
-      original: "teh",
-      replacement: "the",
-      explanation: 'Replace "teh" with "the".',
-      detail: "Spelling error in paragraph 2.",
-    },
+    placement: "above",
+    metaLabel: "Spelling",
+    isSingleWord: true,
+    width: 260,
+    height: 90,
+    payload: { ...SUGGESTION_SINGLE_PAYLOAD, placement: "above" },
+  },
+  {
+    slug: "suggestion-below",
+    mode: "suggestion",
+    placement: "below",
+    metaLabel: "Spelling",
+    isSingleWord: true,
+    width: 260,
+    height: 90,
+    payload: { ...SUGGESTION_SINGLE_PAYLOAD, placement: "below" },
   },
   {
     slug: "suggestion-insert",
     mode: "suggestion",
-    title: "Suggested fix",
-    badge: "Suggestion",
-    detail: null,
-    height: 196,
+    placement: "above",
+    metaLabel: "Suggestion",
+    width: 260,
+    height: 90,
     payload: {
       kind: "suggestion",
+      placement: "above",
       paragraph_index: 0,
       span_index: 0,
       start_utf16: 5,
@@ -124,12 +155,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "suggestion-delete",
     mode: "suggestion",
-    title: "Suggested fix",
-    badge: "Suggestion",
-    detail: null,
-    height: 196,
+    placement: "above",
+    metaLabel: "Suggestion",
+    width: 260,
+    height: 90,
     payload: {
       kind: "suggestion",
+      placement: "above",
       paragraph_index: 0,
       span_index: 1,
       start_utf16: 4,
@@ -143,14 +175,15 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "ai-rewrite",
     mode: "variants",
-    title: "Suggested rewrite",
-    badge: "AI Rewrite",
-    detail: "AI rewrite of selected sentence.",
+    placement: "above",
+    metaLabel: "AI Rewrite",
     variantCount: 1,
-    variantExplanations: ["Tighten sentence for clarity and conciseness."],
-    height: 276,
+    isMultiline: true,
+    width: 420,
+    height: 156,
     payload: {
       kind: "suggestion_variants",
+      placement: "above",
       badge: "ai_rewrite",
       initial_index: 0,
       variants: [
@@ -173,18 +206,16 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "suggestion-variants",
     mode: "variants",
-    title: "Suggested rewrite",
-    badge: "AI Rewrite",
-    detail: "Variant 1 of 3.",
+    placement: "above",
+    metaLabel: "AI Rewrite",
     variantCount: 3,
-    variantExplanations: [
-      "Option 1: Concise and collaborative tone.",
-      "Option 2: Direct question format.",
-      "Option 3: Polite and formal phrasing.",
-    ],
-    height: 256,
+    variantSnippets: ["review", "Can we meet", "I suggest"],
+    isMultiline: true,
+    width: 420,
+    height: 134,
     payload: {
       kind: "suggestion_variants",
+      placement: "above",
       badge: "ai_rewrite",
       initial_index: 0,
       variants: [
@@ -227,12 +258,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "mention-guard",
     mode: "fallback",
-    title: "Mention protected",
-    badge: "Blocked",
-    detail: "Overlaps mention node at 3..9.",
-    height: 208,
+    placement: "above",
+    metaLabel: "Mention protected",
+    width: 341,
+    height: 86,
     payload: {
       kind: "rich_draft_mention",
+      placement: "above",
       distance_percent: null,
       suggested_text: "Hi @alice, let's ship this today.",
       detail: "Overlaps mention node at 3..9.",
@@ -241,12 +273,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "embedded-object",
     mode: "fallback",
-    title: "Embedded item protected",
-    badge: "Blocked",
-    detail: null,
-    height: MIN_PANEL_HEIGHT,
+    placement: "above",
+    metaLabel: "Embedded item protected",
+    width: 260,
+    height: 86,
     payload: {
       kind: "rich_draft_embedded_object",
+      placement: "above",
       distance_percent: null,
       suggested_text: "Looks great!",
       detail: null,
@@ -255,12 +288,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "structure-guard",
     mode: "fallback",
-    title: "Rich draft not edited",
-    badge: "Blocked",
-    detail: "Inline link span crosses edit boundary.",
-    height: 208,
+    placement: "above",
+    metaLabel: "Rich draft not edited",
+    width: 356,
+    height: 86,
     payload: {
       kind: "rich_draft_structure",
+      placement: "above",
       distance_percent: null,
       suggested_text: "Formatted draft text ready to copy.",
       detail: "Inline link span crosses edit boundary.",
@@ -269,12 +303,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "marker-or-focus",
     mode: "fallback",
-    title: "Could not apply in place",
-    badge: "Blocked",
-    detail: null,
-    height: MIN_PANEL_HEIGHT,
+    placement: "above",
+    metaLabel: "Could not apply in place",
+    width: 260,
+    height: 86,
     payload: {
       kind: "rich_draft_marker_or_focus",
+      placement: "above",
       distance_percent: null,
       suggested_text: "Recovered fix text.",
       detail: null,
@@ -283,13 +318,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "large-rewrite-pct",
     mode: "fallback",
-    title: "Large rewrite",
-    badge: "Review",
-    detail: null,
-    distancePercent: 42,
-    height: MIN_PANEL_HEIGHT,
+    placement: "above",
+    metaLabel: "Large rewrite (42%)",
+    width: 349,
+    height: 86,
     payload: {
       kind: "large_rewrite",
+      placement: "above",
       distance_percent: 42,
       suggested_text: "A substantially rewritten message.",
       detail: null,
@@ -298,13 +333,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "large-rewrite-no-pct",
     mode: "fallback",
-    title: "Large rewrite",
-    badge: "Review",
-    detail: "Word edit distance exceeded the 30% guardrail.",
-    distancePercent: null,
-    height: 208,
+    placement: "above",
+    metaLabel: "Large rewrite (>30%)",
+    width: 420,
+    height: 98,
     payload: {
       kind: "large_rewrite",
+      placement: "above",
       distance_percent: null,
       suggested_text: "A rewritten message without distance percentage.",
       detail: "Word edit distance exceeded the 30% guardrail.",
@@ -313,12 +348,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "stale-text",
     mode: "fallback",
-    title: "Draft changed",
-    badge: "Outdated",
-    detail: null,
-    height: MIN_PANEL_HEIGHT,
+    placement: "above",
+    metaLabel: "Draft changed",
+    width: 265,
+    height: 86,
     payload: {
       kind: "stale_text",
+      placement: "above",
       distance_percent: null,
       suggested_text: "Original suggested fix.",
       detail: null,
@@ -327,13 +363,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "medium-text",
     mode: "fallback",
-    title: "Large rewrite",
-    badge: "Review",
-    detail: "Wraps across multiple lines cleanly.",
-    distancePercent: 38,
-    height: 268,
+    placement: "above",
+    metaLabel: "Large rewrite (38%)",
+    width: 420,
+    height: 138,
     payload: {
       kind: "large_rewrite",
+      placement: "above",
       distance_percent: 38,
       suggested_text: MEDIUM_TEXT,
       detail: "Wraps across multiple lines cleanly.",
@@ -342,13 +378,13 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
   {
     slug: "long-truncated",
     mode: "fallback",
-    title: "Large rewrite",
-    badge: "Review",
-    detail: "Preview truncated; Copy sends the full draft.",
-    distancePercent: 61,
-    height: 268,
+    placement: "above",
+    metaLabel: "Large rewrite (61%)",
+    width: 420,
+    height: 138,
     payload: {
       kind: "large_rewrite",
+      placement: "above",
       distance_percent: 61,
       suggested_text: LONG_TEXT,
       detail: "Preview truncated; Copy sends the full draft.",
@@ -367,6 +403,165 @@ function assertNoScrollNodes(nodes: LayoutNode[], context: string): void {
   };
   for (const node of nodes) {
     visit(node);
+  }
+}
+
+function choiceTextStartX(tree: LayoutNode[], idx: number, context: string): number {
+  const choiceBtn = findLayoutNodeByTestId(tree, `fix-panel-choice-${idx}`);
+  if (!choiceBtn) {
+    throw new Error(`${context}: missing fix-panel-choice-${idx}`);
+  }
+  const textChild = choiceBtn.children.find((child) => child.type === "text") ?? choiceBtn.children[0];
+  if (!textChild) {
+    throw new Error(`${context}: missing text child inside fix-panel-choice-${idx}`);
+  }
+  return textChild.frame.x;
+}
+
+function assertDictionaryTextStartAligned(
+  tree: LayoutNode[],
+  visibleCount: number,
+  context: string,
+): void {
+  const tol = 0.5;
+  const baselineX = choiceTextStartX(tree, 0, context);
+  for (let idx = 1; idx < visibleCount; idx += 1) {
+    const rowX = choiceTextStartX(tree, idx, context);
+    if (Math.abs(rowX - baselineX) > tol) {
+      throw new Error(
+        `${context}: choice row ${idx} text-start x (${rowX}) jumped relative to row 0 (${baselineX})`,
+      );
+    }
+  }
+}
+
+function assertBandOrder(tree: LayoutNode[], item: FixPanelCase, context: string): void {
+  const root = findLayoutNodeByTestId(tree, "fix-panel-root");
+  const body = findLayoutNodeByTestId(tree, "fix-panel-body");
+  const meta = findLayoutNodeByTestId(tree, "fix-panel-meta");
+  const close = findLayoutNodeByTestId(tree, "fix-panel-dismiss");
+  if (!root || !body || !meta || !close) {
+    throw new Error(`${context}: missing band/close nodes for placement check`);
+  }
+
+  if (item.placement === "below") {
+    if (!(body.frame.y < meta.frame.y)) {
+      throw new Error(
+        `${context}: below placement expects body (${body.frame.y}) above meta (${meta.frame.y})`,
+      );
+    }
+  } else {
+    if (!(meta.frame.y < body.frame.y)) {
+      throw new Error(
+        `${context}: above placement expects meta (${meta.frame.y}) above body (${body.frame.y})`,
+      );
+    }
+  }
+
+  const tol = 0.5;
+  if (
+    close.frame.y < meta.frame.y - tol ||
+    close.frame.y + close.frame.height > meta.frame.y + meta.frame.height + tol
+  ) {
+    throw new Error(`${context}: Close button must stay inside meta band in both placements`);
+  }
+
+  const rootRight = root.frame.x + root.frame.width;
+  const closeRight = close.frame.x + close.frame.width;
+  if (closeRight < rootRight - 24) {
+    throw new Error(
+      `${context}: Close button (${closeRight}) must stay pinned to trailing edge of meta (${rootRight})`,
+    );
+  }
+
+  const ignore = findLayoutNodeByTestId(tree, "fix-panel-ignore");
+  if (item.mode === "fallback") {
+    if (ignore !== null) {
+      throw new Error(`${context}: Fallback mode must hide Ignore icon button`);
+    }
+  } else if (item.mode === "dictionary") {
+    if (ignore === null) {
+      throw new Error(`${context}: Dictionary mode must render Ignore icon button`);
+    }
+    const visibleCount = Math.min((item.choices ?? []).length, MAX_DICTIONARY_CHOICES);
+    let prevBottom: number | null = null;
+    for (let idx = 0; idx < visibleCount; idx += 1) {
+      const row = findLayoutNodeByTestId(tree, `fix-panel-choice-row-${idx}`);
+      if (!row) {
+        throw new Error(`${context}: missing fix-panel-choice-row-${idx}`);
+      }
+      if (prevBottom !== null && row.frame.y + tol < prevBottom) {
+        throw new Error(
+          `${context}: dictionary choice rows must stack vertically (row ${idx} y=${row.frame.y} < prev bottom=${prevBottom})`,
+        );
+      }
+      prevBottom = row.frame.y + row.frame.height;
+    }
+    assertDictionaryTextStartAligned(tree, visibleCount, context);
+    const activeRow = findLayoutNodeByTestId(tree, "fix-panel-choice-row-0");
+    if (!activeRow) {
+      throw new Error(`${context}: missing active row fix-panel-choice-row-0`);
+    }
+    if (
+      ignore.frame.y < activeRow.frame.y - tol ||
+      ignore.frame.y + ignore.frame.height > activeRow.frame.y + activeRow.frame.height + tol
+    ) {
+      throw new Error(`${context}: Ignore icon button must stay inside active choice row 0`);
+    }
+    if (
+      Math.abs(ignore.frame.width - SINGLE_LINE_ROW_HEIGHT) > 1.0 ||
+      Math.abs(ignore.frame.height - SINGLE_LINE_ROW_HEIGHT) > 1.0
+    ) {
+      throw new Error(
+        `${context}: dictionary Ignore hit area must be ${SINGLE_LINE_ROW_HEIGHT}x${SINGLE_LINE_ROW_HEIGHT} square, got ${ignore.frame.width}x${ignore.frame.height}`,
+      );
+    }
+    const ignoreRight = ignore.frame.x + ignore.frame.width;
+    if (ignoreRight < rootRight - 24) {
+      throw new Error(
+        `${context}: Ignore button (${ignoreRight}) must stay pinned to trailing edge of active row (${rootRight})`,
+      );
+    }
+  } else {
+    if (ignore === null) {
+      throw new Error(`${context}: Non-fallback mode must render Ignore icon button`);
+    }
+    const suggestionRow = findLayoutNodeByTestId(tree, "fix-panel-suggestion-row");
+    if (!suggestionRow) {
+      throw new Error(`${context}: missing fix-panel-suggestion-row`);
+    }
+    if (
+      ignore.frame.y < suggestionRow.frame.y - tol ||
+      ignore.frame.y + ignore.frame.height >
+        suggestionRow.frame.y + suggestionRow.frame.height + tol
+    ) {
+      throw new Error(`${context}: Ignore icon button must stay inside fix-panel-suggestion-row`);
+    }
+    if (Math.abs(ignore.frame.width - SINGLE_LINE_ROW_HEIGHT) > 1.0) {
+      throw new Error(
+        `${context}: Ignore width (${ignore.frame.width}) must match single-line row height (${SINGLE_LINE_ROW_HEIGHT})`,
+      );
+    }
+    if (item.isMultiline) {
+      if (
+        suggestionRow.frame.height <= SINGLE_LINE_ROW_HEIGHT + 4 ||
+        Math.abs(ignore.frame.height - suggestionRow.frame.height) > 1.0
+      ) {
+        throw new Error(
+          `${context}: multiline Ignore height (${ignore.frame.height}) must match multiline suggestion row height (${suggestionRow.frame.height})`,
+        );
+      }
+    } else if (Math.abs(ignore.frame.height - SINGLE_LINE_ROW_HEIGHT) > 1.0) {
+      throw new Error(
+        `${context}: single-line Ignore hit area must be ${SINGLE_LINE_ROW_HEIGHT}x${SINGLE_LINE_ROW_HEIGHT} square, got ${ignore.frame.width}x${ignore.frame.height}`,
+      );
+    }
+    const ignoreRight = ignore.frame.x + ignore.frame.width;
+    if (ignoreRight < rootRight - 24) {
+      throw new Error(
+        `${context}: Ignore button (${ignoreRight}) must stay pinned to trailing edge of body (${rootRight})`,
+      );
+    }
   }
 }
 
@@ -437,9 +632,9 @@ function assertVisualOrder(
 }
 
 for (const scheme of ["light", "dark"] as Scheme[]) {
-  test(`fix panel renders all 16 fixtures without scrolling, with hit-testing and hover (${scheme})`, async () => {
+  test(`fix panel renders all 18 fixtures without scrolling, with band order, hit-testing, and hover (${scheme})`, async () => {
     const app = await open("..", {
-      width: PANEL_WIDTH,
+      width: MIN_PANEL_WIDTH,
       height: MIN_PANEL_HEIGHT,
       colorScheme: scheme,
       platform: "macos",
@@ -448,44 +643,74 @@ for (const scheme of ["light", "dark"] as Scheme[]) {
     await app.host.send("harness.show", { view: "fix_panel" });
 
     for (const item of FIX_PANEL_CASES) {
-      await app.setViewport(PANEL_WIDTH, item.height);
-      expect(item.height <= MAX_PANEL_HEIGHT).toBe(true);
+      expect(item.width >= MIN_PANEL_WIDTH && item.width <= PANEL_WIDTH).toBe(true);
+      expect(item.height >= MIN_PANEL_HEIGHT && item.height <= MAX_PANEL_HEIGHT).toBe(true);
+      await app.setViewport(item.width, item.height);
       await app.host.send("fix_panel.show", item.payload);
 
-      await app.waitFor(item.title);
-      expect(app.shows(item.badge)).toBe(true);
-      if (item.distancePercent !== undefined && item.distancePercent !== null) {
-        expect(app.texts().some((t) => t.includes(`${item.distancePercent}%`))).toBe(true);
-      }
-      if (item.detail !== null) {
-        expect(app.shows(item.detail)).toBe(true);
+      await app.waitFor(item.metaLabel);
+      // Park the pointer on the non-interactive metadata band before inspecting resting
+      // layout/styles (in case the previous fixture's dismiss click left the pointer over
+      // a dictionary choice row), then re-send show for dictionary fixtures to reset row 0.
+      await app.hover("id:fix-panel-meta");
+      if (item.mode === "dictionary") {
+        await app.host.send("fix_panel.show", item.payload);
+        await app.waitFor(item.metaLabel);
       }
       expect(app.shows("Dismiss")).toBe(false);
-
       const tree = app.layoutTree() as LayoutNode[];
+      if (item.isSingleWord) {
+        expect(app.shows("teh → the")).toBe(false);
+        expect(app.shows("teh the")).toBe(false);
+        expect(app.shows("tehe")).toBe(true);
+      }
       assertNoScrollNodes(tree, `${item.slug}-${scheme}`);
-      assertCleanLayoutTree(tree, "fix-panel-root", PANEL_WIDTH, item.height, `${item.slug}-${scheme}`);
+      assertCleanLayoutTree(
+        tree,
+        "fix-panel-root",
+        item.width,
+        item.height,
+        `${item.slug}-${scheme}`,
+      );
+      assertBandOrder(tree, item, `${item.slug}-${scheme}`);
       assertFixPanelA11y(app.accessibility() as A11yNode | null, item);
 
       if (item.mode === "dictionary") {
         const visibleCount = Math.min((item.choices ?? []).length, MAX_DICTIONARY_CHOICES);
         expect(findLayoutNodeByTestId(tree, "fix-panel-choice-5")).toBeNull();
 
-        // Capture resting screenshot before hover mutation.
         await app.screenshot(`artifacts/fix-panel-${item.slug}-${scheme}.png`);
 
-        // Verify hover highlight on dictionary pill.
-        const resting = app.viewStyle("id:fix-panel-choice-0") as ViewStyleSnapshot | null;
-        await app.hover("id:fix-panel-choice-0");
-        const hovered = app.viewStyle("id:fix-panel-choice-0") as ViewStyleSnapshot | null;
-        expect(hovered).not.toBeNull();
-        expect(resting).not.toBeNull();
-        expect(
-          hovered!.backgroundColor !== resting!.backgroundColor ||
-            JSON.stringify(hovered!.borderColors) !== JSON.stringify(resting!.borderColors),
-        ).toBe(true);
+        const restingRow0 = app.viewStyle("id:fix-panel-choice-row-0") as ViewStyleSnapshot | null;
+        const restingRow1 = app.viewStyle("id:fix-panel-choice-row-1") as ViewStyleSnapshot | null;
+        expect(restingRow0?.backgroundColor).toBeDefined();
+        expect(restingRow1?.backgroundColor).toBeUndefined();
 
-        // Pointer hit-test all visible pills, Ignore, and Close (rejects with ERR_NSH_TEST_COVERED if covered).
+        await app.hover("id:fix-panel-choice-row-1");
+        const hoveredTree = app.layoutTree() as LayoutNode[];
+        assertDictionaryTextStartAligned(
+          hoveredTree,
+          visibleCount,
+          `${item.slug}-${scheme}-hover-row-1`,
+        );
+        const hoveredRow0 = app.viewStyle("id:fix-panel-choice-row-0") as ViewStyleSnapshot | null;
+        const hoveredRow1 = app.viewStyle("id:fix-panel-choice-row-1") as ViewStyleSnapshot | null;
+        expect(hoveredRow0?.backgroundColor).toBeUndefined();
+        expect(hoveredRow1?.backgroundColor).toBe(restingRow0?.backgroundColor);
+        if (item.slug === "dictionary-choices" || item.slug === "dictionary-below") {
+          expect(app.shows("tehn")).toBe(true);
+        }
+
+        // Hover Ignore (⊘) on the active row and verify a distinct hover indicator over the
+        // active row surface, plus clean hit-testing.
+        const restingIgnore = app.viewStyle("id:fix-panel-ignore") as ViewStyleSnapshot | null;
+        expect(restingIgnore?.backgroundColor).toBeUndefined();
+        await app.hover("id:fix-panel-ignore");
+        const hoveredIgnore = app.viewStyle("id:fix-panel-ignore") as ViewStyleSnapshot | null;
+        expect(hoveredIgnore?.backgroundColor).toBeDefined();
+        expect(hoveredIgnore?.backgroundColor).not.toBe(restingIgnore?.backgroundColor);
+        expect(hoveredIgnore?.backgroundColor).not.toBe(hoveredRow1?.backgroundColor);
+
         for (let idx = 0; idx < visibleCount; idx += 1) {
           await app.press(`id:fix-panel-choice-${idx}`);
         }
@@ -494,7 +719,6 @@ for (const scheme of ["light", "dark"] as Scheme[]) {
       } else if (item.mode === "fallback") {
         await app.screenshot(`artifacts/fix-panel-${item.slug}-${scheme}.png`);
 
-        // Verify hover is disabled on fallback preview.
         const restingBody = app.viewStyle("id:fix-panel-body") as ViewStyleSnapshot | null;
         await app.hover("id:fix-panel-body");
         const hoveredBody = app.viewStyle("id:fix-panel-body") as ViewStyleSnapshot | null;
@@ -505,19 +729,26 @@ for (const scheme of ["light", "dark"] as Scheme[]) {
       } else {
         await app.screenshot(`artifacts/fix-panel-${item.slug}-${scheme}.png`);
 
-        // Verify hover highlight on clickable diff container.
-        const restingDiff = app.viewStyle("id:fix-panel-apply") as ViewStyleSnapshot | null;
+        const restingRow = app.viewStyle("id:fix-panel-suggestion-row") as ViewStyleSnapshot | null;
+        const restingIgnore = app.viewStyle("id:fix-panel-ignore") as ViewStyleSnapshot | null;
+        expect(restingIgnore?.backgroundColor).toBeUndefined();
         await app.hover("id:fix-panel-apply");
-        const hoveredDiff = app.viewStyle("id:fix-panel-apply") as ViewStyleSnapshot | null;
-        expect(hoveredDiff).not.toBeNull();
-        expect(restingDiff).not.toBeNull();
-        expect(hoveredDiff!.backgroundColor).not.toBe(restingDiff!.backgroundColor);
+        const hoveredRow = app.viewStyle("id:fix-panel-suggestion-row") as ViewStyleSnapshot | null;
+        expect(hoveredRow).not.toBeNull();
+        expect(restingRow).not.toBeNull();
+        expect(hoveredRow!.backgroundColor).not.toBe(restingRow!.backgroundColor);
 
-        if (item.mode === "variants" && (item.variantCount ?? 1) > 1 && item.variantExplanations) {
+        await app.hover("id:fix-panel-ignore");
+        const hoveredIgnore = app.viewStyle("id:fix-panel-ignore") as ViewStyleSnapshot | null;
+        expect(hoveredIgnore?.backgroundColor).toBeDefined();
+        expect(hoveredIgnore?.backgroundColor).not.toBe(restingIgnore?.backgroundColor);
+        expect(hoveredIgnore?.backgroundColor).not.toBe(hoveredRow!.backgroundColor);
+
+        if (item.mode === "variants" && (item.variantCount ?? 1) > 1 && item.variantSnippets) {
           await app.press("id:fix-panel-next-variant");
-          await app.waitFor(item.variantExplanations[1]);
+          await app.waitUntil(() => app.texts().some((t) => t.includes(item.variantSnippets![1])));
           await app.press("id:fix-panel-prev-variant");
-          await app.waitFor(item.variantExplanations[0]);
+          await app.waitUntil(() => app.texts().some((t) => t.includes(item.variantSnippets![0])));
         }
 
         await app.press("id:fix-panel-apply");
@@ -531,7 +762,7 @@ for (const scheme of ["light", "dark"] as Scheme[]) {
 test("fix panel keyboard focus order matches visual top-to-bottom left-to-right order", async () => {
   const variantsCase = FIX_PANEL_CASES.find((c) => c.slug === "suggestion-variants")!;
   const app = await open("..", {
-    width: PANEL_WIDTH,
+    width: variantsCase.width,
     height: variantsCase.height,
     colorScheme: "light",
     platform: "macos",
@@ -539,44 +770,41 @@ test("fix panel keyboard focus order matches visual top-to-bottom left-to-right 
 
   await app.host.send("harness.show", { view: "fix_panel" });
   await app.host.send("fix_panel.show", variantsCase.payload);
-  await app.waitFor(variantsCase.variantExplanations![0]);
+  await app.waitFor(variantsCase.metaLabel);
 
   const variantTree = app.layoutTree() as LayoutNode[];
   assertVisualOrder(
     variantTree,
     [
+      "fix-panel-prev-variant",
+      "fix-panel-next-variant",
       "fix-panel-dismiss",
       "fix-panel-apply",
       "fix-panel-ignore",
-      "fix-panel-prev-variant",
-      "fix-panel-next-variant",
     ],
     "suggestion-variants",
   );
 
-  // Tab through: [×] -> diff -> Ignore -> (prev disabled, skipped) -> next (>)
-  await app.keyboard.press("tab");
-  await app.keyboard.press("tab");
-  await app.keyboard.press("tab");
+  // Tab through: (prev disabled, skipped) -> next (>)
   await app.keyboard.press("tab");
   await app.keyboard.press("space");
-  await app.waitFor(variantsCase.variantExplanations![1]);
+  await app.waitUntil(() => app.texts().some((t) => t.includes(variantsCase.variantSnippets![1])));
 
-  // Dictionary fixture visual order: [×] -> pills 0..2 -> Ignore
-  const dictCase = FIX_PANEL_CASES.find((c) => c.slug === "dictionary-choices")!;
-  await app.setViewport(PANEL_WIDTH, dictCase.height);
-  await app.host.send("fix_panel.show", dictCase.payload);
-  await app.waitFor(dictCase.title);
-  const dictTree = app.layoutTree() as LayoutNode[];
+  // Dictionary below fixture visual order: choice 0 -> Ignore (⊘) -> choice 1 -> choice 2 -> Close ([×])
+  const dictBelowCase = FIX_PANEL_CASES.find((c) => c.slug === "dictionary-below")!;
+  await app.setViewport(dictBelowCase.width, dictBelowCase.height);
+  await app.host.send("fix_panel.show", dictBelowCase.payload);
+  await app.waitFor(dictBelowCase.metaLabel);
+  const dictBelowTree = app.layoutTree() as LayoutNode[];
   assertVisualOrder(
-    dictTree,
+    dictBelowTree,
     [
-      "fix-panel-dismiss",
       "fix-panel-choice-0",
+      "fix-panel-ignore",
       "fix-panel-choice-1",
       "fix-panel-choice-2",
-      "fix-panel-ignore",
+      "fix-panel-dismiss",
     ],
-    "dictionary-choices",
+    "dictionary-below",
   );
 });

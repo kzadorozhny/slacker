@@ -4,8 +4,8 @@ use nsh_core::platform::ColorScheme;
 use nsh_engine::{HostChannel, Root};
 use slacker_test::{
     LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
-    assert_labeled_controls, assert_text_contrast, assert_theme_differs, measure_work,
-    set_color_scheme, start_core_text, viewport,
+    assert_icon_button_tooltips, assert_labeled_controls, assert_text_contrast,
+    assert_theme_differs, measure_work, set_color_scheme, start_core_text, viewport,
 };
 use slacker_ui::{
     DEFAULT_UI_FONT_SIZE, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView, UiTypeScale,
@@ -97,6 +97,7 @@ fn app_passes_coretext_layout_contrast_a11y_and_render_work() {
     let light_tree =
         accessibility_tree(app.screen(), None).expect("accessibility root should exist");
     assert_labeled_controls(&light_tree);
+    assert_icon_button_tooltips(&mut app);
 
     let ((), theme_work) = measure_work(&mut app, |app| {
         set_color_scheme(app, ColorScheme::Dark);

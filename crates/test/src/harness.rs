@@ -181,8 +181,8 @@ mod tests {
             "expected VisualHarness to default to StorybookView"
         );
         assert!(
-            app.shows("Ready — press ⌃⌥G in an enabled app"),
-            "expected Storybook initial fixture to preview EditorView"
+            app.shows("Notes — Draft"),
+            "expected Storybook initial fixture to preview Active Editor Overlay"
         );
 
         app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "fix_panel" }))
@@ -196,7 +196,7 @@ mod tests {
         };
         app.send_host_event(FIX_PANEL_EVENT_SHOW, payload.to_json())
             .expect("send fix_panel.show payload");
-        app.wait_for("Large rewrite")
+        app.wait_for("Large rewrite (42%)")
             .expect("expected FixPanelView heading after switching via harness.show");
         assert!(
             app.shows("Updated fix text."),

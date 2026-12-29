@@ -18,9 +18,9 @@ use nsh_core::{
 };
 use serde_json::Value as JsonValue;
 use slacker_ui::{
-    DEFAULT_UI_FONT_SIZE, FixPanelPayload, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE,
-    SETTINGS_POST_SECTION_CHANGED, SettingsSection, UI_FONT_SIZE_STEP, render_editor,
-    render_fix_panel_with_font_size, render_settings_with_font_size,
+    DEFAULT_UI_FONT_SIZE, FixPanelPayload, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, PanelPlacement,
+    SETTINGS_POST_SECTION_CHANGED, SettingsSection, UI_FONT_SIZE_STEP,
+    render_fix_panel_with_placement, render_settings_with_font_size,
 };
 
 pub(crate) mod menu_bar;
@@ -296,19 +296,27 @@ pub fn format_event_payload(payload: &JsonValue) -> String {
     serde_json::to_string(payload).unwrap_or_else(|_| String::from("<unserializable>"))
 }
 
+#[derive(Clone, Copy)]
+struct FixPanelPreviewSignals {
+    payload: Signal<FixPanelPayload>,
+    placement: Signal<PanelPlacement>,
+}
+
 fn sync_preview_signals(
     fixture: &Fixture,
     overlay_state: Signal<OverlayPreviewState>,
-    fix_panel_state: Signal<FixPanelPayload>,
+    fix_panel: FixPanelPreviewSignals,
     settings_state: Signal<SettingsSection>,
     menu_bar_state: Signal<MenuBarPreviewPayload>,
 ) {
     match &fixture.content {
-        FixtureContent::Editor => {}
         FixtureContent::ActiveEditorOverlay(overlay) => {
             overlay_state.set(OverlayPreviewState::new(overlay.clone()));
         }
-        FixtureContent::FixPanel(payload) => fix_panel_state.set(payload.clone()),
+        FixtureContent::FixPanel { payload, placement } => {
+            fix_panel.payload.set(payload.clone());
+            fix_panel.placement.set(*placement);
+        }
         FixtureContent::Settings { section } => settings_state.set(*section),
         FixtureContent::MenuBar(payload) => menu_bar_state.set(payload.clone()),
     }
@@ -336,6 +344,15 @@ fn format_dimensions(fixture: &Fixture) -> String {
     )
 }
 
+fn preview_frame_width(fixture: &Fixture, font_size: f32) -> f32 {
+    let base_w = f32::from(fixture.viewport_width);
+    if fixture.group == FixtureSurface::FixPanel && font_size > DEFAULT_UI_FONT_SIZE {
+        (base_w * (font_size / DEFAULT_UI_FONT_SIZE)).round()
+    } else {
+        base_w
+    }
+}
+
 fn preview_frame_height(fixture: &Fixture, font_size: f32) -> f32 {
     let base_h = f32::from(fixture.viewport_height);
     if fixture.group == FixtureSurface::FixPanel && font_size > DEFAULT_UI_FONT_SIZE {
@@ -360,29 +377,26 @@ pub fn StorybookView() -> impl IntoElement {
             FixtureContent::ActiveEditorOverlay(overlay) => {
                 Some(OverlayPreviewState::new(overlay.clone()))
             }
-            FixtureContent::Editor
-            | FixtureContent::FixPanel(_)
+            FixtureContent::FixPanel { .. }
             | FixtureContent::Settings { .. }
             | FixtureContent::MenuBar(_) => None,
         })
         .unwrap_or_else(|| OverlayPreviewState::new(overlay_fixture_specs().remove(0).fixture));
-    let initial_fix_panel = fixtures
+    let (initial_fix_panel, initial_fix_panel_placement) = fixtures
         .iter()
         .find_map(|fixture| match &fixture.content {
-            FixtureContent::FixPanel(payload) => Some(payload.clone()),
-            FixtureContent::Editor
-            | FixtureContent::ActiveEditorOverlay(_)
+            FixtureContent::FixPanel { payload, placement } => Some((payload.clone(), *placement)),
+            FixtureContent::ActiveEditorOverlay(_)
             | FixtureContent::Settings { .. }
             | FixtureContent::MenuBar(_) => None,
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| (FixPanelPayload::default(), PanelPlacement::Above));
     let initial_settings = fixtures
         .iter()
         .find_map(|fixture| match fixture.content {
             FixtureContent::Settings { section } => Some(section),
-            FixtureContent::Editor
-            | FixtureContent::ActiveEditorOverlay(_)
-            | FixtureContent::FixPanel(_)
+            FixtureContent::ActiveEditorOverlay(_)
+            | FixtureContent::FixPanel { .. }
             | FixtureContent::MenuBar(_) => None,
         })
         .unwrap_or_default();
@@ -390,9 +404,8 @@ pub fn StorybookView() -> impl IntoElement {
         .iter()
         .find_map(|fixture| match &fixture.content {
             FixtureContent::MenuBar(payload) => Some(payload.clone()),
-            FixtureContent::Editor
-            | FixtureContent::ActiveEditorOverlay(_)
-            | FixtureContent::FixPanel(_)
+            FixtureContent::ActiveEditorOverlay(_)
+            | FixtureContent::FixPanel { .. }
             | FixtureContent::Settings { .. } => None,
         })
         .unwrap_or_default();
@@ -400,7 +413,10 @@ pub fn StorybookView() -> impl IntoElement {
     let state = signal(StorybookState::new(fixtures, initial_appearance));
     let ui_font_size = signal(state.with_untracked(StorybookState::font_size));
     let overlay_state = signal(initial_overlay);
-    let fix_panel_state = signal(initial_fix_panel);
+    let fix_panel = FixPanelPreviewSignals {
+        payload: signal(initial_fix_panel),
+        placement: signal(initial_fix_panel_placement),
+    };
     let settings_state = signal(initial_settings);
     let menu_bar_state = signal(initial_menu_bar);
 
@@ -415,7 +431,7 @@ pub fn StorybookView() -> impl IntoElement {
             sync_preview_signals(
                 &fixture,
                 overlay_state,
-                fix_panel_state,
+                fix_panel,
                 settings_state,
                 menu_bar_state,
             );
@@ -432,7 +448,7 @@ pub fn StorybookView() -> impl IntoElement {
             sync_preview_signals(
                 &fixture,
                 overlay_state,
-                fix_panel_state,
+                fix_panel,
                 settings_state,
                 menu_bar_state,
             );
@@ -449,7 +465,7 @@ pub fn StorybookView() -> impl IntoElement {
             sync_preview_signals(
                 &fixture,
                 overlay_state,
-                fix_panel_state,
+                fix_panel,
                 settings_state,
                 menu_bar_state,
             );
@@ -520,7 +536,7 @@ pub fn StorybookView() -> impl IntoElement {
                     state,
                     ui_font_size,
                     overlay_state,
-                    fix_panel_state,
+                    fix_panel,
                     settings_state,
                     menu_bar_state,
                     log_action,
@@ -946,7 +962,7 @@ fn preview_stage(
     state: Signal<StorybookState>,
     ui_font_size: Signal<f32>,
     overlay_state: Signal<OverlayPreviewState>,
-    fix_panel_state: Signal<FixPanelPayload>,
+    fix_panel: FixPanelPreviewSignals,
     settings_state: Signal<SettingsSection>,
     menu_bar_state: Signal<MenuBarPreviewPayload>,
     log_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
@@ -961,7 +977,10 @@ fn preview_stage(
                 view().w_full().items_center().justify_center().child(
                     view()
                         .test_id("storybook-viewport-frame")
-                        .w(move || px(f32::from(state.with(|s| s.selected().viewport_width))))
+                        .w(move || {
+                            let font_size = ui_font_size.get();
+                            px(state.with(|s| preview_frame_width(s.selected(), font_size)))
+                        })
                         .h(move || {
                             let font_size = ui_font_size.get();
                             px(state.with(|s| preview_frame_height(s.selected(), font_size)))
@@ -974,14 +993,13 @@ fn preview_stage(
                         .child(dynamic(move || {
                             let surface = state.with(|s| s.selected().group);
                             match surface {
-                                FixtureSurface::Editor => {
-                                    render_editor(ui_font_size).into_element()
-                                }
                                 FixtureSurface::ActiveEditorOverlay => {
-                                    render_overlay_preview(overlay_state, log_action).into_element()
+                                    render_overlay_preview(overlay_state, ui_font_size, log_action)
+                                        .into_element()
                                 }
-                                FixtureSurface::FixPanel => render_fix_panel_with_font_size(
-                                    fix_panel_state,
+                                FixtureSurface::FixPanel => render_fix_panel_with_placement(
+                                    fix_panel.payload,
+                                    fix_panel.placement,
                                     ui_font_size,
                                     log_action,
                                 )
@@ -1153,14 +1171,14 @@ mod tests {
             );
         }
 
-        assert!(state.toggle_surface_collapsed(FixtureSurface::Editor));
-        assert!(state.is_surface_collapsed(FixtureSurface::Editor));
-        assert!(!state.toggle_surface_collapsed(FixtureSurface::Editor));
-        assert!(!state.is_surface_collapsed(FixtureSurface::Editor));
+        assert!(state.toggle_surface_collapsed(FixtureSurface::ActiveEditorOverlay));
+        assert!(state.is_surface_collapsed(FixtureSurface::ActiveEditorOverlay));
+        assert!(!state.toggle_surface_collapsed(FixtureSurface::ActiveEditorOverlay));
+        assert!(!state.is_surface_collapsed(FixtureSurface::ActiveEditorOverlay));
 
         // expand_surface is idempotent on already-expanded sections.
-        state.expand_surface(FixtureSurface::Editor);
-        assert!(!state.is_surface_collapsed(FixtureSurface::Editor));
+        state.expand_surface(FixtureSurface::ActiveEditorOverlay);
+        assert!(!state.is_surface_collapsed(FixtureSurface::ActiveEditorOverlay));
 
         // step_next auto-expands the destination surface.
         assert!(state.toggle_surface_collapsed(second_surface));
@@ -1196,7 +1214,7 @@ mod tests {
         let mut state = StorybookState::new(fixtures, Appearance::Light);
 
         assert_eq!(state.selected_index(), 0);
-        assert_eq!(state.selected().id, "editor-default");
+        assert_eq!(state.selected().id, "overlay-no-issues");
 
         assert_eq!(state.step_prev(), total - 1, "prev should wrap to last");
         assert_eq!(state.step_next(), 0, "next should wrap back to first");

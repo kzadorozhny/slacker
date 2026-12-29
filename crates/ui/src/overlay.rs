@@ -111,17 +111,17 @@ pub struct UnderlineSegment {
 /// Vertical placement chosen for a suggestion popup relative to its anchor span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PopupPlacement {
-    /// Popup opens below the underlined span.
+    /// Popup opens below the underlined span when space above is insufficient.
     Below,
-    /// Popup flips above the underlined span when space below is insufficient.
+    /// Popup opens above the underlined span by default.
     Above,
 }
 
 /// Positions a popup of `panel_size` relative to `anchor` in top-down viewport
 /// coordinates (`y = 0` at the top edge, increasing downward).
 ///
-/// Prefers placing the popup below `anchor` separated by [`POPUP_ANCHOR_GAP`],
-/// flipping above when there is insufficient vertical room below, and clamping
+/// Prefers placing the popup above `anchor` separated by [`POPUP_ANCHOR_GAP`],
+/// flipping below when there is insufficient vertical room above, and clamping
 /// both axes inside `viewport` inset by [`POPUP_SCREEN_MARGIN`].
 pub fn position_popup_top_down(
     anchor: OverlayRect,
@@ -144,12 +144,12 @@ pub fn position_popup_top_down(
     let space_below = (viewport.top() - POPUP_SCREEN_MARGIN - below_y).max(0.0);
     let space_above = (anchor.y - POPUP_ANCHOR_GAP - min_y).max(0.0);
 
-    let (preferred_y, placement) = if below_y <= max_y {
-        (below_y, PopupPlacement::Below)
-    } else if above_y >= min_y || space_above > space_below {
+    let (preferred_y, placement) = if above_y >= min_y {
         (above_y, PopupPlacement::Above)
-    } else {
+    } else if below_y <= max_y || space_below > space_above {
         (below_y, PopupPlacement::Below)
+    } else {
+        (above_y, PopupPlacement::Above)
     };
 
     let y = clamp_axis(preferred_y, min_y, max_y, viewport.y);
@@ -211,17 +211,10 @@ mod tests {
     }
 
     #[test]
-    fn positions_popup_below_flips_above_and_clamps_to_viewport() {
+    fn positions_popup_above_flips_below_and_clamps_to_viewport() {
         let vp = OverlayRect::new(0.0, 0.0, 620.0, 440.0);
 
-        // Plenty of room below: opens below separated by POPUP_ANCHOR_GAP.
-        let top_anchor = OverlayRect::new(40.0, 60.0, 80.0, 20.0);
-        let (below, placement) = position_popup_top_down(top_anchor, (420.0, 190.0), vp);
-        assert_eq!(placement, PopupPlacement::Below);
-        assert!((below.x - 40.0).abs() < f64::EPSILON);
-        assert!((below.y - (top_anchor.top() + POPUP_ANCHOR_GAP)).abs() < f64::EPSILON);
-
-        // Near bottom edge: flips above separated by POPUP_ANCHOR_GAP.
+        // Plenty of room above: opens above separated by POPUP_ANCHOR_GAP.
         let bottom_anchor = OverlayRect::new(360.0, 380.0, 80.0, 20.0);
         let (above, placement) = position_popup_top_down(bottom_anchor, (420.0, 190.0), vp);
         assert_eq!(placement, PopupPlacement::Above);
@@ -231,8 +224,15 @@ mod tests {
         );
         assert!((above.top() - (bottom_anchor.y - POPUP_ANCHOR_GAP)).abs() < f64::EPSILON);
 
+        // Near top edge: flips below separated by POPUP_ANCHOR_GAP.
+        let top_anchor = OverlayRect::new(40.0, 60.0, 80.0, 20.0);
+        let (below, placement) = position_popup_top_down(top_anchor, (420.0, 190.0), vp);
+        assert_eq!(placement, PopupPlacement::Below);
+        assert!((below.x - 40.0).abs() < f64::EPSILON);
+        assert!((below.y - (top_anchor.top() + POPUP_ANCHOR_GAP)).abs() < f64::EPSILON);
+
         // Off-left anchor clamps to left margin.
-        let left_anchor = OverlayRect::new(-20.0, 60.0, 40.0, 20.0);
+        let left_anchor = OverlayRect::new(-20.0, 380.0, 40.0, 20.0);
         let (clamped_left, _) = position_popup_top_down(left_anchor, (420.0, 190.0), vp);
         assert!((clamped_left.x - POPUP_SCREEN_MARGIN).abs() < f64::EPSILON);
 
@@ -241,5 +241,32 @@ mod tests {
         let (fallback, _) = position_popup_top_down(top_anchor, (420.0, 190.0), tiny);
         assert!((fallback.x - tiny.x).abs() < f64::EPSILON);
         assert!((fallback.y - tiny.y).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn anchors_below_and_above_underlined_span_not_enclosing_field() {
+        let canvas = OverlayRect::new(0.0, 32.0, 620.0, 408.0);
+        let panel_size = (260.0, 124.0);
+
+        // Top field (y=44..116) with an underlined span on line 1 (x=96, y=57, h=22 -> bottom=79).
+        let top_field = OverlayRect::new(16.0, 44.0, 588.0, 72.0);
+        let top_span = OverlayRect::new(96.0, 57.0, 26.0, 22.0);
+        let (below, placement) = position_popup_top_down(top_span, panel_size, canvas);
+        assert_eq!(placement, PopupPlacement::Below);
+        assert!((below.x - top_span.x).abs() < f64::EPSILON);
+        assert!((below.y - (top_span.top() + POPUP_ANCHOR_GAP)).abs() < f64::EPSILON);
+        assert!(
+            below.y < top_field.top(),
+            "popup should anchor directly below the span ({}), not below the enclosing field ({})",
+            top_span.top(),
+            top_field.top()
+        );
+
+        // Bottom field (y=352..428) with an underlined span on line 1 (x=115, y=365, h=22).
+        let bottom_span = OverlayRect::new(115.0, 365.0, 26.0, 22.0);
+        let (above, placement) = position_popup_top_down(bottom_span, panel_size, canvas);
+        assert_eq!(placement, PopupPlacement::Above);
+        assert!((above.x - bottom_span.x).abs() < f64::EPSILON);
+        assert!((above.top() - (bottom_span.y - POPUP_ANCHOR_GAP)).abs() < f64::EPSILON);
     }
 }

@@ -8,11 +8,10 @@ use std::collections::BTreeSet;
 
 use nsh_core::geometry::{Points, Size};
 use slacker_ui::{
-    AppInfo, AppState, DictionaryChoicesContent, EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH,
-    FallbackReason, FixPanelContent, FixPanelPayload, PANEL_WIDTH, SETTINGS_DEFAULT_HEIGHT,
-    SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SettingsSection,
-    SnapshotInput, SuggestionBadge, SuggestionContent, SuggestionVariantsContent, TrustStatus,
-    build_snapshot, estimate_payload_height,
+    AppInfo, AppState, DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
+    PanelPlacement, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT,
+    SETTINGS_MIN_WIDTH, SettingsSection, SnapshotInput, SuggestionBadge, SuggestionContent,
+    SuggestionVariantsContent, TrustStatus, build_snapshot, estimate_payload_size,
 };
 
 use crate::storybook::menu_bar::{MenuBarPreviewPayload, default_status_icon_previews};
@@ -26,47 +25,47 @@ use crate::storybook::overlay::{
 /// [`all_fixtures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FixtureSurface {
-    /// Standalone editor window root (`slacker_ui::EditorView`).
-    Editor,
     /// Click-through active-editor underline overlay and anchored suggestion popup preview.
     ActiveEditorOverlay,
     /// Non-activating floating fix panel (`slacker_ui::FixPanelView`).
     FixPanel,
-    /// Settings window shell (`slacker_ui::SettingsView`).
-    Settings,
     /// macOS menu bar status item, dropdown menu, and Apps submenu.
     MenuBar,
+    /// Settings window shell (`slacker_ui::SettingsView`).
+    Settings,
+    // Standalone editor window root (`slacker_ui::EditorView`).
+    // Editor,
 }
 
 impl FixtureSurface {
     /// All surfaces in sidebar display order.
-    pub const ALL: [Self; 5] = [
-        Self::Editor,
+    pub const ALL: [Self; 4] = [
+        // Self::Editor,
         Self::ActiveEditorOverlay,
         Self::FixPanel,
-        Self::Settings,
         Self::MenuBar,
+        Self::Settings,
     ];
 
     /// Stable lowercase identifier for filtering and automation.
     pub const fn id(self) -> &'static str {
         match self {
-            Self::Editor => "editor",
+            // Self::Editor => "editor",
             Self::ActiveEditorOverlay => "active-editor-overlay",
             Self::FixPanel => "fix-panel",
-            Self::Settings => "settings",
             Self::MenuBar => "menu-bar",
+            Self::Settings => "settings",
         }
     }
 
     /// Human-readable group heading shown in the Storybook sidebar.
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Editor => "Editor",
+            // Self::Editor => "Editor",
             Self::ActiveEditorOverlay => "Active Editor Overlay",
             Self::FixPanel => "Fix Panel",
-            Self::Settings => "Settings",
             Self::MenuBar => "Menu Bar",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -74,19 +73,24 @@ impl FixtureSurface {
 /// View payload associated with a single [`Fixture`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixtureContent {
-    /// Default ready state for [`slacker_ui::EditorView`].
-    Editor,
+    // Default ready state for [`slacker_ui::EditorView`].
+    // Editor,
     /// Simulated target text field, underline overlay, and anchored suggestion popup state.
     ActiveEditorOverlay(OverlayPreviewFixture),
     /// Suggestion or fallback state for [`slacker_ui::FixPanelView`].
-    FixPanel(FixPanelPayload),
+    FixPanel {
+        /// Payload rendered inside the two-band card.
+        payload: FixPanelPayload,
+        /// Band orientation relative to the anchored underlined word.
+        placement: PanelPlacement,
+    },
+    /// Status-item strip or open dropdown menu state driven by `slacker_ui::MenuSnapshot`.
+    MenuBar(MenuBarPreviewPayload),
     /// Active section state for [`slacker_ui::SettingsView`].
     Settings {
         /// Section initially selected in the sidebar.
         section: SettingsSection,
     },
-    /// Status-item strip or open dropdown menu state driven by `slacker_ui::MenuSnapshot`.
-    MenuBar(MenuBarPreviewPayload),
 }
 
 /// One reproducible visual state with its target macOS viewport dimensions.
@@ -163,16 +167,26 @@ fn fix_panel_fixture(
     subtitle: &'static str,
     payload: FixPanelPayload,
 ) -> Fixture {
-    let height = estimate_payload_height(&payload);
+    fix_panel_fixture_with_placement(id, label, subtitle, payload, PanelPlacement::Above)
+}
+
+fn fix_panel_fixture_with_placement(
+    id: &'static str,
+    label: &'static str,
+    subtitle: &'static str,
+    payload: FixPanelPayload,
+    placement: PanelPlacement,
+) -> Fixture {
+    let (width, height) = estimate_payload_size(&payload);
     Fixture {
         id,
         group: FixtureSurface::FixPanel,
         label,
         subtitle,
-        viewport_width: points_to_u16(PANEL_WIDTH),
+        viewport_width: points_to_u16(width),
         viewport_height: points_to_u16(height),
         scrolls: false,
-        content: FixtureContent::FixPanel(payload),
+        content: FixtureContent::FixPanel { payload, placement },
     }
 }
 
@@ -296,44 +310,58 @@ fn dictionary_fixtures() -> Vec<Fixture> {
     vec![
         fix_panel_fixture(
             "fix-panel-dictionary-choices",
-            "Dictionary: Multiple choices",
-            "Clickable replacement pills for a misspelled word",
+            "Dictionary: Multiple choices (above)",
+            "Metadata row on top, vertical choice list closest to word below",
+            FixPanelPayload::DictionaryChoices(basic.clone()),
+        ),
+        fix_panel_fixture_with_placement(
+            "fix-panel-dictionary-below",
+            "Dictionary: Multiple choices (below)",
+            "Vertical choice list on top with active inline diff and ignore",
             FixPanelPayload::DictionaryChoices(basic),
+            PanelPlacement::Below,
         ),
         fix_panel_fixture(
             "fix-panel-dictionary-choices-capped",
             "Dictionary: Choice cap",
-            "8 candidate words capped at 5 visible pills",
+            "8 candidate words capped at 5 vertical rows",
             FixPanelPayload::DictionaryChoices(capped),
         ),
     ]
 }
 
 fn suggestion_fixtures() -> Vec<Fixture> {
-    let meta = [
-        (
+    let contents = suggestion_contents();
+    let single = contents[0].clone();
+    let insert = contents[1].clone();
+    let delete = contents[2].clone();
+    vec![
+        fix_panel_fixture(
             "fix-panel-suggestion-replace",
-            "Suggestion: Replace",
-            "Clickable inline diff with detail line",
+            "Suggestion: Single word (above)",
+            "Metadata row on top, inline word diff closest to word below",
+            FixPanelPayload::Suggestion(single.clone()),
         ),
-        (
+        fix_panel_fixture_with_placement(
+            "fix-panel-suggestion-below",
+            "Suggestion: Single word (below)",
+            "Full-row clickable inline word diff on top",
+            FixPanelPayload::Suggestion(single),
+            PanelPlacement::Below,
+        ),
+        fix_panel_fixture(
             "fix-panel-suggestion-insert",
             "Suggestion: Insert",
             "Insertion card with green added span",
+            FixPanelPayload::Suggestion(insert),
         ),
-        (
+        fix_panel_fixture(
             "fix-panel-suggestion-delete",
             "Suggestion: Delete",
             "Deletion card with red removed span",
+            FixPanelPayload::Suggestion(delete),
         ),
-    ];
-    suggestion_contents()
-        .into_iter()
-        .zip(meta)
-        .map(|(content, (id, label, subtitle))| {
-            fix_panel_fixture(id, label, subtitle, FixPanelPayload::Suggestion(content))
-        })
-        .collect()
+    ]
 }
 
 fn rewrite_fixtures() -> Vec<Fixture> {
@@ -476,7 +504,7 @@ fn fallback_fixtures() -> Vec<Fixture> {
     fixtures.push(fix_panel_fixture(
         "fix-panel-long-truncated",
         "Long truncated",
-        "Clamped to <= 320pt with 4-line ellipsis and zero scrollbars",
+        "Clamped to <= 260pt with 4-line ellipsis and zero scrollbars",
         FixPanelPayload::Fallback(FixPanelContent {
             reason: FallbackReason::LargeRewrite {
                 distance_percent: Some(61),
@@ -779,25 +807,25 @@ fn menu_bar_submenu_fixtures(slack: &AppInfo, running_mixed: &[AppInfo]) -> Vec<
 
 /// Builds the complete, deterministically ordered Slacker visual fixture catalog.
 pub fn all_fixtures() -> Vec<Fixture> {
-    let mut fixtures = Vec::with_capacity(40);
-    // Editor surface (current root; future slacker-4eo states append here).
-    fixtures.push(Fixture {
-        id: "editor-default",
-        group: FixtureSurface::Editor,
-        label: "Ready",
-        subtitle: "Default standalone editor window state",
-        viewport_width: EDITOR_DEFAULT_WIDTH,
-        viewport_height: EDITOR_DEFAULT_HEIGHT,
-        scrolls: false,
-        content: FixtureContent::Editor,
-    });
+    let mut fixtures = Vec::with_capacity(41);
+    // Standalone Editor surface (commented out until implemented).
+    // fixtures.push(Fixture {
+    //     id: "editor-default",
+    //     group: FixtureSurface::Editor,
+    //     label: "Ready",
+    //     subtitle: "Default standalone editor window state",
+    //     viewport_width: EDITOR_DEFAULT_WIDTH,
+    //     viewport_height: EDITOR_DEFAULT_HEIGHT,
+    //     scrolls: false,
+    //     content: FixtureContent::Editor,
+    // });
     fixtures.extend(overlay_fixtures());
     fixtures.extend(dictionary_fixtures());
     fixtures.extend(suggestion_fixtures());
     fixtures.extend(rewrite_fixtures());
     fixtures.extend(fallback_fixtures());
-    fixtures.extend(settings_fixtures());
     fixtures.extend(menu_bar_fixtures());
+    fixtures.extend(settings_fixtures());
     fixtures
 }
 
@@ -807,7 +835,7 @@ mod tests {
 
     use slacker_ui::{
         AppEnabled, AppRunning, AppState, FlashStyle, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT,
-        PANEL_WIDTH, SettingsSection,
+        MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement, SettingsSection,
     };
 
     use crate::storybook::menu_bar::MenuBarPreviewPayload;
@@ -820,7 +848,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 40, "expected 40 fixtures in catalog");
+        assert_eq!(fixtures.len(), 41, "expected 41 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {
@@ -848,6 +876,18 @@ mod tests {
                 "expected at least one fixture for surface {surface:?}"
             );
         }
+
+        let mut group_order = Vec::new();
+        for fixture in &fixtures {
+            if group_order.last() != Some(&fixture.group) {
+                group_order.push(fixture.group);
+            }
+        }
+        assert_eq!(
+            group_order,
+            FixtureSurface::ALL,
+            "all_fixtures() group order must match FixtureSurface::ALL sidebar order"
+        );
     }
 
     #[test]
@@ -855,8 +895,10 @@ mod tests {
         let fixtures = all_fixtures();
         for id in [
             "fix-panel-dictionary-choices",
+            "fix-panel-dictionary-below",
             "fix-panel-dictionary-choices-capped",
             "fix-panel-suggestion-replace",
+            "fix-panel-suggestion-below",
             "fix-panel-suggestion-insert",
             "fix-panel-suggestion-delete",
             "fix-panel-ai-rewrite",
@@ -868,6 +910,21 @@ mod tests {
                 "expected fix panel fixture {id:?}"
             );
         }
+        for (id, expected) in [
+            ("fix-panel-dictionary-choices", PanelPlacement::Above),
+            ("fix-panel-dictionary-below", PanelPlacement::Below),
+            ("fix-panel-suggestion-replace", PanelPlacement::Above),
+            ("fix-panel-suggestion-below", PanelPlacement::Below),
+        ] {
+            let fixture = find_fixture(&fixtures, id).expect("fixture should exist");
+            assert!(
+                matches!(
+                    fixture.content,
+                    FixtureContent::FixPanel { placement, .. } if placement == expected
+                ),
+                "expected {id:?} to have placement {expected:?}"
+            );
+        }
         assert!(
             find_fixture(&fixtures, "fix-panel-long-scrolling").is_none(),
             "old fix-panel-long-scrolling fixture should be renamed"
@@ -875,9 +932,18 @@ mod tests {
         assert_eq!(suggestion_contents().len(), 3);
         assert_eq!(fallback_contents().len(), 7);
 
+        let min_w = points_to_u16(MIN_PANEL_WIDTH);
         let panel_w = points_to_u16(PANEL_WIDTH);
         let min_h = points_to_u16(MIN_PANEL_HEIGHT);
         let max_h = points_to_u16(MAX_PANEL_HEIGHT);
+
+        let single =
+            find_fixture(&fixtures, "fix-panel-suggestion-replace").expect("single-word fixture");
+        assert!(
+            single.viewport_width >= min_w && single.viewport_width < panel_w,
+            "expected compact width for single-word fix, got {}",
+            single.viewport_width
+        );
 
         let medium = find_fixture(&fixtures, "fix-panel-medium-text").expect("medium fixture");
         assert_eq!(medium.viewport_width, panel_w);
@@ -899,23 +965,33 @@ mod tests {
 
         let mut saw_with_detail = false;
         let mut saw_without_detail = false;
+        let mut saw_above = false;
+        let mut saw_below = false;
         for fixture in fixtures_for_surface(FixtureSurface::FixPanel) {
             assert!(
                 !fixture.scrolls,
                 "FixPanel fixture {:?} must never scroll",
                 fixture.id
             );
-            if let FixtureContent::FixPanel(payload) = fixture.content {
+            if let FixtureContent::FixPanel { payload, placement } = fixture.content {
                 if payload.detail().is_some() {
                     saw_with_detail = true;
                 } else {
                     saw_without_detail = true;
+                }
+                match placement {
+                    PanelPlacement::Above => saw_above = true,
+                    PanelPlacement::Below => saw_below = true,
                 }
             }
         }
         assert!(
             saw_with_detail && saw_without_detail,
             "expected both with-detail and without-detail FixPanel fixtures"
+        );
+        assert!(
+            saw_above && saw_below,
+            "expected both Above and Below FixPanel fixtures"
         );
     }
 
@@ -931,7 +1007,7 @@ mod tests {
             "overlay-popup-replace",
             "overlay-popup-insert",
             "overlay-popup-delete",
-            "overlay-popup-flipped-above",
+            "overlay-popup-flipped-below",
             "overlay-rich-draft",
             "overlay-dismissed",
         ] {

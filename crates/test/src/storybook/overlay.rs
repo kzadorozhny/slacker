@@ -5,13 +5,16 @@
 //! attachments, wrapped lines, and clipped scroll area) with coral-red underline bars
 //! sourced from `slacker_ui` tokens and no floating field badge or button. Hovering
 //! or clicking an underline opens the real [`slacker_ui::render_fix_panel`] anchored
-//! below or flipped above the span via [`slacker_ui::position_popup_top_down`].
+//! above or flipped below the span via [`slacker_ui::position_popup_top_down`].
+
+use std::collections::HashMap;
 
 use nsh_base::{button, theme};
 use nsh_core::{
     MouseEvent,
     color::rgba,
     element::Signal,
+    geometry::{Bounds, Points},
     prelude::{
         AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
         ParentElement, Styled, dynamic, px, scroll, signal, text, view, when,
@@ -19,10 +22,11 @@ use nsh_core::{
 };
 use serde_json::Value as JsonValue;
 use slacker_ui::{
-    FIX_PANEL_POST_APPLY, FIX_PANEL_POST_DISMISS, FixPanelPayload, INSERTION_INDICATOR_WIDTH,
-    OverlayRect, PANEL_WIDTH, POPUP_ANCHOR_GAP, POPUP_SCREEN_MARGIN, PopupPlacement,
-    SuggestionContent, UNDERLINE_CORNER_RADIUS, UNDERLINE_HEIGHT, UNDERLINE_RGBA_HEX,
-    UnderlineSpanKind, estimate_payload_height, position_popup_top_down, render_fix_panel,
+    DEFAULT_UI_FONT_SIZE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_DISMISS, FixPanelPayload,
+    INSERTION_INDICATOR_WIDTH, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, OverlayRect, POPUP_SCREEN_MARGIN,
+    PanelPlacement, PopupPlacement, SuggestionContent, UNDERLINE_CORNER_RADIUS, UNDERLINE_HEIGHT,
+    UNDERLINE_RGBA_HEX, UiTypeScale, UnderlineSpanKind, estimate_payload_size,
+    position_popup_top_down, render_fix_panel_with_placement,
 };
 
 /// Default preview viewport width in points for active-editor overlay fixtures.
@@ -36,12 +40,49 @@ const CHROME_HEIGHT_PT: f64 = 32.0;
 const CANVAS_PAD_Y_PT: f64 = 12.0;
 /// Outer horizontal padding around the simulated target text field in points.
 const FIELD_PAD_X_PT: f32 = 16.0;
-/// Baseline anchor height used when positioning the suggestion popup relative to the field.
-const ANCHOR_HEIGHT_PT: f64 = 72.0;
-/// Top offset of the simulated field when placed near the top of the app window.
-const TOP_FIELD_ANCHOR_Y_PT: f64 = CHROME_HEIGHT_PT + CANVAS_PAD_Y_PT;
-/// Line height reserved above each underline slot so plain and underlined runs share a baseline.
-const RUN_TEXT_LINE_HEIGHT_PT: f32 = 16.0;
+/// Border width around the simulated target text field in points.
+const FIELD_BORDER_PT: f64 = 1.0;
+/// Inner scroll padding inside the simulated target text field in points.
+const FIELD_SCROLL_PAD_PT: f64 = 12.0;
+/// Vertical gap between lines inside the simulated target text field in points.
+const FIELD_LINE_GAP_PT: f64 = 6.0;
+/// Estimated width in points for a fallback range span anchor before layout measurement.
+const FALLBACK_RANGE_SPAN_WIDTH_PT: f64 = 32.0;
+/// Minimum change in points required before updating measured layout geometry.
+const LAYOUT_EPSILON_PT: f64 = 0.01;
+
+fn type_scale(font_size: Signal<f32>) -> UiTypeScale {
+    UiTypeScale::new(font_size.get())
+}
+
+fn finite_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() {
+        font_size
+    } else {
+        DEFAULT_UI_FONT_SIZE
+    }
+}
+
+fn font_scale_factor(font_size: f32) -> f32 {
+    (finite_font_size(font_size) / DEFAULT_UI_FONT_SIZE).max(1.0)
+}
+
+fn chrome_bar_height(scale: UiTypeScale) -> f32 {
+    let scaled = scale.secondary() * 2.0;
+    if scaled.is_finite() {
+        scaled.max(pt_f32(CHROME_HEIGHT_PT))
+    } else {
+        pt_f32(CHROME_HEIGHT_PT)
+    }
+}
+
+fn scaled_field_height(visible_field_height: u16, font_size: f32) -> f32 {
+    (f32::from(visible_field_height) * font_scale_factor(font_size)).round()
+}
+
+fn run_line_height(scale: UiTypeScale) -> f32 {
+    (scale.body() * 1.25).ceil()
+}
 
 #[expect(
     clippy::as_conversions,
@@ -126,8 +167,8 @@ pub struct OverlayPreviewFixture {
     pub lines: Vec<FieldLine>,
     /// Visible height of the scrollable field box in points (clips overflow lines).
     pub visible_field_height: u16,
-    /// Places the simulated field near the bottom edge so popups flip above.
-    pub anchor_near_bottom: bool,
+    /// Places the simulated field near the top edge so popups flip below.
+    pub anchor_near_top: bool,
     /// Interactive suggestion spans matching underline runs in `lines`.
     pub suggestions: Vec<OverlaySuggestion>,
     /// Initial popup visibility when the fixture is selected.
@@ -142,32 +183,103 @@ impl OverlayPreviewFixture {
             .find(|item| item.content.span_index == span_index)
     }
 
-    /// Computes popup frame and placement (`Below` or `Above`) using the shared
-    /// [`position_popup_top_down`] algorithm from `slacker_ui`.
+    /// Returns the 0-based line index containing `span_index`, defaulting to `0`.
+    fn span_line_index(&self, span_index: usize) -> usize {
+        self.lines
+            .iter()
+            .position(|line| {
+                line.runs.iter().any(|run| match run {
+                    FieldRun::Underlined {
+                        span_index: idx, ..
+                    }
+                    | FieldRun::Insertion { span_index: idx } => *idx == span_index,
+                    FieldRun::Text(_) | FieldRun::Mention(_) | FieldRun::Attachment(_) => false,
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    /// Estimates the underlined span's rectangle in top-down preview viewport coordinates
+    /// for `font_size` (used before CoreText layout measurement and in pure unit tests).
+    pub fn estimated_span_anchor(
+        &self,
+        suggestion: &OverlaySuggestion,
+        font_size: f32,
+    ) -> OverlayRect {
+        let safe_font_size = finite_font_size(font_size);
+        let scale = UiTypeScale::new(safe_font_size);
+        let chrome_height = f64::from(chrome_bar_height(scale));
+        let field_height = f64::from(scaled_field_height(
+            self.visible_field_height,
+            safe_font_size,
+        ));
+        let field_top = if self.anchor_near_top {
+            chrome_height + CANVAS_PAD_Y_PT
+        } else {
+            f64::from(OVERLAY_PREVIEW_HEIGHT) - CANVAS_PAD_Y_PT - field_height
+        };
+        let span_height = f64::from(run_line_height(scale)) + UNDERLINE_HEIGHT;
+        let line_idx = self.span_line_index(suggestion.content.span_index);
+        let line_idx_f64 = f64::from(u32::try_from(line_idx).unwrap_or(u32::MAX));
+        let span_y = field_top
+            + FIELD_BORDER_PT
+            + FIELD_SCROLL_PAD_PT
+            + line_idx_f64 * (span_height + FIELD_LINE_GAP_PT);
+        let span_width = match suggestion.kind {
+            UnderlineSpanKind::Range => FALLBACK_RANGE_SPAN_WIDTH_PT,
+            UnderlineSpanKind::Insertion => INSERTION_INDICATOR_WIDTH,
+        };
+        OverlayRect::new(
+            f64::from(suggestion.anchor_x),
+            span_y,
+            span_width,
+            span_height,
+        )
+    }
+
+    /// Computes popup frame and placement (`Below` or `Above`) at the default UI font size
+    /// using the shared [`position_popup_top_down`] algorithm from `slacker_ui`.
     pub fn compute_popup_layout(
         &self,
         suggestion: &OverlaySuggestion,
     ) -> (OverlayRect, PopupPlacement) {
-        let payload = FixPanelPayload::Suggestion(suggestion.content.clone());
-        let height = estimate_payload_height(&payload);
-        let anchor_y = if self.anchor_near_bottom {
-            f64::from(OVERLAY_PREVIEW_HEIGHT) - CANVAS_PAD_Y_PT - ANCHOR_HEIGHT_PT
-        } else {
-            TOP_FIELD_ANCHOR_Y_PT
-        };
-        let anchor = OverlayRect::new(
-            f64::from(suggestion.anchor_x),
-            anchor_y,
-            80.0,
-            ANCHOR_HEIGHT_PT,
-        );
-        let vp = OverlayRect::new(
+        self.compute_popup_layout_for_font_size(suggestion, DEFAULT_UI_FONT_SIZE)
+    }
+
+    /// Computes popup frame and placement (`Below` or `Above`) scaled for `font_size`
+    /// using the shared [`position_popup_top_down`] algorithm from `slacker_ui`.
+    pub fn compute_popup_layout_for_font_size(
+        &self,
+        suggestion: &OverlaySuggestion,
+        font_size: f32,
+    ) -> (OverlayRect, PopupPlacement) {
+        let chrome_height = f64::from(chrome_bar_height(UiTypeScale::new(font_size)));
+        let canvas_viewport = OverlayRect::new(
             0.0,
-            0.0,
+            chrome_height,
             f64::from(OVERLAY_PREVIEW_WIDTH),
-            f64::from(OVERLAY_PREVIEW_HEIGHT),
+            (f64::from(OVERLAY_PREVIEW_HEIGHT) - chrome_height).max(0.0),
         );
-        position_popup_top_down(anchor, (PANEL_WIDTH, height), vp)
+        let anchor = self.estimated_span_anchor(suggestion, font_size);
+        self.compute_popup_layout_for_anchor(suggestion, font_size, anchor, canvas_viewport)
+    }
+
+    /// Computes popup frame and placement (`Below` or `Above`) for an explicit `anchor`
+    /// span rect and `canvas_viewport` in top-down preview viewport coordinates.
+    pub fn compute_popup_layout_for_anchor(
+        &self,
+        suggestion: &OverlaySuggestion,
+        font_size: f32,
+        anchor: OverlayRect,
+        canvas_viewport: OverlayRect,
+    ) -> (OverlayRect, PopupPlacement) {
+        let payload = FixPanelPayload::Suggestion(suggestion.content.clone());
+        let (base_width, base_height) = estimate_payload_size(&payload);
+        let scale = f64::from(font_scale_factor(font_size));
+        let max_popup_width = (canvas_viewport.width - POPUP_SCREEN_MARGIN * 2.0).max(0.0);
+        let width = (base_width * scale).round().min(max_popup_width);
+        let height = (base_height * scale).round();
+        position_popup_top_down(anchor, (width, height), canvas_viewport)
     }
 }
 
@@ -272,10 +384,22 @@ impl OverlayPreviewState {
         self.dismissed = false;
     }
 
-    /// Returns the popup frame and placement (`Below` or `Above`) for the open suggestion.
+    /// Returns the popup frame and placement (`Below` or `Above`) for the open suggestion
+    /// at the default UI font size.
     pub fn active_popup_layout(&self) -> Option<(OverlayRect, PopupPlacement)> {
-        self.active_suggestion()
-            .map(|suggestion| self.fixture.compute_popup_layout(suggestion))
+        self.active_popup_layout_for_font_size(DEFAULT_UI_FONT_SIZE)
+    }
+
+    /// Returns the popup frame and placement (`Below` or `Above`) for the open suggestion
+    /// scaled for `font_size`.
+    pub fn active_popup_layout_for_font_size(
+        &self,
+        font_size: f32,
+    ) -> Option<(OverlayRect, PopupPlacement)> {
+        self.active_suggestion().map(|suggestion| {
+            self.fixture
+                .compute_popup_layout_for_font_size(suggestion, font_size)
+        })
     }
 }
 
@@ -387,7 +511,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     )],
                 }],
                 visible_field_height: 76,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: Vec::new(),
                 initial_popup: OverlayPopupState::Closed,
             },
@@ -411,7 +535,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     ],
                 }],
                 visible_field_height: 76,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: vec![suggestion_replace(0, 96)],
                 initial_popup: OverlayPopupState::Closed,
             },
@@ -449,7 +573,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     },
                 ],
                 visible_field_height: 92,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: vec![
                     suggestion_receive(0, 56),
                     suggestion_insert(1, 132),
@@ -461,7 +585,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
         OverlayFixtureSpec {
             id: "overlay-popup-replace",
             label: "Popup: Replace",
-            subtitle: "Anchored FixPanelView suggestion popup below replacement underline",
+            subtitle: "Anchored FixPanelView suggestion popup above replacement underline",
             scrolls: false,
             fixture: OverlayPreviewFixture {
                 app_title: "Notes — Draft",
@@ -477,7 +601,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     ],
                 }],
                 visible_field_height: 76,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: vec![suggestion_replace(0, 96)],
                 initial_popup: OverlayPopupState::Open(0),
             },
@@ -485,7 +609,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
         OverlayFixtureSpec {
             id: "overlay-popup-insert",
             label: "Popup: Insert",
-            subtitle: "Anchored insertion popup below synthetic 6 pt indicator bar",
+            subtitle: "Anchored insertion popup above synthetic 6 pt indicator bar",
             scrolls: false,
             fixture: OverlayPreviewFixture {
                 app_title: "Notes — Draft",
@@ -498,7 +622,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     ],
                 }],
                 visible_field_height: 76,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: vec![suggestion_insert(0, 74)],
                 initial_popup: OverlayPopupState::Open(0),
             },
@@ -506,7 +630,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
         OverlayFixtureSpec {
             id: "overlay-popup-delete",
             label: "Popup: Delete",
-            subtitle: "Anchored deletion popup below underlined span",
+            subtitle: "Anchored deletion popup above underlined span",
             scrolls: false,
             fixture: OverlayPreviewFixture {
                 app_title: "Notes — Draft",
@@ -522,15 +646,15 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     ],
                 }],
                 visible_field_height: 76,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: vec![suggestion_delete(0, 88)],
                 initial_popup: OverlayPopupState::Open(0),
             },
         },
         OverlayFixtureSpec {
-            id: "overlay-popup-flipped-above",
-            label: "Popup: Flipped above",
-            subtitle: "Field near bottom edge flips FixPanelView above the underlined span",
+            id: "overlay-popup-flipped-below",
+            label: "Popup: Flipped below",
+            subtitle: "Field near top edge flips FixPanelView below the underlined span",
             scrolls: false,
             fixture: OverlayPreviewFixture {
                 app_title: "Slack — #engineering",
@@ -546,8 +670,8 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     ],
                 }],
                 visible_field_height: 72,
-                anchor_near_bottom: true,
-                suggestions: vec![suggestion_replace(0, 180)],
+                anchor_near_top: true,
+                suggestions: vec![suggestion_replace(0, 96)],
                 initial_popup: OverlayPopupState::Open(0),
             },
         },
@@ -601,7 +725,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     },
                 ],
                 visible_field_height: 92,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: vec![suggestion_replace(0, 176), suggestion_receive(1, 64)],
                 initial_popup: OverlayPopupState::Closed,
             },
@@ -625,7 +749,7 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
                     ],
                 }],
                 visible_field_height: 76,
-                anchor_near_bottom: false,
+                anchor_near_top: false,
                 suggestions: vec![suggestion_replace(0, 96)],
                 initial_popup: OverlayPopupState::Dismissed,
             },
@@ -633,19 +757,174 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
     ]
 }
 
-/// Renders the interactive active-editor overlay preview backed by `state` and `on_post`.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct MeasuredOverlayGeometry {
+    canvas: Option<OverlayRect>,
+    field_wrapper_origin: Option<(f64, f64)>,
+    field_origin: Option<(f64, f64)>,
+    scroll_origin: Option<(f64, f64)>,
+    col_origin: Option<(f64, f64)>,
+    row_origins: HashMap<usize, (f64, f64)>,
+    span_bounds: HashMap<usize, (usize, OverlayRect)>,
+}
+
+impl MeasuredOverlayGeometry {
+    fn canvas_viewport(&self, font_size: f32) -> OverlayRect {
+        self.canvas.unwrap_or_else(|| {
+            let chrome_height = f64::from(chrome_bar_height(UiTypeScale::new(font_size)));
+            OverlayRect::new(
+                0.0,
+                chrome_height,
+                f64::from(OVERLAY_PREVIEW_WIDTH),
+                (f64::from(OVERLAY_PREVIEW_HEIGHT) - chrome_height).max(0.0),
+            )
+        })
+    }
+
+    fn measured_span_rect(&self, span_index: usize) -> Option<OverlayRect> {
+        let canvas = self.canvas?;
+        let (wx, wy) = self.field_wrapper_origin?;
+        let (fx, fy) = self.field_origin?;
+        let (sx, sy) = self.scroll_origin?;
+        let (cx, cy) = self.col_origin?;
+        let &(line_idx, span) = self.span_bounds.get(&span_index)?;
+        let &(rx, ry) = self.row_origins.get(&line_idx)?;
+        Some(OverlayRect::new(
+            canvas.x + wx + fx + sx + cx + rx + span.x,
+            canvas.y + wy + fy + sy + cy + ry + span.y,
+            span.width,
+            span.height,
+        ))
+    }
+}
+
+fn bounds_origin(bounds: &Bounds<Points>) -> (f64, f64) {
+    (f64::from(bounds.origin.x.0), f64::from(bounds.origin.y.0))
+}
+
+fn overlay_rect_from_bounds(bounds: &Bounds<Points>) -> OverlayRect {
+    OverlayRect::new(
+        f64::from(bounds.origin.x.0),
+        f64::from(bounds.origin.y.0),
+        f64::from(bounds.size.width.0),
+        f64::from(bounds.size.height.0),
+    )
+}
+
+fn origin_changed(prev: Option<(f64, f64)>, next: (f64, f64)) -> bool {
+    match prev {
+        Some((px, py)) => {
+            (px - next.0).abs() > LAYOUT_EPSILON_PT || (py - next.1).abs() > LAYOUT_EPSILON_PT
+        }
+        None => true,
+    }
+}
+
+fn rect_changed(prev: Option<OverlayRect>, next: OverlayRect) -> bool {
+    match prev {
+        Some(p) => {
+            (p.x - next.x).abs() > LAYOUT_EPSILON_PT
+                || (p.y - next.y).abs() > LAYOUT_EPSILON_PT
+                || (p.width - next.width).abs() > LAYOUT_EPSILON_PT
+                || (p.height - next.height).abs() > LAYOUT_EPSILON_PT
+        }
+        None => true,
+    }
+}
+
+fn record_canvas(geometry: Signal<MeasuredOverlayGeometry>, bounds: &Bounds<Points>) {
+    let next = overlay_rect_from_bounds(bounds);
+    if geometry.with_untracked(|g| rect_changed(g.canvas, next)) {
+        geometry.update(|g| g.canvas = Some(next));
+    }
+}
+
+fn record_origin(
+    geometry: Signal<MeasuredOverlayGeometry>,
+    slot: fn(&mut MeasuredOverlayGeometry) -> &mut Option<(f64, f64)>,
+    read: fn(&MeasuredOverlayGeometry) -> Option<(f64, f64)>,
+    bounds: &Bounds<Points>,
+) {
+    let next = bounds_origin(bounds);
+    if geometry.with_untracked(|g| origin_changed(read(g), next)) {
+        geometry.update(|g| *slot(g) = Some(next));
+    }
+}
+
+fn record_row_origin(
+    geometry: Signal<MeasuredOverlayGeometry>,
+    line_idx: usize,
+    bounds: &Bounds<Points>,
+) {
+    let next = bounds_origin(bounds);
+    if geometry.with_untracked(|g| origin_changed(g.row_origins.get(&line_idx).copied(), next)) {
+        geometry.update(|g| {
+            g.row_origins.insert(line_idx, next);
+        });
+    }
+}
+
+fn record_span_bounds(
+    geometry: Signal<MeasuredOverlayGeometry>,
+    span_index: usize,
+    line_idx: usize,
+    bounds: &Bounds<Points>,
+) {
+    let next = overlay_rect_from_bounds(bounds);
+    let needs_update = geometry.with_untracked(|g| match g.span_bounds.get(&span_index) {
+        Some(&(prev_line, prev_rect)) => {
+            prev_line != line_idx || rect_changed(Some(prev_rect), next)
+        }
+        None => true,
+    });
+    if needs_update {
+        geometry.update(|g| {
+            g.span_bounds.insert(span_index, (line_idx, next));
+        });
+    }
+}
+
+fn resolve_popup_layout(
+    state: Signal<OverlayPreviewState>,
+    geometry: Signal<MeasuredOverlayGeometry>,
+    font_size: Signal<f32>,
+) -> Option<(OverlayRect, PopupPlacement, OverlayRect)> {
+    let current_font_size = font_size.get();
+    state.with(|s| {
+        let suggestion = s.active_suggestion()?;
+        let (anchor, canvas_viewport) = geometry.with(|g| {
+            let canvas_viewport = g.canvas_viewport(current_font_size);
+            let anchor = g
+                .measured_span_rect(suggestion.content.span_index)
+                .unwrap_or_else(|| {
+                    s.fixture()
+                        .estimated_span_anchor(suggestion, current_font_size)
+                });
+            (anchor, canvas_viewport)
+        });
+        let (popup_rect, placement) = s.fixture().compute_popup_layout_for_anchor(
+            suggestion,
+            current_font_size,
+            anchor,
+            canvas_viewport,
+        );
+        Some((popup_rect, placement, canvas_viewport))
+    })
+}
+
+/// Renders the interactive active-editor overlay preview backed by `state`, `font_size`,
+/// and `on_post`.
 ///
 /// Forwards `fix_panel.apply` and `fix_panel.dismiss` events emitted by the anchored
 /// [`slacker_ui::render_fix_panel`] to `on_post` while keeping local popup visibility synced.
 pub fn render_overlay_preview(
     state: Signal<OverlayPreviewState>,
+    font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
-    let show_popup_above =
-        move || state.with(|s| matches!(s.active_popup_layout(), Some((_, PopupPlacement::Above))));
-    let show_popup_below =
-        move || state.with(|s| matches!(s.active_popup_layout(), Some((_, PopupPlacement::Below))));
-    let anchor_near_bottom = move || state.with(|s| s.fixture().anchor_near_bottom);
+    let geometry = signal(MeasuredOverlayGeometry::default());
+    let has_active_popup = move || state.with(OverlayPreviewState::is_popup_open);
+    let push_field_down = move || state.with(|s| !s.fixture().anchor_near_top);
 
     view()
         .test_id("overlay-preview-root")
@@ -655,36 +934,46 @@ pub fn render_overlay_preview(
         .flex_col()
         .bg(move || theme().muted)
         .overflow_hidden()
-        .child(app_chrome_bar(state))
+        .child(app_chrome_bar(state, geometry, font_size))
         .child(
             view()
                 .test_id("overlay-canvas")
+                .relative()
                 .flex_1()
                 .w_full()
                 .flex_col()
                 .py(px(pt_f32(CANVAS_PAD_Y_PT)))
-                .gap(px(pt_f32(POPUP_ANCHOR_GAP)))
                 .overflow_hidden()
-                .child(when(anchor_near_bottom, || view().flex_1()))
-                .child(when(show_popup_above, move || {
-                    anchored_popup(state, on_post)
-                }))
+                .on_layout(move |bounds: &Bounds<Points>| record_canvas(geometry, bounds))
+                .child(when(push_field_down, || view().flex_1()))
                 .child(
                     view()
                         .w_full()
                         .px(px(FIELD_PAD_X_PT))
-                        .child(target_text_field(state)),
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            record_origin(
+                                geometry,
+                                |g| &mut g.field_wrapper_origin,
+                                |g| g.field_wrapper_origin,
+                                bounds,
+                            );
+                        })
+                        .child(target_text_field(state, geometry, font_size)),
                 )
-                .child(when(show_popup_below, move || {
-                    anchored_popup(state, on_post)
+                .child(when(has_active_popup, move || {
+                    anchored_popup(state, geometry, font_size, on_post)
                 })),
         )
 }
 
-fn app_chrome_bar(state: Signal<OverlayPreviewState>) -> impl IntoElement {
+fn app_chrome_bar(
+    state: Signal<OverlayPreviewState>,
+    geometry: Signal<MeasuredOverlayGeometry>,
+    font_size: Signal<f32>,
+) -> impl IntoElement {
     view()
         .test_id("overlay-app-chrome")
-        .h(px(pt_f32(CHROME_HEIGHT_PT)))
+        .h(move || px(chrome_bar_height(type_scale(font_size))))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -695,54 +984,107 @@ fn app_chrome_bar(state: Signal<OverlayPreviewState>) -> impl IntoElement {
         .border_b_color(move || theme().border)
         .child(
             text(move || state.with(|s| s.fixture().app_title))
-                .text_size(px(12.0))
+                .text_size(move || px(type_scale(font_size).secondary()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
         .child(
-            text(move || {
-                state.with(|s| match s.active_popup_layout() {
-                    Some((_, PopupPlacement::Below)) => "Popup below span",
-                    Some((_, PopupPlacement::Above)) => "Popup flipped above span",
-                    None if s.is_dismissed() => "Popup dismissed",
-                    None if s.fixture().suggestions.is_empty() => "No issues",
-                    None => "Hover or click an underline",
-                })
-            })
+            text(
+                move || match resolve_popup_layout(state, geometry, font_size) {
+                    Some((_, PopupPlacement::Above, _)) => "Popup above span",
+                    Some((_, PopupPlacement::Below, _)) => "Popup flipped below span",
+                    None => state.with(|s| {
+                        if s.is_dismissed() {
+                            "Popup dismissed"
+                        } else if s.fixture().suggestions.is_empty() {
+                            "No issues"
+                        } else {
+                            "Hover or click an underline"
+                        }
+                    }),
+                },
+            )
             .test_id("overlay-chrome-status")
-            .text_size(px(11.0))
+            .text_size(move || px(type_scale(font_size).meta()))
             .text_color(move || theme().muted_foreground),
         )
 }
 
-fn target_text_field(state: Signal<OverlayPreviewState>) -> impl IntoElement {
+fn target_text_field(
+    state: Signal<OverlayPreviewState>,
+    geometry: Signal<MeasuredOverlayGeometry>,
+    font_size: Signal<f32>,
+) -> impl IntoElement {
     view()
         .test_id("overlay-target-field")
         .w_full()
-        .h(move || px(f32::from(state.with(|s| s.fixture().visible_field_height))))
+        .h(move || {
+            let current_font_size = font_size.get();
+            px(state
+                .with(|s| scaled_field_height(s.fixture().visible_field_height, current_font_size)))
+        })
         .rounded(px(8.0))
-        .border(px(1.0))
+        .border(px(pt_f32(FIELD_BORDER_PT)))
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .overflow_hidden()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            record_origin(
+                geometry,
+                |g| &mut g.field_origin,
+                |g| g.field_origin,
+                bounds,
+            );
+        })
         .child(
             scroll()
                 .test_id("overlay-field-scroll")
                 .flex_1()
-                .p(px(12.0))
+                .p(px(pt_f32(FIELD_SCROLL_PAD_PT)))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    record_origin(
+                        geometry,
+                        |g| &mut g.scroll_origin,
+                        |g| g.scroll_origin,
+                        bounds,
+                    );
+                })
                 .child(dynamic(move || {
                     let lines = state.with(|s| s.fixture().lines.clone());
-                    let mut col = view().flex_col().gap(px(6.0));
-                    for line in lines {
-                        col = col.child(render_field_line(line, state));
+                    let mut col = view()
+                        .flex_col()
+                        .gap(px(pt_f32(FIELD_LINE_GAP_PT)))
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            record_origin(
+                                geometry,
+                                |g| &mut g.col_origin,
+                                |g| g.col_origin,
+                                bounds,
+                            );
+                        });
+                    for (line_idx, line) in lines.into_iter().enumerate() {
+                        col = col.child(render_field_line(
+                            line_idx, line, state, geometry, font_size,
+                        ));
                     }
                     col
                 })),
         )
 }
 
-fn render_field_line(line: FieldLine, state: Signal<OverlayPreviewState>) -> impl IntoElement {
-    let mut row = view().flex_row().flex_wrap().items_end().gap(px(0.0));
+fn render_field_line(
+    line_idx: usize,
+    line: FieldLine,
+    state: Signal<OverlayPreviewState>,
+    geometry: Signal<MeasuredOverlayGeometry>,
+    font_size: Signal<f32>,
+) -> impl IntoElement {
+    let mut row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_end()
+        .gap(px(0.0))
+        .on_layout(move |bounds: &Bounds<Points>| record_row_origin(geometry, line_idx, bounds));
     for run in line.runs {
         match run {
             FieldRun::Text(slice) => {
@@ -751,8 +1093,8 @@ fn render_field_line(line: FieldLine, state: Signal<OverlayPreviewState>) -> imp
                         .flex_col()
                         .child(
                             text(slice)
-                                .text_size(px(13.0))
-                                .line_height(px(RUN_TEXT_LINE_HEIGHT_PT))
+                                .text_size(move || px(type_scale(font_size).body()))
+                                .line_height(move || px(run_line_height(type_scale(font_size))))
                                 .text_color(move || theme().foreground),
                         )
                         .child(view().h(px(pt_f32(UNDERLINE_HEIGHT)))),
@@ -762,16 +1104,20 @@ fn render_field_line(line: FieldLine, state: Signal<OverlayPreviewState>) -> imp
                 text: slice,
                 span_index,
             } => {
-                row = row.child(underline_button(slice, span_index, state));
+                row = row.child(underline_button(
+                    line_idx, slice, span_index, state, geometry, font_size,
+                ));
             }
             FieldRun::Insertion { span_index } => {
-                row = row.child(insertion_button(span_index, state));
+                row = row.child(insertion_button(
+                    line_idx, span_index, state, geometry, font_size,
+                ));
             }
             FieldRun::Mention(label) => {
-                row = row.child(inline_chip(label, "overlay-mention"));
+                row = row.child(inline_chip(label, "overlay-mention", font_size));
             }
             FieldRun::Attachment(label) => {
-                row = row.child(inline_chip(label, "overlay-attachment"));
+                row = row.child(inline_chip(label, "overlay-attachment", font_size));
             }
         }
     }
@@ -779,9 +1125,12 @@ fn render_field_line(line: FieldLine, state: Signal<OverlayPreviewState>) -> imp
 }
 
 fn underline_button(
+    line_idx: usize,
     slice: &'static str,
     span_index: usize,
     state: Signal<OverlayPreviewState>,
+    geometry: Signal<MeasuredOverlayGeometry>,
+    font_size: Signal<f32>,
 ) -> impl IntoElement {
     let issue_label = state.with_untracked(|s| {
         s.fixture()
@@ -795,6 +1144,9 @@ fn underline_button(
         .test_id(&btn_test_id)
         .accessibility_label(issue_label)
         .accessibility_hint("Hover or press to preview suggested fix")
+        .on_layout(move |bounds: &Bounds<Points>| {
+            record_span_bounds(geometry, span_index, line_idx, bounds);
+        })
         .on_mouse_enter(move |_: &MouseEvent| {
             state.update(|s| s.on_hover_enter(span_index));
         })
@@ -820,8 +1172,8 @@ fn underline_button(
         .active(|s| s.opacity(0.8))
         .child(
             text(slice)
-                .text_size(px(13.0))
-                .line_height(px(RUN_TEXT_LINE_HEIGHT_PT))
+                .text_size(move || px(type_scale(font_size).body()))
+                .line_height(move || px(run_line_height(type_scale(font_size))))
                 .text_color(move || theme().foreground),
         )
         .child(
@@ -834,7 +1186,13 @@ fn underline_button(
         )
 }
 
-fn insertion_button(span_index: usize, state: Signal<OverlayPreviewState>) -> impl IntoElement {
+fn insertion_button(
+    line_idx: usize,
+    span_index: usize,
+    state: Signal<OverlayPreviewState>,
+    geometry: Signal<MeasuredOverlayGeometry>,
+    font_size: Signal<f32>,
+) -> impl IntoElement {
     let issue_label = state.with_untracked(|s| {
         s.fixture()
             .suggestion(span_index)
@@ -848,6 +1206,9 @@ fn insertion_button(span_index: usize, state: Signal<OverlayPreviewState>) -> im
         .test_id(&btn_test_id)
         .accessibility_label(issue_label)
         .accessibility_hint("Hover or press to preview insertion fix")
+        .on_layout(move |bounds: &Bounds<Points>| {
+            record_span_bounds(geometry, span_index, line_idx, bounds);
+        })
         .on_mouse_enter(move |_: &MouseEvent| {
             state.update(|s| s.on_hover_enter(span_index));
         })
@@ -872,7 +1233,11 @@ fn insertion_button(span_index: usize, state: Signal<OverlayPreviewState>) -> im
         })
         .hover(|s| s.opacity(0.9))
         .active(|s| s.opacity(0.8))
-        .child(view().w(px(marker_width)).h(px(RUN_TEXT_LINE_HEIGHT_PT)))
+        .child(
+            view()
+                .w(px(marker_width))
+                .h(move || px(run_line_height(type_scale(font_size)))),
+        )
         .child(
             view()
                 .test_id(&bar_test_id)
@@ -883,7 +1248,11 @@ fn insertion_button(span_index: usize, state: Signal<OverlayPreviewState>) -> im
         )
 }
 
-fn inline_chip(label: &'static str, test_id: &'static str) -> impl IntoElement {
+fn inline_chip(
+    label: &'static str,
+    test_id: &'static str,
+    font_size: Signal<f32>,
+) -> impl IntoElement {
     view()
         .flex_col()
         .child(
@@ -894,8 +1263,8 @@ fn inline_chip(label: &'static str, test_id: &'static str) -> impl IntoElement {
                 .bg(move || theme().secondary)
                 .child(
                     text(label)
-                        .text_size(px(12.0))
-                        .line_height(px(RUN_TEXT_LINE_HEIGHT_PT))
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .line_height(move || px(run_line_height(type_scale(font_size))))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().secondary_foreground),
                 ),
@@ -905,55 +1274,74 @@ fn inline_chip(label: &'static str, test_id: &'static str) -> impl IntoElement {
 
 fn anchored_popup(
     state: Signal<OverlayPreviewState>,
+    geometry: Signal<MeasuredOverlayGeometry>,
+    font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
     view()
-        .w_full()
-        .pl(move || {
-            let left = state.with(|s| {
-                s.active_popup_layout()
-                    .map_or(POPUP_SCREEN_MARGIN, |(rect, _)| rect.x)
-            });
+        .test_id("overlay-popup-container")
+        .role(AccessibilityRole::Group)
+        .label("Anchored suggestion popup")
+        .absolute()
+        .z_index(10)
+        .left(move || {
+            let left = resolve_popup_layout(state, geometry, font_size)
+                .map_or(POPUP_SCREEN_MARGIN, |(rect, _, canvas)| rect.x - canvas.x);
             px(pt_f32(left))
         })
-        .child(
-            view()
-                .test_id("overlay-popup-container")
-                .role(AccessibilityRole::Group)
-                .label("Anchored suggestion popup")
-                .w(px(pt_f32(PANEL_WIDTH)))
-                .h(move || {
-                    let height = state.with(|s| {
-                        s.active_popup_layout()
-                            .map_or(188.0, |(rect, _)| rect.height)
-                    });
-                    px(pt_f32(height))
-                })
-                .child(dynamic(move || {
-                    let payload = state.with(|s| {
-                        s.active_suggestion()
-                            .map(|item| FixPanelPayload::Suggestion(item.content.clone()))
-                            .unwrap_or_default()
-                    });
-                    let popup_signal = signal(payload);
-                    render_fix_panel(popup_signal, move |name, payload| {
-                        on_post(name, payload);
-                        if name == FIX_PANEL_POST_APPLY {
-                            state.update(OverlayPreviewState::apply_active);
-                        } else if name == FIX_PANEL_POST_DISMISS {
-                            state.update(OverlayPreviewState::dismiss_popup);
-                        }
-                    })
-                    .into_element()
-                })),
-        )
+        .top(move || {
+            let top = resolve_popup_layout(state, geometry, font_size)
+                .map_or(POPUP_SCREEN_MARGIN, |(rect, _, canvas)| rect.y - canvas.y);
+            px(pt_f32(top))
+        })
+        .w(move || {
+            let width = resolve_popup_layout(state, geometry, font_size)
+                .map_or(MIN_PANEL_WIDTH, |(rect, _, _)| rect.width);
+            px(pt_f32(width))
+        })
+        .h(move || {
+            let height = resolve_popup_layout(state, geometry, font_size)
+                .map_or(MIN_PANEL_HEIGHT, |(rect, _, _)| rect.height);
+            px(pt_f32(height))
+        })
+        .child(dynamic(move || {
+            let payload = state.with(|s| {
+                s.active_suggestion()
+                    .map(|item| FixPanelPayload::Suggestion(item.content.clone()))
+                    .unwrap_or_default()
+            });
+            let placement =
+                match resolve_popup_layout(state, geometry, font_size).map(|(_, p, _)| p) {
+                    Some(PopupPlacement::Above) => PanelPlacement::Above,
+                    Some(PopupPlacement::Below) | None => PanelPlacement::Below,
+                };
+            let popup_signal = signal(payload);
+            let placement_signal = signal(placement);
+            render_fix_panel_with_placement(
+                popup_signal,
+                placement_signal,
+                font_size,
+                move |name, payload| {
+                    on_post(name, payload);
+                    if name == FIX_PANEL_POST_APPLY {
+                        state.update(OverlayPreviewState::apply_active);
+                    } else if name == FIX_PANEL_POST_DISMISS {
+                        state.update(OverlayPreviewState::dismiss_popup);
+                    }
+                },
+            )
+            .into_element()
+        }))
 }
 
 #[cfg(test)]
 mod tests {
-    use slacker_ui::{POPUP_SCREEN_MARGIN, PopupPlacement};
+    use slacker_ui::{DEFAULT_UI_FONT_SIZE, POPUP_ANCHOR_GAP, POPUP_SCREEN_MARGIN, PopupPlacement};
 
-    use super::{OVERLAY_PREVIEW_WIDTH, OverlayPreviewState, overlay_fixture_specs};
+    use super::{
+        CANVAS_PAD_Y_PT, CHROME_HEIGHT_PT, OVERLAY_PREVIEW_WIDTH, OverlayPreviewState,
+        overlay_fixture_specs,
+    };
 
     fn fixture_by_id(id: &str) -> OverlayPreviewState {
         let spec = overlay_fixture_specs()
@@ -998,27 +1386,70 @@ mod tests {
     }
 
     #[test]
-    fn popup_placement_opens_below_and_flips_above_near_bottom_edge() {
-        let below = fixture_by_id("overlay-popup-replace");
-        let (below_rect, below_placement) = below
+    fn popup_placement_opens_above_and_flips_below_near_top_edge() {
+        let above = fixture_by_id("overlay-popup-replace");
+        let above_span = above.fixture().estimated_span_anchor(
+            above
+                .active_suggestion()
+                .expect("replace fixture should have active suggestion"),
+            DEFAULT_UI_FONT_SIZE,
+        );
+        let (above_rect, above_placement) = above
             .active_popup_layout()
             .expect("replace fixture should have open popup");
-        assert_eq!(below_placement, PopupPlacement::Below);
-        assert!(
-            below_rect.x >= POPUP_SCREEN_MARGIN
-                && below_rect.right() <= f64::from(OVERLAY_PREVIEW_WIDTH) - POPUP_SCREEN_MARGIN,
-            "expected popup horizontally clamped: {below_rect:?}"
-        );
-
-        let flipped = fixture_by_id("overlay-popup-flipped-above");
-        let (above_rect, above_placement) = flipped
-            .active_popup_layout()
-            .expect("flipped fixture should have open popup");
         assert_eq!(above_placement, PopupPlacement::Above);
+        assert!(
+            (above_rect.x - above_span.x).abs() < f64::EPSILON,
+            "expected above popup x ({}) aligned to span x ({})",
+            above_rect.x,
+            above_span.x
+        );
+        assert!(
+            (above_rect.top() - (above_span.y - POPUP_ANCHOR_GAP)).abs() < f64::EPSILON,
+            "expected above popup bottom ({}) directly above span top ({})",
+            above_rect.top(),
+            above_span.y
+        );
         assert!(
             above_rect.x >= POPUP_SCREEN_MARGIN
                 && above_rect.right() <= f64::from(OVERLAY_PREVIEW_WIDTH) - POPUP_SCREEN_MARGIN,
-            "expected flipped popup horizontally clamped: {above_rect:?}"
+            "expected popup horizontally clamped: {above_rect:?}"
+        );
+
+        let flipped = fixture_by_id("overlay-popup-flipped-below");
+        let below_span = flipped.fixture().estimated_span_anchor(
+            flipped
+                .active_suggestion()
+                .expect("flipped fixture should have active suggestion"),
+            DEFAULT_UI_FONT_SIZE,
+        );
+        let field_bottom =
+            CHROME_HEIGHT_PT + CANVAS_PAD_Y_PT + f64::from(flipped.fixture().visible_field_height);
+        let (below_rect, below_placement) = flipped
+            .active_popup_layout()
+            .expect("flipped fixture should have open popup");
+        assert_eq!(below_placement, PopupPlacement::Below);
+        assert!(
+            (below_rect.x - below_span.x).abs() < f64::EPSILON,
+            "expected below popup x ({}) aligned to span x ({})",
+            below_rect.x,
+            below_span.x
+        );
+        assert!(
+            (below_rect.y - (below_span.top() + POPUP_ANCHOR_GAP)).abs() < f64::EPSILON,
+            "expected below popup top ({}) directly below span bottom ({})",
+            below_rect.y,
+            below_span.top()
+        );
+        assert!(
+            below_rect.y < field_bottom,
+            "expected below popup top ({}) anchored to span, not pushed below enclosing field ({field_bottom})",
+            below_rect.y
+        );
+        assert!(
+            below_rect.x >= POPUP_SCREEN_MARGIN
+                && below_rect.right() <= f64::from(OVERLAY_PREVIEW_WIDTH) - POPUP_SCREEN_MARGIN,
+            "expected flipped popup horizontally clamped: {below_rect:?}"
         );
     }
 
@@ -1032,5 +1463,51 @@ mod tests {
         assert_ne!(dismissed.fixture().suggestions, []);
         assert!(!dismissed.is_popup_open());
         assert!(dismissed.is_dismissed());
+    }
+
+    #[test]
+    fn popup_layout_scales_for_large_font_sizes_and_clamps_to_viewport() {
+        let above = fixture_by_id("overlay-popup-replace");
+        let (default_rect, default_placement) = above
+            .active_popup_layout()
+            .expect("replace fixture should have open popup");
+        let (min_rect, min_placement) = above
+            .active_popup_layout_for_font_size(slacker_ui::MIN_UI_FONT_SIZE)
+            .expect("replace fixture should have open popup at min font");
+        assert_eq!(min_placement, default_placement);
+        assert_eq!(min_rect, default_rect);
+
+        let (max_rect, max_placement) = above
+            .active_popup_layout_for_font_size(slacker_ui::MAX_UI_FONT_SIZE)
+            .expect("replace fixture should have open popup at max font");
+        assert_eq!(max_placement, PopupPlacement::Above);
+        assert!(
+            max_rect.width > default_rect.width && max_rect.height > default_rect.height,
+            "expected max-font popup ({max_rect:?}) larger than default ({default_rect:?})"
+        );
+        assert!(
+            max_rect.x >= POPUP_SCREEN_MARGIN
+                && max_rect.right() <= f64::from(OVERLAY_PREVIEW_WIDTH) - POPUP_SCREEN_MARGIN,
+            "expected max-font popup horizontally clamped: {max_rect:?}"
+        );
+
+        let flipped = fixture_by_id("overlay-popup-flipped-below");
+        let (flipped_max_rect, flipped_max_placement) = flipped
+            .active_popup_layout_for_font_size(slacker_ui::MAX_UI_FONT_SIZE)
+            .expect("flipped fixture should have open popup at max font");
+        assert_eq!(flipped_max_placement, PopupPlacement::Below);
+        assert!(
+            flipped_max_rect.x >= POPUP_SCREEN_MARGIN
+                && flipped_max_rect.right()
+                    <= f64::from(OVERLAY_PREVIEW_WIDTH) - POPUP_SCREEN_MARGIN,
+            "expected max-font flipped popup horizontally clamped: {flipped_max_rect:?}"
+        );
+
+        // Non-finite font size falls back cleanly to default scale.
+        let (nan_rect, nan_placement) = above
+            .active_popup_layout_for_font_size(f32::NAN)
+            .expect("non-finite font size should still compute layout");
+        assert_eq!(nan_placement, default_placement);
+        assert_eq!(nan_rect, default_rect);
     }
 }

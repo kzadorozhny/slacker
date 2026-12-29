@@ -3,7 +3,7 @@
 - **Beads:** `slacker-xxx`
 - **Fixtures:** `crates/test/src/fixtures.rs` (`<view-kebab>-*`)
 - **Tier 1 Suite:** `crates/test/tests/<view_snake>.rs`
-- **Tier 2 Suite:** `crates/test/visual/<view-kebab>.test.ts`
+- **Tier 2 Suite:** `crates/test/visual/<view_snake>.test.ts`
 - **Status:**
   - [ ] `[OPEN]`
 

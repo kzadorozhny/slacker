@@ -29,8 +29,8 @@ use nsh_platform_macos::{
     },
     objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua,
-        NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType,
-        NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSWindow,
+        NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventPhase,
+        NSEventType, NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSWindow,
         NSWindowCollectionBehavior, NSWindowStyleMask,
     },
     objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, NSUserDefaults},
@@ -38,11 +38,12 @@ use nsh_platform_macos::{
 use objc2_application_services::{AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFAttributedString, CFRange, CFString, CFType};
 use objc2_core_graphics::CGColor;
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use slacker_ui::{
-    FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-    FIX_PANEL_POST_IGNORE, FixPanelContent, FixPanelPayload, FixPanelView, MIN_PANEL_HEIGHT,
-    PANEL_WIDTH, SuggestionContent, estimate_payload_height, fix_panel_capabilities,
+    FIX_PANEL_EVENT_SHOW, FIX_PANEL_EVENT_STEP_CHOICE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
+    FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE, FixPanelContent, FixPanelPayload, FixPanelView,
+    MIN_PANEL_HEIGHT, PANEL_WIDTH, PanelPlacement, SuggestionContent, estimate_payload_size,
+    fix_panel_capabilities,
 };
 
 use crate::{ax::copy_param, prefs::FixPanelTriggerMode};
@@ -50,13 +51,92 @@ use crate::{ax::copy_param, prefs::FixPanelTriggerMode};
 /// Initial panel width in integer points (shared with [`AppOptions`]).
 const PANEL_WIDTH_PT: i32 = 420;
 /// Minimum panel height in integer points (shared with [`AppOptions`]).
-const MIN_PANEL_HEIGHT_PT: i32 = 188;
-/// Gap between the anchored text field frame and the panel.
+const MIN_PANEL_HEIGHT_PT: i32 = 84;
+/// Gap between the anchored highlighted text span (or fallback field frame) and the panel.
 pub(crate) const ANCHOR_GAP: f64 = 8.0;
 /// Minimum inset from screen visible frame edges.
 pub(crate) const SCREEN_MARGIN: f64 = 8.0;
 /// macOS virtual key code for Escape (`kVK_Escape`).
 const ESCAPE_KEY_CODE: u16 = 53;
+/// Trackpad/precise-scroll point delta required to advance one dictionary pill.
+const PRECISE_SCROLL_THRESHOLD: f64 = 18.0;
+
+/// Whether an `NSEventType::ScrollWheel` event carries discrete notches or precise point deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollInputKind {
+    DiscreteNotch,
+    PreciseTrackpad,
+}
+
+/// Lifecycle phase of a scroll gesture relevant to pill stepping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollPhase {
+    Active,
+    Began,
+    Ended,
+    Momentum,
+}
+
+/// Converts mouse-wheel notches and precise trackpad deltas into discrete `+/-1` pill steps.
+#[derive(Debug, Default)]
+pub(crate) struct ScrollWheelStepper {
+    accum: Cell<f64>,
+}
+
+impl ScrollWheelStepper {
+    pub(crate) fn reset(&self) {
+        self.accum.set(0.0);
+    }
+
+    /// Processes a scroll event where positive `dy`/`dx` means stepping forward (next pill)
+    /// and negative means stepping backward (previous pill).
+    pub(crate) fn step(
+        &self,
+        kind: ScrollInputKind,
+        dx: f64,
+        dy: f64,
+        phase: ScrollPhase,
+    ) -> Option<i32> {
+        match phase {
+            ScrollPhase::Ended => {
+                self.accum.set(0.0);
+                return None;
+            }
+            ScrollPhase::Momentum => return None,
+            ScrollPhase::Began => self.accum.set(0.0),
+            ScrollPhase::Active => {}
+        }
+        let axis = if dy.abs() >= dx.abs() { dy } else { dx };
+        if !axis.is_finite() || axis == 0.0 {
+            return None;
+        }
+        match kind {
+            ScrollInputKind::DiscreteNotch => {
+                self.accum.set(0.0);
+                Some(if axis > 0.0 { 1 } else { -1 })
+            }
+            ScrollInputKind::PreciseTrackpad => {
+                let next = self.accum.get() + axis;
+                if next >= PRECISE_SCROLL_THRESHOLD {
+                    self.accum.set(
+                        (next - PRECISE_SCROLL_THRESHOLD)
+                            .clamp(0.0, PRECISE_SCROLL_THRESHOLD - 1.0),
+                    );
+                    Some(1)
+                } else if next <= -PRECISE_SCROLL_THRESHOLD {
+                    self.accum.set(
+                        (next + PRECISE_SCROLL_THRESHOLD)
+                            .clamp(-(PRECISE_SCROLL_THRESHOLD - 1.0), 0.0),
+                    );
+                    Some(-1)
+                } else {
+                    self.accum.set(next);
+                    None
+                }
+            }
+        }
+    }
+}
 
 static NEXT_PANEL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -155,8 +235,9 @@ pub(crate) fn select_screen_frame(anchor: Rect, screens: &[Rect]) -> Option<Rect
         .or_else(|| screens.first().copied())
 }
 
-/// Positions a panel of `panel_size` near `anchor`, preferring below then above,
-/// and clamping strictly inside `screen_visible` (inset by [`SCREEN_MARGIN`]).
+/// Positions a panel of `panel_size` near `anchor` (the highlighted/underlined text span rect,
+/// or the enclosing edit control's visible frame when no span rect exists), preferring above
+/// then below and clamping strictly inside `screen_visible` (inset by [`SCREEN_MARGIN`]).
 pub(crate) fn position_panel(
     anchor: Rect,
     panel_size: (f64, f64),
@@ -172,18 +253,18 @@ pub(crate) fn position_panel(
     let min_y = screen_visible.y + SCREEN_MARGIN;
     let max_y = screen_visible.top() - SCREEN_MARGIN - height;
 
-    let below_y = anchor.y - ANCHOR_GAP - height;
     let above_y = anchor.top() + ANCHOR_GAP;
+    let below_y = anchor.y - ANCHOR_GAP - height;
 
-    let space_below = (anchor.y - ANCHOR_GAP - min_y).max(0.0);
     let space_above = (screen_visible.top() - SCREEN_MARGIN - above_y).max(0.0);
+    let space_below = (anchor.y - ANCHOR_GAP - min_y).max(0.0);
 
-    let (preferred_y, placement) = if below_y >= min_y {
-        (below_y, Placement::Below)
-    } else if above_y <= max_y || space_above > space_below {
+    let (preferred_y, placement) = if above_y <= max_y {
         (above_y, Placement::Above)
-    } else {
+    } else if below_y >= min_y || space_below > space_above {
         (below_y, Placement::Below)
+    } else {
+        (above_y, Placement::Above)
     };
 
     let y = clamp_axis(preferred_y, min_y, max_y, screen_visible.y);
@@ -797,6 +878,7 @@ struct PanelState {
     target: RefCell<Option<PopupTarget>>,
     appearance: Cell<EditorAppearance>,
     pointer_inside: Cell<bool>,
+    scroll_stepper: ScrollWheelStepper,
     on_apply: RefCell<Option<ApplyCallback>>,
     on_copy: RefCell<Option<CopyCallback>>,
     on_dismiss: RefCell<Vec<DismissCallback>>,
@@ -809,6 +891,7 @@ impl PanelState {
         let monitors = self.monitors.borrow_mut().take_all();
         remove_monitors(monitors);
         *self.target.borrow_mut() = None;
+        self.scroll_stepper.reset();
         if self.pointer_inside.replace(false)
             && let Some(cb) = self.on_panel_hover.borrow().clone()
         {
@@ -887,6 +970,55 @@ impl PanelState {
         }
     }
 
+    /// Forwards scroll-wheel events over the visible panel in dictionary quick-pick mode
+    /// into [`FIX_PANEL_EVENT_STEP_CHOICE`], returning `true` when the event was consumed.
+    fn handle_scroll_wheel(&self, event: &NSEvent) -> bool {
+        if !self.panel.isVisible() {
+            return false;
+        }
+        let is_dictionary = self
+            .payload
+            .borrow()
+            .as_ref()
+            .is_some_and(FixPanelPayload::is_dictionary_choices);
+        if !is_dictionary {
+            return false;
+        }
+        let loc = NSEvent::mouseLocation();
+        if !self.is_point_in_panel(loc.x, loc.y) {
+            return false;
+        }
+        let raw_phase = event.phase();
+        let phase = if raw_phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+            ScrollPhase::Ended
+        } else if !event.momentumPhase().is_empty() {
+            ScrollPhase::Momentum
+        } else if raw_phase.contains(NSEventPhase::Began) {
+            ScrollPhase::Began
+        } else {
+            ScrollPhase::Active
+        };
+        let kind = if event.hasPreciseScrollingDeltas() {
+            ScrollInputKind::PreciseTrackpad
+        } else {
+            ScrollInputKind::DiscreteNotch
+        };
+        // AppKit's `scrollingDeltaY` is negative when scrolling down (next pill).
+        let step = self.scroll_stepper.step(
+            kind,
+            -event.scrollingDeltaX(),
+            -event.scrollingDeltaY(),
+            phase,
+        );
+        if let Some(delta) = step {
+            let _ = self
+                .app_view
+                .host()
+                .send(FIX_PANEL_EVENT_STEP_CHOICE, json!({ "delta": delta }));
+        }
+        true
+    }
+
     fn install_monitors(self: &Rc<Self>) {
         if self.monitors.borrow().local.is_some() {
             return;
@@ -894,7 +1026,8 @@ impl PanelState {
 
         let click_mask =
             NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
-        let local_mask = click_mask | NSEventMask::KeyDown | NSEventMask::MouseMoved;
+        let local_mask =
+            click_mask | NSEventMask::KeyDown | NSEventMask::MouseMoved | NSEventMask::ScrollWheel;
 
         let weak_local = Rc::downgrade(self);
         let local_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
@@ -908,6 +1041,11 @@ impl PanelState {
                     }
                     NSEventType::MouseMoved => {
                         state.update_pointer_hover();
+                    }
+                    NSEventType::ScrollWheel => {
+                        if state.handle_scroll_wheel(event) {
+                            return std::ptr::null_mut();
+                        }
                     }
                     NSEventType::KeyDown => {}
                     _ => {
@@ -1076,6 +1214,7 @@ impl FixPanel {
             target: RefCell::new(None),
             appearance: Cell::new(EditorAppearance::System),
             pointer_inside: Cell::new(false),
+            scroll_stepper: ScrollWheelStepper::default(),
             on_apply: RefCell::new(None),
             on_copy: RefCell::new(None),
             on_dismiss: RefCell::new(Vec::new()),
@@ -1188,15 +1327,20 @@ impl FixPanel {
         appearance: EditorAppearance,
     ) {
         self.set_editor_appearance(appearance);
-        let height = estimate_payload_height(&payload);
+        let (width, height) = estimate_payload_size(&payload);
         let screens = self.screen_visible_frames();
         let screen = select_screen_frame(anchor, &screens)
             .unwrap_or_else(|| Rect::new(0.0, 0.0, 1440.0, 900.0));
-        let (frame, _placement) = position_panel(anchor, (PANEL_WIDTH, height), screen);
+        let (frame, placement) = position_panel(anchor, (width, height), screen);
+        let ui_placement = match placement {
+            Placement::Below => PanelPlacement::Below,
+            Placement::Above => PanelPlacement::Above,
+        };
 
-        let json = payload.to_json();
+        let json = payload.to_json_with_placement(ui_placement);
         *self.state.payload.borrow_mut() = Some(payload);
         *self.state.target.borrow_mut() = target;
+        self.state.scroll_stepper.reset();
         // Best effort: the engine channel only rejects after shutdown or >256 queued events.
         let _ = self.state.app_view.host().send(FIX_PANEL_EVENT_SHOW, json);
 
@@ -1325,10 +1469,11 @@ fn with_panel_state(id: u64, f: impl FnOnce(&PanelState)) {
 mod tests {
     use super::{
         ANCHOR_GAP, DismissCause, EditorAppearance, FixPanelTriggerState, PANEL_WIDTH, Placement,
-        PointerPresence, PopupTarget, Rect, RgbaColor, SCREEN_MARGIN, TriggerAction,
-        appearance_from_colors, appearance_from_defaults, copy_with_feedback,
-        extract_active_suggestion, is_escape_key, is_point_inside, position_panel,
-        resolve_editor_appearance, select_screen_frame, should_dismiss_for_target_change,
+        PointerPresence, PopupTarget, Rect, RgbaColor, SCREEN_MARGIN, ScrollInputKind, ScrollPhase,
+        ScrollWheelStepper, TriggerAction, appearance_from_colors, appearance_from_defaults,
+        copy_with_feedback, extract_active_suggestion, is_escape_key, is_point_inside,
+        position_panel, resolve_editor_appearance, select_screen_frame,
+        should_dismiss_for_target_change,
     };
     use crate::prefs::FixPanelTriggerMode;
     use nsh_platform_macos::Appearance;
@@ -1357,15 +1502,27 @@ mod tests {
     }
 
     #[test]
-    fn places_below_anchor_when_room_available() {
+    fn places_above_anchor_when_room_available() {
         let anchor = Rect::new(300.0, 500.0, 400.0, 60.0);
         let (frame, placement) = position_panel(anchor, (PANEL_WIDTH, 180.0), PRIMARY);
 
-        assert_eq!(placement, Placement::Below, "expected panel below anchor");
+        assert_eq!(placement, Placement::Above, "expected panel above anchor");
         assert!(
             (frame.x - 300.0).abs() < f64::EPSILON,
             "expected left edge aligned with anchor"
         );
+        assert!(
+            (frame.y - (anchor.top() + ANCHOR_GAP)).abs() < f64::EPSILON,
+            "expected panel bottom separated by ANCHOR_GAP above anchor top"
+        );
+    }
+
+    #[test]
+    fn flips_below_anchor_when_near_top_edge() {
+        let anchor = Rect::new(300.0, 780.0, 400.0, 48.0);
+        let (frame, placement) = position_panel(anchor, (PANEL_WIDTH, 180.0), PRIMARY);
+
+        assert_eq!(placement, Placement::Below, "expected panel below anchor");
         assert!(
             (frame.top() - (anchor.y - ANCHOR_GAP)).abs() < f64::EPSILON,
             "expected panel top separated by ANCHOR_GAP below anchor bottom"
@@ -1373,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn flips_above_anchor_when_near_bottom_edge() {
+    fn stays_above_anchor_when_near_bottom_edge() {
         let anchor = Rect::new(300.0, 40.0, 400.0, 48.0);
         let (frame, placement) = position_panel(anchor, (PANEL_WIDTH, 180.0), PRIMARY);
 
@@ -1722,5 +1879,35 @@ mod tests {
             }))),
             None
         );
+    }
+
+    #[test]
+    fn scroll_wheel_stepper_handles_notches_trackpad_threshold_and_momentum() {
+        use ScrollInputKind::{DiscreteNotch, PreciseTrackpad};
+        use ScrollPhase::{Active, Began, Ended, Momentum};
+
+        let stepper = ScrollWheelStepper::default();
+
+        // Discrete mouse wheel notches step immediately (one notch = one step).
+        assert_eq!(stepper.step(DiscreteNotch, 0.0, 1.0, Active), Some(1));
+        assert_eq!(stepper.step(DiscreteNotch, 0.0, -1.0, Active), Some(-1));
+        assert_eq!(stepper.step(DiscreteNotch, 0.0, 0.0, Active), None);
+        assert_eq!(stepper.step(DiscreteNotch, 0.0, f64::NAN, Active), None);
+
+        // Precise trackpad deltas accumulate across small events until threshold.
+        assert_eq!(stepper.step(PreciseTrackpad, 0.0, 8.0, Began), None);
+        assert_eq!(stepper.step(PreciseTrackpad, 0.0, 8.0, Active), None);
+        assert_eq!(stepper.step(PreciseTrackpad, 0.0, 4.0, Active), Some(1));
+
+        // Momentum phase is ignored so inertia does not overshoot pills.
+        assert_eq!(stepper.step(PreciseTrackpad, 0.0, 30.0, Momentum), None);
+
+        // Gesture end clears accumulated remainder.
+        assert_eq!(stepper.step(PreciseTrackpad, 0.0, 12.0, Active), None);
+        assert_eq!(stepper.step(PreciseTrackpad, 0.0, 0.0, Ended), None);
+        assert_eq!(stepper.step(PreciseTrackpad, 0.0, 10.0, Active), None);
+
+        // Horizontal scroll works when dominant.
+        assert_eq!(stepper.step(PreciseTrackpad, -20.0, 0.0, Began), Some(-1));
     }
 }

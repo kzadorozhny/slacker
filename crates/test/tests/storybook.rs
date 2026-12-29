@@ -18,6 +18,45 @@ fn storybook_viewport() -> nsh_core::geometry::Size<nsh_core::geometry::Points> 
     viewport(1080.0, 760.0)
 }
 
+/// Runs [`assert_clean_layout`] allowing the floating `overlay-popup-container`
+/// to overlap the simulated target text field while still verifying that the
+/// popup itself has non-zero bounds inside `overlay-canvas` and all of its
+/// internal children pass every layout invariant.
+fn assert_clean_storybook_layout(
+    screen: &nsh_testing::Screen,
+    size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+) {
+    assert_clean_layout(
+        screen,
+        size,
+        &LayoutLintOptions {
+            ignored_test_ids: vec!["overlay-popup-container"],
+            ..LayoutLintOptions::default()
+        },
+    );
+    let nodes = screen.layout_nodes();
+    if let Some(popup) = nodes
+        .iter()
+        .find(|node| node.test_id.as_deref() == Some("overlay-popup-container"))
+    {
+        let canvas = find_layout_node(&nodes, "overlay-canvas");
+        assert!(
+            popup.bounds.size.width.0 > 0.0 && popup.bounds.size.height.0 > 0.0,
+            "floating popup must have non-zero size: {:?}",
+            popup.bounds
+        );
+        assert!(
+            popup.bounds.left().0 >= canvas.bounds.left().0 - LAYOUT_TOLERANCE
+                && popup.bounds.top().0 >= canvas.bounds.top().0 - LAYOUT_TOLERANCE
+                && popup.bounds.right().0 <= canvas.bounds.right().0 + LAYOUT_TOLERANCE
+                && popup.bounds.bottom().0 <= canvas.bounds.bottom().0 + LAYOUT_TOLERANCE,
+            "floating popup {:?} overflows overlay-canvas {:?}",
+            popup.bounds,
+            canvas.bounds
+        );
+    }
+}
+
 #[test]
 fn storybook_passes_layout_contrast_a11y_and_theme_toggle() {
     let size = storybook_viewport();
@@ -57,7 +96,7 @@ fn storybook_passes_layout_contrast_a11y_and_theme_toggle() {
     );
     let (_, light_stage_bg) = assert_text_contrast(
         app.screen(),
-        "id:storybook-toolbar >> text:Ready",
+        "id:storybook-toolbar >> text:No issues",
         "id:storybook-toolbar",
         WCAG_AA_NORMAL,
         "Storybook Light toolbar title",
@@ -78,7 +117,7 @@ fn storybook_passes_layout_contrast_a11y_and_theme_toggle() {
     );
     let (_, dark_stage_bg) = assert_text_contrast(
         app.screen(),
-        "id:storybook-toolbar >> text:Ready",
+        "id:storybook-toolbar >> text:No issues",
         "id:storybook-toolbar",
         WCAG_AA_NORMAL,
         "Storybook Dark toolbar title",
@@ -108,7 +147,7 @@ fn storybook_logs_all_host_actions_and_clears_log() {
 
     app.press("id:storybook-fixture-fix-panel-suggestion-replace")
         .expect("select suggestion replace fixture");
-    app.wait_for("Suggested fix")
+    app.wait_for("Spelling")
         .expect("expected suggestion card rendered");
 
     app.press("role:button[Apply suggested fix]")
@@ -177,7 +216,7 @@ fn storybook_steps_through_every_fixture_at_target_viewport() {
             fixture.viewport_height,
             frame.bounds.size
         );
-        assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+        assert_clean_storybook_layout(app.screen(), size);
 
         if idx + 1 < fixtures.len() {
             app.press("id:storybook-next")
@@ -330,13 +369,23 @@ fn storybook_overlay_preview_interactive_select_apply_and_dismiss() {
     // Click first underline to open real FixPanelView suggestion card.
     app.press("id:overlay-underline-0")
         .expect("press first underline bar");
-    app.wait_for("Suggested fix")
+    app.wait_for("Spelling")
         .expect("expected anchored suggestion popup opened");
-    assert!(app.shows("recieve"), "expected original typo shown");
+    // Single-word replacement renders as a letter-level inline diff ("recieve" -> "receive").
     assert!(
-        app.screen().texts().iter().any(|t| t.contains("receive")),
-        "expected replacement shown: {:?}",
+        app.shows("recieive"),
+        "expected letter-level diff shown: {:?}",
         app.screen().texts()
+    );
+    assert!(
+        app.screen()
+            .span_style("id:fix-panel-apply >> id:fix-panel-original")
+            .is_ok()
+            && app
+                .screen()
+                .span_style("id:fix-panel-apply >> id:fix-panel-replacement")
+                .is_ok(),
+        "expected removed/added letter spans inside Apply row"
     );
 
     app.press("role:button[Apply suggested fix]")
@@ -347,7 +396,7 @@ fn storybook_overlay_preview_interactive_select_apply_and_dismiss() {
     // Click deletion underline and dismiss popup; underlines stay visible.
     app.press("id:overlay-underline-2")
         .expect("press deletion underline bar");
-    app.wait_for("Suggested fix")
+    app.wait_for("Suggestion")
         .expect("expected deletion suggestion popup opened");
     app.press("role:button[Close]")
         .expect("press Close in anchored suggestion popup");
@@ -366,7 +415,7 @@ fn storybook_overlay_preview_interactive_select_apply_and_dismiss() {
 }
 
 #[test]
-fn storybook_overlay_preview_anchors_popup_below_and_flips_above() {
+fn storybook_overlay_preview_anchors_popup_above_and_flips_below() {
     let size = storybook_viewport();
     let mut app = start_core_text(
         Root::of::<StorybookView>(),
@@ -376,14 +425,14 @@ fn storybook_overlay_preview_anchors_popup_below_and_flips_above() {
     );
 
     app.press("id:storybook-fixture-overlay-popup-replace")
-        .expect("select below-anchored popup fixture");
-    app.wait_for("Popup below span")
-        .expect("expected below placement status");
-    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+        .expect("select above-anchored popup fixture");
+    app.wait_for("Popup above span")
+        .expect("expected above placement status");
+    assert_clean_storybook_layout(app.screen(), size);
 
-    let below_nodes = app.screen().layout_nodes();
-    let below_field = find_layout_node(&below_nodes, "overlay-target-field");
-    let below_popup = find_layout_node(&below_nodes, "overlay-popup-container");
+    let above_nodes = app.screen().layout_nodes();
+    let above_span = find_layout_node(&above_nodes, "overlay-underline-0");
+    let above_popup = find_layout_node(&above_nodes, "overlay-popup-container");
     let gap = {
         #[expect(
             clippy::as_conversions,
@@ -395,26 +444,48 @@ fn storybook_overlay_preview_anchors_popup_below_and_flips_above() {
         }
     };
     assert!(
-        below_popup.bounds.top().0 >= below_field.bounds.bottom().0 + gap - LAYOUT_TOLERANCE,
-        "expected popup below field: field={:?}, popup={:?}",
-        below_field.bounds,
-        below_popup.bounds
+        (above_popup.bounds.bottom().0 - (above_span.bounds.top().0 - gap)).abs()
+            <= LAYOUT_TOLERANCE,
+        "expected above popup bottom directly above underlined span (gap={gap}): span={:?}, popup={:?}",
+        above_span.bounds,
+        above_popup.bounds
+    );
+    assert!(
+        (above_popup.bounds.left().0 - above_span.bounds.left().0).abs() <= LAYOUT_TOLERANCE,
+        "expected above popup left aligned to underlined span left: span={:?}, popup={:?}",
+        above_span.bounds,
+        above_popup.bounds
     );
 
-    app.press("id:storybook-fixture-overlay-popup-flipped-above")
-        .expect("select flipped-above popup fixture");
-    app.wait_for("Popup flipped above span")
-        .expect("expected above placement status");
-    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+    app.press("id:storybook-fixture-overlay-popup-flipped-below")
+        .expect("select flipped-below popup fixture");
+    app.wait_for("Popup flipped below span")
+        .expect("expected below placement status");
+    assert_clean_storybook_layout(app.screen(), size);
 
-    let above_nodes = app.screen().layout_nodes();
-    let above_field = find_layout_node(&above_nodes, "overlay-target-field");
-    let above_popup = find_layout_node(&above_nodes, "overlay-popup-container");
+    let below_nodes = app.screen().layout_nodes();
+    let below_field = find_layout_node(&below_nodes, "overlay-target-field");
+    let below_span = find_layout_node(&below_nodes, "overlay-underline-0");
+    let below_popup = find_layout_node(&below_nodes, "overlay-popup-container");
     assert!(
-        above_popup.bounds.bottom().0 <= above_field.bounds.top().0 - gap + LAYOUT_TOLERANCE,
-        "expected popup flipped above field: field={:?}, popup={:?}",
-        above_field.bounds,
-        above_popup.bounds
+        (below_popup.bounds.top().0 - (below_span.bounds.bottom().0 + gap)).abs()
+            <= LAYOUT_TOLERANCE,
+        "expected below popup top directly below underlined span (gap={gap}): span={:?}, popup={:?}",
+        below_span.bounds,
+        below_popup.bounds
+    );
+    assert!(
+        (below_popup.bounds.left().0 - below_span.bounds.left().0).abs() <= LAYOUT_TOLERANCE,
+        "expected below popup left aligned to underlined span left: span={:?}, popup={:?}",
+        below_span.bounds,
+        below_popup.bounds
+    );
+    assert!(
+        below_popup.bounds.top().0 < below_field.bounds.bottom().0,
+        "expected below popup anchored to underlined span, not pushed below enclosing field: field={:?}, span={:?}, popup={:?}",
+        below_field.bounds,
+        below_span.bounds,
+        below_popup.bounds
     );
 }
 
@@ -577,7 +648,7 @@ fn assert_chrome_font_scale_and_contrast(
         &format!("{label} sidebar heading"),
     );
     assert_font_pt(
-        span_font_size(screen, "id:storybook-toolbar >> text:Ready"),
+        span_font_size(screen, "id:storybook-toolbar >> text:No issues"),
         base_pt,
         &format!("{label} toolbar title"),
     );
@@ -606,7 +677,7 @@ fn assert_chrome_font_scale_and_contrast(
     );
     assert_text_contrast(
         screen,
-        "id:storybook-toolbar >> text:Ready",
+        "id:storybook-toolbar >> text:No issues",
         "id:storybook-toolbar",
         WCAG_AA_NORMAL,
         &format!("{label} toolbar title"),
@@ -643,26 +714,16 @@ fn assert_preview_ui_font_scale(
 ) {
     let scale = UiTypeScale::new(base_pt);
 
-    // Editor preview
-    app.press("id:storybook-fixture-editor-default")
-        .expect("select editor fixture");
-    app.wait_for("Ready — press ⌃⌥G in an enabled app")
-        .expect("expected editor fixture rendered");
-    assert_font_pt(
-        span_font_size(app.screen(), "id:storybook-viewport-frame >> text:Slacker"),
-        scale.title(),
-        &format!("{label} editor title"),
-    );
-    assert_font_pt(
-        span_font_size(app.screen(), "id:storybook-viewport-frame >> text:⌃⌥G"),
-        scale.body(),
-        &format!("{label} editor hint"),
-    );
+    // Chrome scale check on initial Active Editor Overlay fixture.
+    app.press("id:storybook-fixture-overlay-no-issues")
+        .expect("select initial overlay fixture");
+    app.wait_for("Notes — Draft")
+        .expect("expected initial overlay fixture rendered");
     assert_chrome_font_scale_and_contrast(
         app.screen(),
         size,
         DEFAULT_UI_FONT_SIZE,
-        &format!("{label} chrome on editor"),
+        &format!("{label} chrome on overlay"),
     );
 
     // FixPanel preview
@@ -671,12 +732,9 @@ fn assert_preview_ui_font_scale(
     app.wait_for("Mention protected")
         .expect("expected fix panel fixture rendered");
     assert_font_pt(
-        span_font_size(
-            app.screen(),
-            "id:fix-panel-header >> text:Mention protected",
-        ),
+        span_font_size(app.screen(), "id:fix-panel-meta >> text:Mention protected"),
         scale.meta(),
-        &format!("{label} fix panel title"),
+        &format!("{label} fix panel meta label"),
     );
     assert_font_pt(
         span_font_size(app.screen(), "id:fix-panel-body >> text:Hi @alice"),
@@ -713,11 +771,11 @@ fn assert_preview_ui_font_scale(
         &format!("{label} settings placeholder heading"),
     );
 
-    // Restore Editor fixture so toolbar title matches "Ready" for subsequent assertions.
-    app.press("id:storybook-fixture-editor-default")
-        .expect("restore editor fixture");
-    app.wait_for("Ready — press ⌃⌥G in an enabled app")
-        .expect("expected editor fixture restored");
+    // Restore initial overlay fixture so toolbar title matches "No issues" for subsequent assertions.
+    app.press("id:storybook-fixture-overlay-no-issues")
+        .expect("restore initial overlay fixture");
+    app.wait_for("Notes — Draft")
+        .expect("expected initial overlay fixture restored");
 }
 
 #[test]
@@ -803,12 +861,166 @@ fn storybook_all_fixtures_fit_cleanly_at_max_font_size() {
     for idx in 0..total {
         app.wait_for(&format!("{} / {total}", idx + 1))
             .expect("expected toolbar position updated at max font size");
-        assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+        assert_clean_storybook_layout(app.screen(), size);
         if idx + 1 < total {
             app.press("id:storybook-next")
                 .expect("press Next button at max font size");
         }
     }
+}
+
+fn assert_popup_diff_font_scale(screen: &nsh_testing::Screen, scale: UiTypeScale, label: &str) {
+    for (selector, what) in [
+        ("id:fix-panel-original", "original"),
+        ("id:fix-panel-replacement", "replacement"),
+    ] {
+        assert_font_pt(
+            span_font_size(screen, &format!("id:overlay-popup-container >> {selector}")),
+            scale.body(),
+            &format!("{label} anchored fix panel {what}"),
+        );
+    }
+}
+
+fn assert_overlay_preview_font_scale(
+    app: &mut nsh_testing::Headless,
+    size: nsh_core::geometry::Size<nsh_core::geometry::Points>,
+    base_pt: f32,
+    label: &str,
+) {
+    let scale = UiTypeScale::new(base_pt);
+
+    app.press("id:storybook-fixture-overlay-popup-replace")
+        .expect("select overlay popup replace fixture");
+    app.wait_for("Popup above span")
+        .expect("expected above-anchored overlay popup rendered");
+    assert_font_pt(
+        span_font_size(app.screen(), "id:overlay-app-chrome >> text:Notes — Draft"),
+        scale.secondary(),
+        &format!("{label} overlay chrome title"),
+    );
+    assert_font_pt(
+        span_font_size(
+            app.screen(),
+            "id:overlay-chrome-status >> text:Popup above span",
+        ),
+        scale.meta(),
+        &format!("{label} overlay chrome status"),
+    );
+    assert_font_pt(
+        span_font_size(
+            app.screen(),
+            "id:overlay-target-field >> text:Please review",
+        ),
+        scale.body(),
+        &format!("{label} overlay field plain text"),
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), "id:overlay-underline-0 >> text:teh"),
+        scale.body(),
+        &format!("{label} overlay underlined text"),
+    );
+    assert_font_pt(
+        span_font_size(app.screen(), "id:overlay-popup-container >> text:Spelling"),
+        scale.meta(),
+        &format!("{label} anchored fix panel meta"),
+    );
+    assert_popup_diff_font_scale(app.screen(), scale, label);
+    assert_font_pt(
+        span_font_size(app.screen(), "id:overlay-popup-container >> text:×"),
+        scale.body(),
+        &format!("{label} anchored fix panel close button"),
+    );
+    assert_clean_storybook_layout(app.screen(), size);
+
+    app.press("id:storybook-fixture-overlay-rich-draft")
+        .expect("select overlay rich draft fixture");
+    app.wait_for("@alice")
+        .expect("expected rich draft mention chip rendered");
+    assert_font_pt(
+        span_font_size(app.screen(), "id:overlay-mention >> text:@alice"),
+        scale.secondary(),
+        &format!("{label} overlay mention chip"),
+    );
+    assert_font_pt(
+        span_font_size(
+            app.screen(),
+            "id:overlay-attachment >> text:overlay-spec.pdf",
+        ),
+        scale.secondary(),
+        &format!("{label} overlay attachment chip"),
+    );
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    app.press("id:storybook-fixture-overlay-popup-flipped-below")
+        .expect("select overlay flipped-below popup fixture");
+    app.wait_for("Popup flipped below span")
+        .expect("expected flipped-below overlay popup rendered");
+    assert_font_pt(
+        span_font_size(app.screen(), "id:overlay-popup-container >> text:Spelling"),
+        scale.meta(),
+        &format!("{label} flipped-below fix panel meta"),
+    );
+    assert_font_pt(
+        span_font_size(
+            app.screen(),
+            "id:overlay-popup-container >> id:fix-panel-original",
+        ),
+        scale.body(),
+        &format!("{label} flipped-below fix panel original"),
+    );
+    assert_clean_storybook_layout(app.screen(), size);
+
+    assert_font_pt(
+        span_font_size(
+            app.screen(),
+            "id:storybook-sidebar >> text:Slacker Storybook",
+        ),
+        DEFAULT_UI_FONT_SIZE,
+        &format!("{label} storybook sidebar heading stays fixed"),
+    );
+}
+
+#[test]
+fn storybook_font_size_controls_scale_active_editor_overlay_preview() {
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    assert_overlay_preview_font_scale(
+        &mut app,
+        size,
+        StorybookState::DEFAULT_FONT_SIZE,
+        "Overlay default UI font",
+    );
+
+    for _ in 0..2 {
+        app.press("id:storybook-font-decrease")
+            .expect("decrease font size to minimum");
+    }
+    assert_font_buttons_state(app.screen(), FontControlBounds::AtMin);
+    assert_overlay_preview_font_scale(
+        &mut app,
+        size,
+        StorybookState::MIN_FONT_SIZE,
+        "Overlay min UI font",
+    );
+
+    for _ in 0..6 {
+        app.press("id:storybook-font-increase")
+            .expect("increase font size to maximum");
+    }
+    assert_font_buttons_state(app.screen(), FontControlBounds::AtMax);
+    assert_overlay_preview_font_scale(
+        &mut app,
+        size,
+        StorybookState::MAX_FONT_SIZE,
+        "Overlay max UI font",
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -873,8 +1085,8 @@ fn storybook_sidebar_sections_collapse_expand_and_contrast() {
 
     let (light_header_text, light_header_bg) = assert_text_contrast(
         app.screen(),
-        "id:storybook-group-editor >> text:Editor",
-        "id:storybook-group-editor",
+        "id:storybook-group-active-editor-overlay >> text:Active Editor Overlay",
+        "id:storybook-group-active-editor-overlay",
         WCAG_AA_NORMAL,
         "Storybook Light sidebar group header",
     );
@@ -909,7 +1121,7 @@ fn storybook_sidebar_sections_collapse_expand_and_contrast() {
     let a11y_light = accessibility_tree(app.screen(), None).expect("light a11y root");
     assert_labeled_controls(&a11y_light);
 
-    // Stepping forward from Editor (fixture 0) lands on Active Editor Overlay and auto-expands it.
+    // Stepping forward within the collapsed Active Editor Overlay section auto-expands it.
     app.press("id:storybook-next")
         .expect("step next into collapsed Active Editor Overlay section");
     app.wait_for(&format!("2 / {}", fixtures.len()))
@@ -949,8 +1161,8 @@ fn storybook_sidebar_sections_collapse_expand_and_contrast() {
 
     let (dark_header_text, dark_header_bg) = assert_text_contrast(
         app.screen(),
-        "id:storybook-group-editor >> text:Editor",
-        "id:storybook-group-editor",
+        "id:storybook-group-active-editor-overlay >> text:Active Editor Overlay",
+        "id:storybook-group-active-editor-overlay",
         WCAG_AA_NORMAL,
         "Storybook Dark sidebar group header",
     );
@@ -975,23 +1187,23 @@ fn storybook_sidebar_auto_expands_collapsed_section_on_keyboard_wrap() {
         HostChannel::new(),
     );
     mac_app
-        .press("id:storybook-group-menu-bar")
-        .expect("collapse Menu Bar section");
+        .press("id:storybook-group-settings")
+        .expect("collapse Settings section");
     assert_group_header_state(
         mac_app.screen(),
-        FixtureSurface::MenuBar,
+        FixtureSurface::Settings,
         SectionState::Collapsed,
     );
 
     mac_app
         .press_key("alt+up")
-        .expect("alt+up wraps to last fixture in Menu Bar section");
+        .expect("alt+up wraps to last fixture in Settings section");
     mac_app
         .wait_for(&format!("{} / {}", fixtures.len(), fixtures.len()))
         .expect("expected wrapped position on last fixture");
     assert_group_header_state(
         mac_app.screen(),
-        FixtureSurface::MenuBar,
+        FixtureSurface::Settings,
         SectionState::Expanded,
     );
 }

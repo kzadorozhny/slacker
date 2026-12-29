@@ -1,51 +1,78 @@
 //! Pure NSH view and payload types for the non-activating floating fix panel.
 
+use std::cell::Cell;
+
 use nsh_base::{button, theme};
 use nsh_core::{
     EllipsizeMode, LiveRegion,
     access::Capabilities,
-    element::{AdaptiveColor, Signal},
+    element::{AdaptiveColor, LinkedSignal, Signal, linked_signal},
     prelude::{
         AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
-        ParentElement, Styled, component, dynamic, effect, host_post, on_host_event, px, signal,
-        text, view, when,
+        MouseEvent, ParentElement, Styled, WheelDelta, WheelEvent, component, dynamic, host_post,
+        on_host_event, px, signal, text, view, when,
     },
 };
 use serde_json::{Value as JsonValue, json};
 
-use crate::typography::{DEFAULT_UI_FONT_SIZE, type_scale};
+use crate::{
+    icon_button::{IconButton, IconButtonState},
+    typography::{DEFAULT_UI_FONT_SIZE, UiTypeScale, type_scale},
+};
 
-/// Default panel width in `AppKit` points.
+/// Minimum content-fitted panel width in `AppKit` points.
+pub const MIN_PANEL_WIDTH: f64 = 260.0;
+/// Maximum panel width in `AppKit` points.
 pub const PANEL_WIDTH: f64 = 420.0;
 /// Minimum panel height in `AppKit` points.
-pub const MIN_PANEL_HEIGHT: f64 = 188.0;
+pub const MIN_PANEL_HEIGHT: f64 = 84.0;
 /// Maximum panel height in `AppKit` points.
-pub const MAX_PANEL_HEIGHT: f64 = 320.0;
-/// Maximum number of dictionary quick-pick replacement pills rendered at once.
+pub const MAX_PANEL_HEIGHT: f64 = 260.0;
+/// Maximum number of dictionary quick-pick replacement rows rendered at once.
 pub const MAX_DICTIONARY_CHOICES: usize = 5;
 /// Maximum number of wrapped lines rendered in diff and fallback previews.
 pub const MAX_PREVIEW_LINES: u32 = 4;
 
-/// Estimated characters per wrapped line inside the preview body.
-const APPROX_CHARS_PER_LINE: usize = 52;
-/// Estimated characters per pill row before wrapping.
-const APPROX_CHOICE_CHARS_PER_ROW: usize = 36;
-/// Vertical chrome (header, status block, footer, padding, gaps) excluding body text.
-const BASE_CHROME_HEIGHT: f64 = 168.0;
-/// Vertical padding added when a secondary detail line is present.
-const DETAIL_EXTRA_HEIGHT: f64 = 20.0;
-/// Estimated line height of the body text in points.
-const BODY_LINE_HEIGHT: f64 = 20.0;
+/// Conservative average glyph width for `14pt` body text.
+const AVG_BODY_CHAR_PT: f64 = 7.6;
+/// Conservative average glyph width for `10pt` metadata text.
+const AVG_META_CHAR_PT: f64 = 6.2;
+/// Horizontal padding and border chrome outside band content (`px(10) * 2 + 1pt border * 2`).
+const CARD_CHROME_X_PT: f64 = 22.0;
+/// Width reserved for a single icon button (`⊘` or `[×]`) plus horizontal gap.
+const ICON_BUTTON_WITH_GAP_PT: f64 = 34.0;
+/// Width reserved for the fallback `Copy` button plus horizontal gap.
+const COPY_WITH_GAP_PT: f64 = 68.0;
+/// Width reserved for the `< / >` variant stepper buttons plus gaps.
+const STEPPERS_WITH_GAP_PT: f64 = 64.0;
+/// Trackpad/precise-scroll delta threshold (in points) for stepping one dictionary choice row.
+const WHEEL_POINTS_THRESHOLD: f32 = 18.0;
+/// Width reserved for the semantic accent dot and gap inside the metadata band.
+const DOT_WITH_GAP_PT: f64 = 16.0;
+/// Minimum vertical height of a single dictionary choice row.
+const CHOICE_ROW_HEIGHT_PT: f64 = 28.0;
+/// Vertical gap between stacked dictionary choice rows.
+const CHOICE_ROW_GAP_PT: f64 = 4.0;
+/// Extra horizontal padding added by tinted removed/added diff spans.
+const DIFF_SPAN_EXTRA_X_PT: f64 = 16.0;
+/// Vertical chrome (outer borders, divider, action pad, meta pad, meta min height, rounding slack).
+const BASE_CHROME_HEIGHT: f64 = 58.0;
+/// Estimated line height of plain fallback body text in points.
+const FALLBACK_LINE_HEIGHT: f64 = 20.0;
+/// Estimated line height of inline diff body text (accounting for tinted span padding).
+const DIFF_LINE_HEIGHT: f64 = 22.0;
 /// Extra vertical padding inside the clickable diff button container.
-const DIFF_BUTTON_PADDING_Y: f64 = 8.0;
-/// Estimated row height of a dictionary quick-pick pill row including gap.
-const PILL_ROW_HEIGHT: f64 = 34.0;
+const DIFF_BUTTON_PADDING_Y: f64 = 10.0;
+/// Horizontal padding inside the clickable diff/choice button container.
+const DIFF_BUTTON_PADDING_X: f64 = 16.0;
 /// Safety cap on `orig_words.len() * repl_words.len()` for LCS word-level diffing.
 const MAX_LCS_CELLS: usize = 25_000;
 
 /// Host-to-NSH event updating the displayed suggestion or fallback/review payload.
 pub const FIX_PANEL_EVENT_SHOW: &str = "fix_panel.show";
-/// NSH-to-host post fired when the user applies a suggestion or dictionary pill.
+/// Host-to-NSH event stepping the active dictionary choice (`{ "delta": 1 | -1 }`).
+pub const FIX_PANEL_EVENT_STEP_CHOICE: &str = "fix_panel.step_choice";
+/// NSH-to-host post fired when the user applies a suggestion or dictionary choice.
 pub const FIX_PANEL_POST_APPLY: &str = "fix_panel.apply";
 /// NSH-to-host post fired when the user presses Copy in fallback mode.
 pub const FIX_PANEL_POST_COPY: &str = "fix_panel.copy";
@@ -54,9 +81,9 @@ pub const FIX_PANEL_POST_DISMISS: &str = "fix_panel.dismiss";
 /// NSH-to-host post fired when the user soft-ignores a suggestion.
 pub const FIX_PANEL_POST_IGNORE: &str = "fix_panel.ignore";
 
-// Opaque Light/Dark semantic tokens for diff spans, hover states, pills, and accent dots.
+// Opaque Light/Dark semantic tokens for diff spans, hover/active row surfaces, and accent dots.
 // Tint backgrounds are opaque sRGB blended over popover (#FFFFFF light / #171717 dark)
-// so WCAG contrast checks on span_style() are exact without alpha compositing.
+// so WCAG contrast checks on span_style() / view_style() are exact without alpha compositing.
 const DIFF_REMOVED_FG: AdaptiveColor = AdaptiveColor::rgb(0x99_1B_1B, 0xFC_A5_A5);
 const DIFF_REMOVED_BG: AdaptiveColor = AdaptiveColor::rgb(0xFE_E2_E2, 0x45_1A_1A);
 const DIFF_ADDED_FG: AdaptiveColor = AdaptiveColor::rgb(0x16_65_34, 0x86_EF_AC);
@@ -65,120 +92,255 @@ const DIFF_ADDED_BG: AdaptiveColor = AdaptiveColor::rgb(0xDC_FC_E7, 0x14_33_22);
 const INTERACTIVE_HOVER_BG: AdaptiveColor = AdaptiveColor::rgb(0xF3_F4_F6, 0x26_26_26);
 const INTERACTIVE_ACTIVE_BG: AdaptiveColor = AdaptiveColor::rgb(0xE5_E7_EB, 0x33_33_33);
 
-const PILL_FG: AdaptiveColor = AdaptiveColor::rgb(0x18_18_1B, 0xFA_FA_FA);
-const PILL_BG: AdaptiveColor = AdaptiveColor::rgb(0xF4_F4_F5, 0x27_27_2A);
-const PILL_BORDER: AdaptiveColor = AdaptiveColor::rgb(0xD4_D4_D8, 0x3F_3F_46);
-const PILL_HOVER_BG: AdaptiveColor = AdaptiveColor::rgb(0xE4_E4_E7, 0x3F_3F_46);
-const PILL_HOVER_BORDER: AdaptiveColor = AdaptiveColor::rgb(0xA1_A1_AA, 0x52_52_5B);
-
 const DOT_SUGGESTION: AdaptiveColor = AdaptiveColor::rgb(0x25_63_EB, 0x60_A5_FA);
 const DOT_AI_REWRITE: AdaptiveColor = AdaptiveColor::rgb(0x7C_3A_ED, 0xA7_8B_FA);
 const DOT_BLOCKED: AdaptiveColor = AdaptiveColor::rgb(0xDC_26_26, 0xF8_71_71);
 const DOT_REVIEW: AdaptiveColor = AdaptiveColor::rgb(0xD9_77_06, 0xFB_BF_24);
 const DOT_OUTDATED: AdaptiveColor = AdaptiveColor::rgb(0x6B_72_80, 0x9C_A3_AF);
 
-fn wrapped_line_count(value: &str) -> usize {
+/// Orientation of the two-band fix panel relative to the anchored underlined word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PanelPlacement {
+    /// Popover sits above the underlined word (default): metadata band on top, action band on bottom.
+    #[default]
+    Above,
+    /// Popover sits below the underlined word: action band on top, metadata band on bottom.
+    Below,
+}
+
+impl PanelPlacement {
+    /// Wire tag serialized under `"placement"` in `fix_panel.show` JSON payloads.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Below => "below",
+            Self::Above => "above",
+        }
+    }
+
+    /// Parses a wire tag, returning `None` for unrecognized values.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "below" => Some(Self::Below),
+            "above" => Some(Self::Above),
+            _ => None,
+        }
+    }
+}
+
+/// Single-line suggestion / dictionary choice row height in points for `scale`.
+///
+/// Matches the hit-test width of `id:fix-panel-ignore` (`⊘`) so single-line rows
+/// yield a square `single_line_row_height × single_line_row_height` ignore target,
+/// while multiline suggestions keep that width and stretch vertically to fill the row.
+fn single_line_row_height(scale: UiTypeScale) -> f32 {
+    scale
+        .control_height()
+        .max((scale.body() * 1.4).ceil() + 8.0)
+}
+
+fn is_single_word_replacement(suggestion: &SuggestionContent) -> bool {
+    !suggestion.original.is_empty()
+        && !suggestion.replacement.is_empty()
+        && !suggestion.original.chars().any(char::is_whitespace)
+        && !suggestion.replacement.chars().any(char::is_whitespace)
+}
+
+fn char_count_f64(value: &str) -> f64 {
+    f64::from(u32::try_from(value.chars().count()).unwrap_or(u32::MAX))
+}
+
+fn usize_to_f64(value: usize) -> f64 {
+    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+fn chars_per_line_for_width(available_width: f64) -> usize {
+    let raw = (available_width / AVG_BODY_CHAR_PT).floor();
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped positive width ratio fits safely in usize"
+    )]
+    {
+        raw.clamp(12.0, 200.0) as usize
+    }
+}
+
+fn wrapped_line_count(value: &str, chars_per_line: usize) -> usize {
+    let cpl = chars_per_line.max(1);
     value
         .split('\n')
         .map(|line| {
             let chars = line.chars().count();
-            chars.max(1).div_ceil(APPROX_CHARS_PER_LINE)
+            chars.max(1).div_ceil(cpl)
         })
         .sum::<usize>()
         .max(1)
 }
 
-fn estimated_pill_rows(choices: &[String]) -> usize {
-    let mut rows = 1usize;
-    let mut used = 0usize;
-    for choice in choices.iter().take(MAX_DICTIONARY_CHOICES) {
-        let width = choice.chars().count() + 6;
-        if used > 0 && used + width > APPROX_CHOICE_CHARS_PER_ROW {
-            rows += 1;
-            used = width;
-        } else {
-            used += width;
-        }
-    }
-    rows
+fn clamped_preview_lines(value: &str, chars_per_line: usize) -> usize {
+    wrapped_line_count(value, chars_per_line).min(usize::try_from(MAX_PREVIEW_LINES).unwrap_or(4))
 }
 
-fn detail_extra(detail: Option<&str>) -> f64 {
-    if detail.is_some_and(|s| !s.is_empty()) {
-        DETAIL_EXTRA_HEIGHT
-    } else {
-        0.0
-    }
-}
-
-fn lines_to_f64(lines: usize) -> f64 {
-    f64::from(u32::try_from(lines).unwrap_or(u32::MAX))
-}
-
-fn clamped_preview_lines(value: &str) -> usize {
-    wrapped_line_count(value).min(usize::try_from(MAX_PREVIEW_LINES).unwrap_or(4))
-}
-
-fn diff_preview_text(original: &str, replacement: &str) -> String {
+fn diff_preview_text(original: &str, replacement: &str, granularity: DiffGranularity) -> String {
     if original.is_empty() {
         return replacement.to_owned();
     }
     if replacement.is_empty() {
         return original.to_owned();
     }
+    let segments = match granularity {
+        DiffGranularity::Char => compute_char_diff(original, replacement),
+        DiffGranularity::Word => compute_word_diff(original, replacement),
+    };
+    let separator = match granularity {
+        DiffGranularity::Char => "",
+        DiffGranularity::Word => " ",
+    };
     let mut combined = String::with_capacity(original.len() + replacement.len() + 1);
-    for (idx, segment) in compute_word_diff(original, replacement)
-        .into_iter()
-        .enumerate()
-    {
-        if idx > 0 {
-            combined.push(' ');
+    for (idx, segment) in segments.into_iter().enumerate() {
+        if idx > 0 && !separator.is_empty() {
+            combined.push_str(separator);
         }
         combined.push_str(segment.text());
     }
     combined
 }
 
-/// Estimates panel height in points from the suggested text and optional detail line.
-pub fn estimate_panel_height(suggested_text: &str, detail: Option<&str>) -> f64 {
-    let lines = clamped_preview_lines(suggested_text);
-    let raw = BASE_CHROME_HEIGHT + detail_extra(detail) + lines_to_f64(lines) * BODY_LINE_HEIGHT;
-    raw.clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+fn meta_row_min_width(payload: &FixPanelPayload) -> f64 {
+    let label_width = char_count_f64(&payload.category_label()) * AVG_META_CHAR_PT;
+    let right_controls = match payload {
+        FixPanelPayload::SuggestionVariants(g) if g.variants.len() > 1 => {
+            STEPPERS_WITH_GAP_PT + ICON_BUTTON_WITH_GAP_PT
+        }
+        FixPanelPayload::DictionaryChoices(_)
+        | FixPanelPayload::Suggestion(_)
+        | FixPanelPayload::SuggestionVariants(_)
+        | FixPanelPayload::Fallback(_) => ICON_BUTTON_WITH_GAP_PT,
+    };
+    CARD_CHROME_X_PT + DOT_WITH_GAP_PT + label_width + right_controls
+}
+
+fn suggestion_preferred_width(suggestion: &SuggestionContent, granularity: DiffGranularity) -> f64 {
+    let preview = diff_preview_text(&suggestion.original, &suggestion.replacement, granularity);
+    let max_line = preview
+        .split('\n')
+        .map(char_count_f64)
+        .fold(0.0_f64, f64::max);
+    let span_extra = match granularity {
+        DiffGranularity::Char => 0.0,
+        DiffGranularity::Word => DIFF_SPAN_EXTRA_X_PT,
+    };
+    CARD_CHROME_X_PT
+        + ICON_BUTTON_WITH_GAP_PT
+        + DIFF_BUTTON_PADDING_X
+        + span_extra
+        + max_line * AVG_BODY_CHAR_PT
+}
+
+/// Estimates content-fitted panel width in points within `[MIN_PANEL_WIDTH, PANEL_WIDTH]`.
+pub fn estimate_payload_width(payload: &FixPanelPayload) -> f64 {
+    let action_width = match payload {
+        FixPanelPayload::DictionaryChoices(dict) => {
+            let visible = dict.visible_choices();
+            let max_choice = visible
+                .iter()
+                .map(|c| {
+                    char_count_f64(&diff_preview_text(&dict.original, c, DiffGranularity::Char))
+                })
+                .fold(0.0_f64, f64::max);
+            CARD_CHROME_X_PT
+                + ICON_BUTTON_WITH_GAP_PT
+                + DIFF_BUTTON_PADDING_X
+                + max_choice * AVG_BODY_CHAR_PT
+        }
+        FixPanelPayload::Suggestion(suggestion) => {
+            let granularity = diff_granularity_for_suggestion(suggestion);
+            suggestion_preferred_width(suggestion, granularity)
+        }
+        FixPanelPayload::SuggestionVariants(group) => group
+            .variants
+            .iter()
+            .map(|variant| suggestion_preferred_width(variant, DiffGranularity::Word))
+            .fold(MIN_PANEL_WIDTH, f64::max),
+        FixPanelPayload::Fallback(content) => {
+            let max_line = content
+                .suggested_text
+                .split('\n')
+                .map(char_count_f64)
+                .fold(0.0_f64, f64::max);
+            CARD_CHROME_X_PT + COPY_WITH_GAP_PT + max_line * AVG_BODY_CHAR_PT
+        }
+    };
+    let raw = action_width.max(meta_row_min_width(payload));
+    raw.ceil().clamp(MIN_PANEL_WIDTH, PANEL_WIDTH)
+}
+
+/// Estimates panel height in points from the suggested text at [`PANEL_WIDTH`].
+pub fn estimate_panel_height(suggested_text: &str, _detail: Option<&str>) -> f64 {
+    estimate_fallback_height_for_width(suggested_text, PANEL_WIDTH)
+}
+
+fn estimate_fallback_height_for_width(suggested_text: &str, width: f64) -> f64 {
+    let available = (width - CARD_CHROME_X_PT - COPY_WITH_GAP_PT).max(80.0);
+    let lines = clamped_preview_lines(suggested_text, chars_per_line_for_width(available));
+    let body_h = (usize_to_f64(lines) * FALLBACK_LINE_HEIGHT).max(CHOICE_ROW_HEIGHT_PT);
+    (BASE_CHROME_HEIGHT + body_h)
+        .ceil()
+        .clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+}
+
+fn estimate_suggestion_height_for_width(
+    suggestion: &SuggestionContent,
+    granularity: DiffGranularity,
+    width: f64,
+) -> f64 {
+    let available =
+        (width - CARD_CHROME_X_PT - ICON_BUTTON_WITH_GAP_PT - DIFF_BUTTON_PADDING_X).max(80.0);
+    let preview = diff_preview_text(&suggestion.original, &suggestion.replacement, granularity);
+    let lines = clamped_preview_lines(&preview, chars_per_line_for_width(available));
+    let body_h =
+        (usize_to_f64(lines) * DIFF_LINE_HEIGHT + DIFF_BUTTON_PADDING_Y).max(CHOICE_ROW_HEIGHT_PT);
+    (BASE_CHROME_HEIGHT + body_h)
+        .ceil()
+        .clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
 }
 
 /// Estimates panel height in points for any [`FixPanelPayload`] mode.
 pub fn estimate_payload_height(payload: &FixPanelPayload) -> f64 {
+    let width = estimate_payload_width(payload);
     match payload {
         FixPanelPayload::Fallback(content) => {
-            estimate_panel_height(&content.suggested_text, content.detail.as_deref())
+            estimate_fallback_height_for_width(&content.suggested_text, width)
         }
         FixPanelPayload::DictionaryChoices(dict) => {
-            let rows = estimated_pill_rows(&dict.choices);
-            let explanation_extra = wrapped_line_count(&dict.explanation).saturating_sub(1);
-            let raw = BASE_CHROME_HEIGHT
-                + detail_extra(dict.detail.as_deref())
-                + lines_to_f64(rows) * PILL_ROW_HEIGHT
-                + lines_to_f64(explanation_extra) * BODY_LINE_HEIGHT;
-            raw.clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+            let rows = dict.visible_choices().len().max(1);
+            let body_h = usize_to_f64(rows) * CHOICE_ROW_HEIGHT_PT
+                + usize_to_f64(rows.saturating_sub(1)) * CHOICE_ROW_GAP_PT;
+            (BASE_CHROME_HEIGHT + body_h)
+                .ceil()
+                .clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
         }
-        FixPanelPayload::Suggestion(suggestion) => estimate_suggestion_height(suggestion),
+        FixPanelPayload::Suggestion(suggestion) => {
+            let granularity = diff_granularity_for_suggestion(suggestion);
+            estimate_suggestion_height_for_width(suggestion, granularity, width)
+        }
         FixPanelPayload::SuggestionVariants(group) => group
             .variants
             .iter()
-            .map(estimate_suggestion_height)
+            .map(|variant| {
+                estimate_suggestion_height_for_width(variant, DiffGranularity::Word, width)
+            })
             .fold(MIN_PANEL_HEIGHT, f64::max),
     }
 }
 
-fn estimate_suggestion_height(suggestion: &SuggestionContent) -> f64 {
-    let preview = diff_preview_text(&suggestion.original, &suggestion.replacement);
-    let lines = clamped_preview_lines(&preview);
-    let explanation_extra = wrapped_line_count(&suggestion.explanation).saturating_sub(1);
-    let raw = BASE_CHROME_HEIGHT
-        + DIFF_BUTTON_PADDING_Y
-        + detail_extra(suggestion.detail.as_deref())
-        + lines_to_f64(lines + explanation_extra) * BODY_LINE_HEIGHT;
-    raw.clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT)
+/// Estimates content-fitted `(width, height)` in points for `payload`.
+pub fn estimate_payload_size(payload: &FixPanelPayload) -> (f64, f64) {
+    (
+        estimate_payload_width(payload),
+        estimate_payload_height(payload),
+    )
 }
 
 /// Builds least-privilege NSH host capabilities for [`FixPanelView`].
@@ -199,18 +361,18 @@ pub fn fix_panel_capabilities() -> Capabilities {
         .expect("static fix-panel host capability grant JSON must be valid")
 }
 
-/// Semantic category controlling header title, pill badge, and accent dot for a suggestion card.
+/// Semantic category controlling metadata label and accent dot for a suggestion card.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SuggestionBadge {
-    /// Localized spelling or grammar suggestion (`"Suggested fix"` / `"Suggestion"`).
+    /// Localized spelling or grammar suggestion (`"Suggestion"`).
     #[default]
     Suggestion,
-    /// Full-sentence or selection rewrite (`"Suggested rewrite"` / `"AI Rewrite"`).
+    /// Full-sentence or selection rewrite (`"AI Rewrite"`).
     AiRewrite,
 }
 
 impl SuggestionBadge {
-    /// Short heading displayed in the quiet panel header.
+    /// Short heading label kept for payload compatibility.
     pub const fn title(self) -> &'static str {
         match self {
             Self::Suggestion => "Suggested fix",
@@ -218,7 +380,7 @@ impl SuggestionBadge {
         }
     }
 
-    /// Status pill badge displayed next to the heading.
+    /// Quiet metadata category label displayed next to the semantic dot.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Suggestion => "Suggestion",
@@ -267,7 +429,7 @@ pub enum FallbackReason {
 }
 
 impl FallbackReason {
-    /// Short heading displayed at the top of the panel.
+    /// Short heading displayed for this fallback reason.
     pub const fn title(&self) -> &'static str {
         match self {
             Self::RichDraftMentionGuard => "Mention protected",
@@ -279,7 +441,24 @@ impl FallbackReason {
         }
     }
 
-    /// Short status badge displayed next to the heading.
+    /// Concise 1-line label rendered in the quiet metadata band.
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::RichDraftMentionGuard => String::from("Mention protected"),
+            Self::RichDraftEmbeddedObject => String::from("Embedded item protected"),
+            Self::RichDraftStructureGuard => String::from("Rich draft not edited"),
+            Self::RichDraftMarkerOrFocusFailed => String::from("Could not apply in place"),
+            Self::LargeRewrite {
+                distance_percent: Some(pct),
+            } => format!("Large rewrite ({pct}%)"),
+            Self::LargeRewrite {
+                distance_percent: None,
+            } => String::from("Large rewrite (>30%)"),
+            Self::StaleText => String::from("Draft changed"),
+        }
+    }
+
+    /// Short status badge for this fallback reason.
     pub const fn badge(&self) -> &'static str {
         match self {
             Self::RichDraftMentionGuard
@@ -302,7 +481,7 @@ impl FallbackReason {
         }
     }
 
-    /// Human-readable explanation shown beneath the heading.
+    /// Human-readable explanation for this fallback reason.
     pub fn message(&self) -> String {
         match self {
             Self::RichDraftMentionGuard => {
@@ -480,7 +659,7 @@ impl SuggestionContent {
     }
 }
 
-/// Multiple single-word or short spelling replacements displayed as clickable pills.
+/// Multiple single-word or short spelling replacements displayed as a vertical list of rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictionaryChoicesContent {
     pub paragraph_index: usize,
@@ -506,7 +685,7 @@ impl DictionaryChoicesContent {
         &self.choices[..limit]
     }
 
-    /// Builds the [`SuggestionContent`] posted when the user clicks pill `index`.
+    /// Builds the [`SuggestionContent`] posted when the user clicks choice row `index`.
     pub fn suggestion_for_choice(&self, index: usize) -> Option<SuggestionContent> {
         let choice = self.visible_choices().get(index)?;
         Some(self.suggestion_with_replacement(choice.clone()))
@@ -686,9 +865,9 @@ fn optional_non_empty_str(value: &JsonValue, key: &str) -> Option<String> {
 /// Mode-tagged payload rendered by [`FixPanelView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixPanelPayload {
-    /// Per-issue suggestion card with inline diff and click-to-apply (ADR 0009).
+    /// Per-issue suggestion card with inline word-level diff and click-to-apply (ADR 0009).
     Suggestion(SuggestionContent),
-    /// Dictionary quick-pick card with up to 5 clickable replacement pills.
+    /// Dictionary quick-pick card with up to 5 vertical clickable replacement rows.
     DictionaryChoices(DictionaryChoicesContent),
     /// Multi-word or AI rewrite card with one or more selectable variants.
     SuggestionVariants(SuggestionVariantsContent),
@@ -708,7 +887,7 @@ impl FixPanelPayload {
         matches!(self, Self::Suggestion(_) | Self::SuggestionVariants(_))
     }
 
-    /// Returns `true` when displaying dictionary quick-pick replacement pills.
+    /// Returns `true` when displaying dictionary quick-pick replacement rows.
     pub const fn is_dictionary_choices(&self) -> bool {
         matches!(self, Self::DictionaryChoices(_))
     }
@@ -750,7 +929,29 @@ impl FixPanelPayload {
         }
     }
 
-    /// Short heading displayed at the top of the panel.
+    /// Concise 1-line label rendered in the quiet metadata band next to the accent dot.
+    pub fn category_label(&self) -> String {
+        match self {
+            Self::DictionaryChoices(dict) => {
+                if dict.original.is_empty() {
+                    String::from("Spelling")
+                } else {
+                    format!("Spelling · \"{}\"", dict.original)
+                }
+            }
+            Self::Suggestion(suggestion) => {
+                if is_single_word_replacement(suggestion) {
+                    String::from("Spelling")
+                } else {
+                    String::from("Suggestion")
+                }
+            }
+            Self::SuggestionVariants(group) => String::from(group.badge.label()),
+            Self::Fallback(content) => content.reason.short_label(),
+        }
+    }
+
+    /// Short heading for this payload mode.
     pub const fn title(&self) -> &'static str {
         match self {
             Self::Suggestion(_) => SuggestionBadge::Suggestion.title(),
@@ -760,7 +961,7 @@ impl FixPanelPayload {
         }
     }
 
-    /// Short status badge displayed next to the heading.
+    /// Short status badge for this payload mode.
     pub const fn badge(&self) -> &'static str {
         match self {
             Self::Suggestion(_) | Self::DictionaryChoices(_) => SuggestionBadge::Suggestion.label(),
@@ -779,7 +980,7 @@ impl FixPanelPayload {
         }
     }
 
-    /// Primary explanation shown beneath the heading for the active variant.
+    /// Primary explanation for the active variant.
     pub fn message_for(&self, variant_index: usize) -> String {
         match self {
             Self::Suggestion(suggestion) => suggestion.explanation.clone(),
@@ -804,7 +1005,7 @@ impl FixPanelPayload {
         }
     }
 
-    /// Primary explanation shown beneath the heading for the initial variant.
+    /// Primary explanation for the initial variant.
     pub fn message(&self) -> String {
         self.message_for(self.initial_variant_index())
     }
@@ -824,6 +1025,15 @@ impl FixPanelPayload {
         }
     }
 
+    /// Encodes this payload together with its [`PanelPlacement`] orientation.
+    pub fn to_json_with_placement(&self, placement: PanelPlacement) -> JsonValue {
+        let mut encoded = self.to_json();
+        if let Some(obj) = encoded.as_object_mut() {
+            obj.insert(String::from("placement"), json!(placement.tag()));
+        }
+        encoded
+    }
+
     /// Decodes any supported fix-panel payload or legacy [`FixPanelContent`] payload.
     pub fn from_json(value: &JsonValue) -> Option<Self> {
         match value.get("kind").and_then(JsonValue::as_str) {
@@ -837,9 +1047,58 @@ impl FixPanelPayload {
             _ => FixPanelContent::from_json(value).map(Self::Fallback),
         }
     }
+
+    /// Decodes a payload and its optional `"placement"` field, defaulting omitted placement to
+    /// [`PanelPlacement::Above`].
+    pub fn from_json_with_placement(value: &JsonValue) -> Option<(Self, PanelPlacement)> {
+        let payload = Self::from_json(value)?;
+        let placement = value
+            .get("placement")
+            .and_then(JsonValue::as_str)
+            .and_then(PanelPlacement::from_tag)
+            .unwrap_or_default();
+        Some((payload, placement))
+    }
 }
 
-/// One inline word-level diff run.
+/// Inline diff granularity selected for a suggestion or dictionary choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffGranularity {
+    /// Letter-level inline diff for single-word replacements and active dictionary choices.
+    Char,
+    /// Word-level inline diff for multi-word, insertion, deletion, and AI rewrite suggestions.
+    Word,
+}
+
+fn diff_granularity_for_suggestion(suggestion: &SuggestionContent) -> DiffGranularity {
+    if is_single_word_replacement(suggestion) {
+        DiffGranularity::Char
+    } else {
+        DiffGranularity::Word
+    }
+}
+
+fn diff_granularity_for_payload(
+    payload: &FixPanelPayload,
+    suggestion: &SuggestionContent,
+) -> DiffGranularity {
+    match payload {
+        FixPanelPayload::Suggestion(_) => diff_granularity_for_suggestion(suggestion),
+        FixPanelPayload::SuggestionVariants(_) | FixPanelPayload::Fallback(_) => {
+            DiffGranularity::Word
+        }
+        FixPanelPayload::DictionaryChoices(_) => DiffGranularity::Char,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffKind {
+    Unchanged,
+    Removed,
+    Added,
+}
+
+/// One inline diff run (word-level or character-level).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DiffSegment {
     Unchanged(String),
@@ -848,6 +1107,14 @@ enum DiffSegment {
 }
 
 impl DiffSegment {
+    const fn kind(&self) -> DiffKind {
+        match self {
+            Self::Unchanged(_) => DiffKind::Unchanged,
+            Self::Removed(_) => DiffKind::Removed,
+            Self::Added(_) => DiffKind::Added,
+        }
+    }
+
     fn text(&self) -> &str {
         match self {
             Self::Unchanged(s) | Self::Removed(s) | Self::Added(s) => s,
@@ -864,24 +1131,106 @@ impl DiffSegment {
         target.push_str(word);
     }
 
-    fn same_kind(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Unchanged(_), Self::Unchanged(_))
-                | (Self::Removed(_), Self::Removed(_))
-                | (Self::Added(_), Self::Added(_))
-        )
+    fn push_char(&mut self, ch: char) {
+        let target = match self {
+            Self::Unchanged(s) | Self::Removed(s) | Self::Added(s) => s,
+        };
+        target.push(ch);
     }
 }
 
 fn push_diff_word(segments: &mut Vec<DiffSegment>, segment: DiffSegment) {
     if let Some(last) = segments.last_mut()
-        && last.same_kind(&segment)
+        && last.kind() == segment.kind()
     {
         last.push_word(segment.text());
         return;
     }
     segments.push(segment);
+}
+
+fn push_diff_char(segments: &mut Vec<DiffSegment>, kind: DiffKind, ch: char) {
+    if let Some(last) = segments.last_mut()
+        && last.kind() == kind
+    {
+        last.push_char(ch);
+        return;
+    }
+    let mut run = String::with_capacity(ch.len_utf8());
+    run.push(ch);
+    segments.push(match kind {
+        DiffKind::Unchanged => DiffSegment::Unchanged(run),
+        DiffKind::Removed => DiffSegment::Removed(run),
+        DiffKind::Added => DiffSegment::Added(run),
+    });
+}
+
+/// Computes merged character/letter-level diff runs between `original` and `replacement`.
+///
+/// Pure insertions emit only [`DiffSegment::Added`] and pure deletions emit only
+/// [`DiffSegment::Removed`] with no placeholder text. Falls back to a single
+/// removed + added pair when `orig_chars * repl_chars` exceeds [`MAX_LCS_CELLS`].
+fn compute_char_diff(original: &str, replacement: &str) -> Vec<DiffSegment> {
+    if original.is_empty() && replacement.is_empty() {
+        return Vec::new();
+    }
+    if original.is_empty() {
+        return vec![DiffSegment::Added(replacement.to_owned())];
+    }
+    if replacement.is_empty() {
+        return vec![DiffSegment::Removed(original.to_owned())];
+    }
+    if original == replacement {
+        return vec![DiffSegment::Unchanged(replacement.to_owned())];
+    }
+
+    let orig_chars: Vec<char> = original.chars().collect();
+    let repl_chars: Vec<char> = replacement.chars().collect();
+    let rows = orig_chars.len();
+    let cols = repl_chars.len();
+    if rows.saturating_mul(cols) > MAX_LCS_CELLS {
+        return vec![
+            DiffSegment::Removed(original.to_owned()),
+            DiffSegment::Added(replacement.to_owned()),
+        ];
+    }
+
+    let stride = cols + 1;
+    let mut dp = vec![0usize; (rows + 1) * stride];
+    for r in (0..rows).rev() {
+        for c in (0..cols).rev() {
+            dp[r * stride + c] = if orig_chars[r] == repl_chars[c] {
+                dp[(r + 1) * stride + c + 1] + 1
+            } else {
+                dp[(r + 1) * stride + c].max(dp[r * stride + c + 1])
+            };
+        }
+    }
+
+    let mut segments = Vec::new();
+    let (mut r, mut c) = (0usize, 0usize);
+    while r < rows && c < cols {
+        if orig_chars[r] == repl_chars[c] {
+            push_diff_char(&mut segments, DiffKind::Unchanged, orig_chars[r]);
+            r += 1;
+            c += 1;
+        } else if dp[(r + 1) * stride + c] >= dp[r * stride + c + 1] {
+            push_diff_char(&mut segments, DiffKind::Removed, orig_chars[r]);
+            r += 1;
+        } else {
+            push_diff_char(&mut segments, DiffKind::Added, repl_chars[c]);
+            c += 1;
+        }
+    }
+    while r < rows {
+        push_diff_char(&mut segments, DiffKind::Removed, orig_chars[r]);
+        r += 1;
+    }
+    while c < cols {
+        push_diff_char(&mut segments, DiffKind::Added, repl_chars[c]);
+        c += 1;
+    }
+    segments
 }
 
 /// Computes merged word-level diff runs between `original` and `replacement`.
@@ -971,29 +1320,118 @@ fn fallback_suggested_text(payload: &FixPanelPayload) -> String {
     }
 }
 
+/// Steps a highlighted dictionary choice index forward or backward with wrap-around.
+///
+/// Returns `None` when `count == 0` or `delta == 0`.
+fn step_choice_index(current: usize, count: usize, delta: i32) -> Option<usize> {
+    if count == 0 || delta == 0 {
+        return None;
+    }
+    let current = current.min(count - 1);
+    let modulus = i32::try_from(count).unwrap_or(i32::MAX);
+    let offset = usize::try_from(delta.rem_euclid(modulus)).unwrap_or(0);
+    Some((current + offset) % count)
+}
+
+fn parse_step_choice_delta(payload: &JsonValue) -> Option<i32> {
+    let raw = payload.get("delta").and_then(JsonValue::as_i64)?;
+    i32::try_from(raw).ok().filter(|&d| d != 0)
+}
+
+fn wheel_delta_step(delta: WheelDelta, accum: &Cell<f32>) -> Option<i32> {
+    match delta {
+        WheelDelta::Lines(point) => {
+            accum.set(0.0);
+            let axis = if point.y.abs() >= point.x.abs() {
+                point.y
+            } else {
+                point.x
+            };
+            if !axis.is_finite() || axis == 0.0 {
+                None
+            } else if axis > 0.0 {
+                Some(1)
+            } else {
+                Some(-1)
+            }
+        }
+        WheelDelta::Points(point) => {
+            let axis = if point.y.0.abs() >= point.x.0.abs() {
+                point.y.0
+            } else {
+                point.x.0
+            };
+            if !axis.is_finite() || axis == 0.0 {
+                return None;
+            }
+            let next = accum.get() + axis;
+            if next >= WHEEL_POINTS_THRESHOLD {
+                accum.set((next - WHEEL_POINTS_THRESHOLD).clamp(0.0, WHEEL_POINTS_THRESHOLD - 1.0));
+                Some(1)
+            } else if next <= -WHEEL_POINTS_THRESHOLD {
+                accum.set(
+                    (next + WHEEL_POINTS_THRESHOLD).clamp(-(WHEEL_POINTS_THRESHOLD - 1.0), 0.0),
+                );
+                Some(-1)
+            } else {
+                accum.set(next);
+                None
+            }
+        }
+    }
+}
+
+fn step_highlighted_choice(
+    state: Signal<FixPanelPayload>,
+    highlighted_choice: LinkedSignal<usize>,
+    delta: i32,
+) {
+    if let FixPanelPayload::DictionaryChoices(dict) = state.get_untracked() {
+        let count = dict.visible_choices().len();
+        if let Some(next) = step_choice_index(highlighted_choice.get_untracked(), count, delta) {
+            highlighted_choice.set(next);
+        }
+    }
+}
+
 /// Rust-only NSH component rendered inside the non-activating floating fix panel.
 #[component]
 pub fn FixPanelView() -> impl IntoElement {
     let state = signal(FixPanelPayload::default());
-    let active_variant = signal(0usize);
+    let placement = signal(PanelPlacement::default());
+    let active_variant = linked_signal(move || state.get().initial_variant_index());
+    let highlighted_choice = linked_signal(move || {
+        let _ = state.get();
+        0usize
+    });
     on_host_event(FIX_PANEL_EVENT_SHOW, move |payload| {
-        if let Some(next) = FixPanelPayload::from_json(payload) {
+        if let Some((next, next_placement)) = FixPanelPayload::from_json_with_placement(payload) {
             let initial = next.initial_variant_index();
             state.set(next);
+            placement.set(next_placement);
             active_variant.set(initial);
+            highlighted_choice.set(0);
+        }
+    });
+    on_host_event(FIX_PANEL_EVENT_STEP_CHOICE, move |payload| {
+        if let Some(delta) = parse_step_choice_delta(payload) {
+            step_highlighted_choice(state, highlighted_choice, delta);
         }
     });
 
     let font_size = signal(DEFAULT_UI_FONT_SIZE);
-    render_fix_panel_inner(state, active_variant, font_size, host_post)
+    render_fix_panel_inner(
+        state,
+        placement,
+        active_variant,
+        highlighted_choice,
+        font_size,
+        host_post,
+    )
 }
 
 /// Renders the controlled [`FixPanelView`] backed by `state` and `on_post`
-/// using [`DEFAULT_UI_FONT_SIZE`].
-///
-/// Invokes `on_post` with the same event names (`fix_panel.apply`, `fix_panel.copy`,
-/// `fix_panel.dismiss`, `fix_panel.ignore`) and JSON payloads that [`FixPanelView`]
-/// posts to its host.
+/// using [`DEFAULT_UI_FONT_SIZE`] and [`PanelPlacement::Above`].
 pub fn render_fix_panel(
     state: Signal<FixPanelPayload>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
@@ -1002,31 +1440,48 @@ pub fn render_fix_panel(
     render_fix_panel_with_font_size(state, font_size, on_post)
 }
 
-/// Renders the controlled [`FixPanelView`] backed by `state`, `font_size`, and `on_post`.
-///
-/// Invokes `on_post` with the same event names (`fix_panel.apply`, `fix_panel.copy`,
-/// `fix_panel.dismiss`, `fix_panel.ignore`) and JSON payloads that [`FixPanelView`]
-/// posts to its host.
+/// Renders the controlled [`FixPanelView`] backed by `state`, `font_size`, and `on_post`
+/// using [`PanelPlacement::Above`].
 pub fn render_fix_panel_with_font_size(
     state: Signal<FixPanelPayload>,
     font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
-    let active_variant = signal(state.get().initial_variant_index());
-    effect(move || {
-        // Subscribe only to `state` so stepping variants with `<` / `>` is not overwritten.
-        let initial = state.get().initial_variant_index();
-        active_variant.set(initial);
+    let placement = signal(PanelPlacement::default());
+    render_fix_panel_with_placement(state, placement, font_size, on_post)
+}
+
+/// Renders the controlled [`FixPanelView`] backed by `state`, `placement`, `font_size`, and `on_post`.
+pub fn render_fix_panel_with_placement(
+    state: Signal<FixPanelPayload>,
+    placement: Signal<PanelPlacement>,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let active_variant = linked_signal(move || state.get().initial_variant_index());
+    let highlighted_choice = linked_signal(move || {
+        let _ = state.get();
+        0usize
     });
-    render_fix_panel_inner(state, active_variant, font_size, on_post)
+    render_fix_panel_inner(
+        state,
+        placement,
+        active_variant,
+        highlighted_choice,
+        font_size,
+        on_post,
+    )
 }
 
 fn render_fix_panel_inner(
     state: Signal<FixPanelPayload>,
-    active_variant: Signal<usize>,
+    placement: Signal<PanelPlacement>,
+    active_variant: LinkedSignal<usize>,
+    highlighted_choice: LinkedSignal<usize>,
     font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
+    let wheel_accum = Cell::new(0.0_f32);
     view()
         .test_id("fix-panel-root")
         .role(AccessibilityRole::Dialog)
@@ -1038,78 +1493,144 @@ fn render_fix_panel_inner(
         .border(px(1.0))
         .border_color(move || theme().border)
         .bg(move || theme().popover)
-        .p(px(14.0))
-        .gap(px(10.0))
         .overflow_hidden()
-        .child(render_header(state, active_variant, font_size, on_post))
-        .child(
-            view()
-                .accessibility_live_region(|| LiveRegion::Polite)
-                .gap(px(2.0))
-                .child(
-                    text(move || state.get().message_for(active_variant.get()))
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(when(
-                    move || state.get().detail_for(active_variant.get()).is_some(),
-                    move || {
-                        text(move || {
-                            state
-                                .get()
-                                .detail_for(active_variant.get())
-                                .unwrap_or_default()
-                                .to_owned()
-                        })
-                        .text_size(move || px(type_scale(font_size).meta()))
-                        .text_color(move || theme().muted_foreground)
-                    },
-                )),
-        )
-        .child(
-            view()
-                .test_id("fix-panel-body")
-                .flex_1()
-                .min_h(px(28.0))
-                .overflow_hidden()
-                .child(dynamic(move || {
-                    let payload = state.get();
-                    match payload {
-                        FixPanelPayload::DictionaryChoices(dict) => {
-                            render_dictionary_choices(&dict, font_size, on_post).into_element()
-                        }
-                        FixPanelPayload::Suggestion(_) | FixPanelPayload::SuggestionVariants(_) => {
-                            let idx = active_variant.get();
-                            render_clickable_diff(state, idx, font_size, on_post).into_element()
-                        }
-                        FixPanelPayload::Fallback(_) => {
-                            render_fallback_preview(state, font_size).into_element()
-                        }
-                    }
-                })),
-        )
-        .child(render_footer(state, active_variant, font_size, on_post))
+        .on_wheel(move |event: &WheelEvent| {
+            if !state.get_untracked().is_dictionary_choices() {
+                wheel_accum.set(0.0);
+                return;
+            }
+            if let Some(delta) = wheel_delta_step(event.delta, &wheel_accum) {
+                step_highlighted_choice(state, highlighted_choice, delta);
+            }
+        })
+        .child(dynamic(move || {
+            let container = view().flex_1().w_full().h_full().flex_col();
+            match placement.get() {
+                PanelPlacement::Below => container
+                    .child(render_action_band(
+                        state,
+                        active_variant,
+                        highlighted_choice,
+                        font_size,
+                        on_post,
+                    ))
+                    .child(render_divider())
+                    .child(render_meta_band(state, active_variant, font_size, on_post)),
+                PanelPlacement::Above => container
+                    .child(render_meta_band(state, active_variant, font_size, on_post))
+                    .child(render_divider())
+                    .child(render_action_band(
+                        state,
+                        active_variant,
+                        highlighted_choice,
+                        font_size,
+                        on_post,
+                    )),
+            }
+        }))
 }
 
-fn render_header(
+fn render_divider() -> impl IntoElement {
+    view()
+        .w_full()
+        .h(px(1.0))
+        .flex_shrink_0()
+        .bg(move || theme().border)
+}
+
+fn render_action_band(
     state: Signal<FixPanelPayload>,
-    active_variant: Signal<usize>,
+    active_variant: LinkedSignal<usize>,
+    active_choice: LinkedSignal<usize>,
     font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
     view()
-        .test_id("fix-panel-header")
+        .test_id("fix-panel-body")
+        .flex_1()
+        .w_full()
+        .min_h(move || px(type_scale(font_size).control_height() + 12.0))
+        .flex_col()
+        .justify_center()
+        .px(px(10.0))
+        .py(px(6.0))
+        .overflow_hidden()
+        .child(dynamic(move || {
+            let payload = state.get();
+            match payload {
+                FixPanelPayload::DictionaryChoices(dict) => {
+                    let active = active_choice.get();
+                    render_dictionary_choices(
+                        &dict,
+                        active,
+                        active_choice,
+                        state,
+                        active_variant,
+                        font_size,
+                        on_post,
+                    )
+                    .into_element()
+                }
+                FixPanelPayload::Suggestion(_) | FixPanelPayload::SuggestionVariants(_) => {
+                    let idx = active_variant.get();
+                    render_clickable_suggestion(state, active_variant, idx, font_size, on_post)
+                        .into_element()
+                }
+                FixPanelPayload::Fallback(_) => {
+                    render_fallback_action_row(state, font_size, on_post).into_element()
+                }
+            }
+        }))
+}
+
+fn render_fallback_action_row(
+    state: Signal<FixPanelPayload>,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .w_full()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(8.0))
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(render_fallback_preview(state, font_size)),
+        )
+        .child(render_copy_button(state, font_size, on_post))
+}
+
+fn render_meta_band(
+    state: Signal<FixPanelPayload>,
+    active_variant: LinkedSignal<usize>,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .test_id("fix-panel-meta")
+        .accessibility_live_region(|| LiveRegion::Polite)
+        .w_full()
+        .min_h(move || px(type_scale(font_size).control_height() + 12.0))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(6.0))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(7.0))
+                .overflow_hidden()
                 .child(
                     view()
                         .size(px(7.0))
@@ -1118,101 +1639,195 @@ fn render_header(
                         .bg(move || state.get().dot_color()),
                 )
                 .child(
-                    text(move || state.get().title())
+                    text(move || state.get().category_label())
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_size(move || px(type_scale(font_size).meta()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().muted_foreground)
                         .truncate(),
-                )
-                .child(
-                    view()
-                        .flex_shrink_0()
-                        .rounded(px(6.0))
-                        .bg(move || theme().secondary)
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .child(
-                            text(move || state.get().badge())
-                                .text_size(move || px(type_scale(font_size).meta()))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().secondary_foreground),
-                        ),
                 ),
         )
-        .child(icon_button(
-            font_size,
-            "×",
-            "Close",
-            "Closes the panel without ignoring the suggestion",
-            "fix-panel-dismiss",
-            ButtonState::Enabled,
-            move || {
-                let payload = state
-                    .get()
-                    .active_suggestion(active_variant.get())
-                    .map_or(JsonValue::Null, |s| s.to_json());
-                on_post(FIX_PANEL_POST_DISMISS, payload);
-            },
-        ))
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(4.0))
+                .child(render_variant_controls(state, active_variant, font_size))
+                .child(render_close_button(
+                    state,
+                    active_variant,
+                    font_size,
+                    on_post,
+                )),
+        )
+}
+
+fn render_ignore_button(
+    state: Signal<FixPanelPayload>,
+    active_variant: LinkedSignal<usize>,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    IconButton::new("fix-panel-ignore", "⊘", "Ignore suggestion", "Ignore")
+        .accessibility_hint("Hides this suggestion now and shows it less often over time")
+        .on_highlighted_surface()
+        .fill_height()
+        .render_with_width(font_size, single_line_row_height, move || {
+            if let Some(suggestion) = state.get().active_suggestion(active_variant.get()) {
+                on_post(FIX_PANEL_POST_IGNORE, suggestion.to_json());
+            }
+        })
+}
+
+fn render_close_button(
+    state: Signal<FixPanelPayload>,
+    active_variant: LinkedSignal<usize>,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    IconButton::new("fix-panel-dismiss", "×", "Close", "Close")
+        .accessibility_hint("Closes the panel without ignoring the suggestion")
+        .render(font_size, move || {
+            let payload = state
+                .get()
+                .active_suggestion(active_variant.get())
+                .map_or(JsonValue::Null, |s| s.to_json());
+            on_post(FIX_PANEL_POST_DISMISS, payload);
+        })
+}
+
+fn render_copy_button(
+    state: Signal<FixPanelPayload>,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id("fix-panel-copy")
+        .accessibility_label("Copy suggested fix")
+        .accessibility_hint("Copies the suggested text to the clipboard and closes the panel")
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(move || px(type_scale(font_size).control_height()))
+        .px(px(12.0))
+        .rounded(move || nsh_core::prelude::Length::from(theme().radius))
+        .border(px(1.0))
+        .border_color(move || theme().primary)
+        .bg(move || theme().primary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .on_press(move || {
+            if let FixPanelPayload::Fallback(content) = state.get() {
+                on_post(
+                    FIX_PANEL_POST_COPY,
+                    json!({ "text": content.suggested_text }),
+                );
+            }
+        })
+        .child(
+            text("Copy")
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().primary_foreground),
+        )
 }
 
 fn render_dictionary_choices(
     dict: &DictionaryChoicesContent,
+    active_index: usize,
+    active_choice: LinkedSignal<usize>,
+    state: Signal<FixPanelPayload>,
+    active_variant: LinkedSignal<usize>,
     font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
-    let mut row = view().flex_row().flex_wrap().items_start().gap(px(6.0));
-    for (idx, choice) in dict.visible_choices().iter().enumerate() {
+    let visible = dict.visible_choices();
+    let active_idx = if visible.is_empty() {
+        0
+    } else {
+        active_index.min(visible.len() - 1)
+    };
+    let mut list = view().w_full().flex_col().gap(px(4.0));
+    for (idx, choice) in visible.iter().enumerate() {
         let Some(suggestion) = dict.suggestion_for_choice(idx) else {
             continue;
         };
         let label = format!("Apply \"{choice}\"");
-        let choice_text = choice.clone();
-        let test_id = format!("fix-panel-choice-{idx}");
-        row = row.child(
-            button()
-                .test_id(&test_id)
-                .accessibility_label(label)
-                .accessibility_hint("Applies this replacement in place and closes the panel")
-                .h(move || px(type_scale(font_size).control_height()))
-                .px(px(12.0))
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .rounded(px(999.0))
-                .border(px(1.0))
-                .border_color(PILL_BORDER)
-                .bg(PILL_BG)
-                .hover(|s| s.bg(PILL_HOVER_BG).border_color(PILL_HOVER_BORDER))
-                .active(|s| s.bg(INTERACTIVE_ACTIVE_BG))
-                .on_press(move || {
-                    on_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
-                })
-                .child(
-                    text(choice_text)
-                        .text_size(move || px(type_scale(font_size).body()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(PILL_FG)
-                        .whitespace_nowrap(),
-                ),
-        );
+        let row_test_id = format!("fix-panel-choice-row-{idx}");
+        let choice_test_id = format!("fix-panel-choice-{idx}");
+        let is_active = idx == active_idx;
+
+        let content = if is_active {
+            render_choice_diff_text(&dict.original, choice, font_size).into_element()
+        } else {
+            text(choice.clone())
+                .w_full()
+                .number_of_lines(1)
+                .text_overflow(EllipsizeMode::Tail)
+                .text_size(move || px(type_scale(font_size).body()))
+                .text_color(move || theme().popover_foreground)
+                .into_element()
+        };
+
+        let apply_btn = button()
+            .test_id(&choice_test_id)
+            .accessibility_label(label)
+            .accessibility_hint("Applies this replacement in place and closes the panel")
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(move || px(single_line_row_height(type_scale(font_size))))
+            .flex_row()
+            .items_center()
+            .justify_start()
+            .rounded(px(8.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .active(|s| s.bg(INTERACTIVE_ACTIVE_BG))
+            .on_press(move || {
+                on_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
+            })
+            .child(content);
+
+        let mut row = view()
+            .test_id(&row_test_id)
+            .w_full()
+            .min_h(move || px(single_line_row_height(type_scale(font_size))))
+            .flex_row()
+            .items_stretch()
+            .gap(px(4.0))
+            .rounded(px(8.0))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if active_choice.get_untracked() != idx {
+                    active_choice.set(idx);
+                }
+            })
+            .child(apply_btn);
+
+        if is_active {
+            row = row.bg(INTERACTIVE_HOVER_BG).child(render_ignore_button(
+                state,
+                active_variant,
+                font_size,
+                on_post,
+            ));
+        }
+
+        list = list.child(row);
     }
-    row
+    list
 }
 
-fn render_clickable_diff(
-    state: Signal<FixPanelPayload>,
-    variant_index: usize,
+fn render_diff_paragraph(
+    segments: Vec<DiffSegment>,
+    granularity: DiffGranularity,
+    max_lines: u32,
     font_size: Signal<f32>,
-    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
-    let Some(suggestion) = state.get().active_suggestion(variant_index) else {
-        return view().into_element();
-    };
-    let segments = compute_word_diff(&suggestion.original, &suggestion.replacement);
     let mut paragraph = text("")
         .w_full()
-        .number_of_lines(MAX_PREVIEW_LINES)
+        .number_of_lines(max_lines)
         .text_overflow(EllipsizeMode::Tail)
         .text_size(move || px(type_scale(font_size).body()))
         .text_color(move || theme().popover_foreground);
@@ -1220,7 +1835,7 @@ fn render_clickable_diff(
     let mut tagged_removed = false;
     let mut tagged_added = false;
     for (idx, segment) in segments.into_iter().enumerate() {
-        if idx > 0 {
+        if granularity == DiffGranularity::Word && idx > 0 {
             paragraph = paragraph.child(
                 text(" ")
                     .text_size(move || px(type_scale(font_size).body()))
@@ -1240,9 +1855,11 @@ fn render_clickable_diff(
                     .text_size(move || px(type_scale(font_size).body()))
                     .line_through()
                     .text_color(DIFF_REMOVED_FG)
-                    .bg(DIFF_REMOVED_BG)
-                    .rounded(px(4.0))
-                    .px(px(3.0));
+                    .bg(DIFF_REMOVED_BG);
+                span = match granularity {
+                    DiffGranularity::Char => span.rounded(px(3.0)),
+                    DiffGranularity::Word => span.rounded(px(4.0)).px(px(3.0)),
+                };
                 if !tagged_removed {
                     tagged_removed = true;
                     span = span.test_id("fix-panel-original");
@@ -1254,9 +1871,11 @@ fn render_clickable_diff(
                     .text_size(move || px(type_scale(font_size).body()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(DIFF_ADDED_FG)
-                    .bg(DIFF_ADDED_BG)
-                    .rounded(px(4.0))
-                    .px(px(3.0));
+                    .bg(DIFF_ADDED_BG);
+                span = match granularity {
+                    DiffGranularity::Char => span.rounded(px(3.0)),
+                    DiffGranularity::Word => span.rounded(px(4.0)).px(px(3.0)),
+                };
                 if !tagged_added {
                     tagged_added = true;
                     span = span.test_id("fix-panel-replacement");
@@ -1265,25 +1884,90 @@ fn render_clickable_diff(
             }
         }
     }
+    paragraph
+}
 
-    button()
+fn render_choice_diff_text(
+    original: &str,
+    choice: &str,
+    font_size: Signal<f32>,
+) -> impl IntoElement {
+    let segments = compute_char_diff(original, choice);
+    render_diff_paragraph(segments, DiffGranularity::Char, 1, font_size)
+}
+
+fn render_clickable_suggestion(
+    state: Signal<FixPanelPayload>,
+    active_variant: LinkedSignal<usize>,
+    variant_index: usize,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let payload = state.get();
+    let Some(suggestion) = payload.active_suggestion(variant_index) else {
+        return view().into_element();
+    };
+    let granularity = diff_granularity_for_payload(&payload, &suggestion);
+    render_clickable_diff(
+        suggestion,
+        granularity,
+        state,
+        active_variant,
+        font_size,
+        on_post,
+    )
+    .into_element()
+}
+
+fn render_clickable_diff(
+    suggestion: SuggestionContent,
+    granularity: DiffGranularity,
+    state: Signal<FixPanelPayload>,
+    active_variant: LinkedSignal<usize>,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let segments = match granularity {
+        DiffGranularity::Char => compute_char_diff(&suggestion.original, &suggestion.replacement),
+        DiffGranularity::Word => compute_word_diff(&suggestion.original, &suggestion.replacement),
+    };
+    let paragraph = render_diff_paragraph(segments, granularity, MAX_PREVIEW_LINES, font_size);
+
+    let apply_btn = button()
         .test_id("fix-panel-apply")
         .accessibility_label("Apply suggested fix")
         .accessibility_hint("Applies the suggested fix in place and closes the panel")
-        .w_full()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(move || px(single_line_row_height(type_scale(font_size))))
         .flex_row()
-        .items_start()
+        .items_center()
         .justify_start()
-        .rounded(px(6.0))
-        .px(px(6.0))
+        .rounded(px(8.0))
+        .px(px(8.0))
         .py(px(4.0))
-        .hover(|s| s.bg(INTERACTIVE_HOVER_BG))
         .active(|s| s.bg(INTERACTIVE_ACTIVE_BG))
         .on_press(move || {
             on_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
         })
-        .child(paragraph)
-        .into_element()
+        .child(paragraph);
+
+    view()
+        .test_id("fix-panel-suggestion-row")
+        .w_full()
+        .min_h(move || px(single_line_row_height(type_scale(font_size))))
+        .flex_row()
+        .items_stretch()
+        .gap(px(4.0))
+        .rounded(px(8.0))
+        .hover(|s| s.bg(INTERACTIVE_HOVER_BG))
+        .child(apply_btn)
+        .child(render_ignore_button(
+            state,
+            active_variant,
+            font_size,
+            on_post,
+        ))
 }
 
 fn render_fallback_preview(
@@ -1300,207 +1984,94 @@ fn render_fallback_preview(
     )
 }
 
-fn render_footer(
+fn render_variant_controls(
     state: Signal<FixPanelPayload>,
-    active_variant: Signal<usize>,
-    font_size: Signal<f32>,
-    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(render_footer_primary_action(
-            state,
-            active_variant,
-            font_size,
-            on_post,
-        ))
-        .child(render_footer_trailing(state, active_variant, font_size))
-}
-
-fn render_footer_primary_action(
-    state: Signal<FixPanelPayload>,
-    active_variant: Signal<usize>,
-    font_size: Signal<f32>,
-    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    dynamic(move || {
-        if state.get().is_fallback() {
-            button()
-                .test_id("fix-panel-copy")
-                .accessibility_label("Copy suggested fix")
-                .accessibility_hint(
-                    "Copies the suggested text to the clipboard and closes the panel",
-                )
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .h(move || px(type_scale(font_size).control_height()))
-                .px(px(14.0))
-                .rounded(move || nsh_core::prelude::Length::from(theme().radius))
-                .border(px(1.0))
-                .border_color(move || theme().primary)
-                .bg(move || theme().primary)
-                .hover(|s| s.opacity(0.9))
-                .active(|s| s.opacity(0.8))
-                .on_press(move || {
-                    if let FixPanelPayload::Fallback(content) = state.get() {
-                        on_post(
-                            FIX_PANEL_POST_COPY,
-                            json!({ "text": content.suggested_text }),
-                        );
-                    }
-                })
-                .child(
-                    text("Copy")
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().primary_foreground),
-                )
-                .into_element()
-        } else {
-            button()
-                .test_id("fix-panel-ignore")
-                .accessibility_label("Ignore suggestion")
-                .accessibility_hint("Hides this suggestion now and shows it less often over time")
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .h(move || px(type_scale(font_size).control_height()))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .hover(|s| s.bg(INTERACTIVE_HOVER_BG))
-                .active(|s| s.bg(INTERACTIVE_ACTIVE_BG))
-                .on_press(move || {
-                    if let Some(suggestion) = state.get().active_suggestion(active_variant.get()) {
-                        on_post(FIX_PANEL_POST_IGNORE, suggestion.to_json());
-                    }
-                })
-                .child(
-                    text("Ignore")
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().muted_foreground),
-                )
-                .into_element()
-        }
-    })
-}
-
-fn render_footer_trailing(
-    state: Signal<FixPanelPayload>,
-    active_variant: Signal<usize>,
+    active_variant: LinkedSignal<usize>,
     font_size: Signal<f32>,
 ) -> impl IntoElement {
-    dynamic(move || {
-        let payload = state.get();
-        if payload.has_multiple_variants() {
-            let count = payload.variant_count();
-            let current = active_variant.get().min(count.saturating_sub(1));
-            let prev_state = if current == 0 {
-                ButtonState::Disabled
-            } else {
-                ButtonState::Enabled
-            };
-            let next_state = if current + 1 >= count {
-                ButtonState::Disabled
-            } else {
-                ButtonState::Enabled
-            };
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .child(icon_button(
-                    font_size,
-                    "<",
-                    "Previous suggestion variant",
-                    "Shows the previous rewrite suggestion",
-                    "fix-panel-prev-variant",
-                    prev_state,
-                    move || {
-                        let idx = active_variant.get();
-                        if idx > 0 {
-                            active_variant.set(idx - 1);
-                        }
-                    },
-                ))
-                .child(icon_button(
-                    font_size,
-                    ">",
-                    "Next suggestion variant",
-                    "Shows the next rewrite suggestion",
-                    "fix-panel-next-variant",
-                    next_state,
-                    move || {
-                        let max_idx = state.get().variant_count().saturating_sub(1);
-                        let idx = active_variant.get();
-                        if idx < max_idx {
-                            active_variant.set(idx + 1);
-                        }
-                    },
-                ))
-                .into_element()
-        } else {
-            text("Esc to close")
-                .text_size(move || px(type_scale(font_size).meta()))
-                .text_color(move || theme().muted_foreground)
-                .into_element()
-        }
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonState {
-    Enabled,
-    Disabled,
-}
-
-fn icon_button(
-    font_size: Signal<f32>,
-    glyph: &'static str,
-    accessibility_label: &'static str,
-    accessibility_hint: &'static str,
-    test_id: &'static str,
-    state: ButtonState,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .test_id(test_id)
-        .accessibility_label(accessibility_label)
-        .accessibility_hint(accessibility_hint)
-        .disabled(state == ButtonState::Disabled)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .w(move || px(type_scale(font_size).control_height()))
-        .h(move || px(type_scale(font_size).control_height()))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(INTERACTIVE_HOVER_BG))
-        .active(|s| s.bg(INTERACTIVE_ACTIVE_BG))
-        .disabled_style(|s| s.opacity(0.4))
-        .on_press(on_press)
-        .child(
-            text(glyph)
-                .text_size(move || px(type_scale(font_size).body()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
+    when(
+        move || state.get().has_multiple_variants(),
+        move || {
+            dynamic(move || {
+                let count = state.get().variant_count();
+                let current = active_variant.get().min(count.saturating_sub(1));
+                let prev_state = if current == 0 {
+                    IconButtonState::Disabled
+                } else {
+                    IconButtonState::Enabled
+                };
+                let next_state = if current + 1 >= count {
+                    IconButtonState::Disabled
+                } else {
+                    IconButtonState::Enabled
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        IconButton::new(
+                            "fix-panel-prev-variant",
+                            "<",
+                            "Previous suggestion variant",
+                            "Previous variant",
+                        )
+                        .accessibility_hint("Shows the previous rewrite suggestion")
+                        .state(prev_state)
+                        .render(font_size, move || {
+                            let idx = active_variant.get();
+                            if idx > 0 {
+                                active_variant.set(idx - 1);
+                            }
+                        }),
+                    )
+                    .child(
+                        IconButton::new(
+                            "fix-panel-next-variant",
+                            ">",
+                            "Next suggestion variant",
+                            "Next variant",
+                        )
+                        .accessibility_hint("Shows the next rewrite suggestion")
+                        .state(next_state)
+                        .render(font_size, move || {
+                            let max_idx = state.get().variant_count().saturating_sub(1);
+                            let idx = active_variant.get();
+                            if idx < max_idx {
+                                active_variant.set(idx + 1);
+                            }
+                        }),
+                    )
+            })
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::color::Hsla;
+    use std::cell::Cell;
+
+    use nsh_core::{
+        color::Hsla,
+        geometry::{Point, Points},
+        prelude::WheelDelta,
+    };
 
     use super::{
         DIFF_ADDED_BG, DIFF_ADDED_FG, DIFF_REMOVED_BG, DIFF_REMOVED_FG, DictionaryChoicesContent,
-        DiffSegment, FallbackReason, FixPanelContent, FixPanelPayload, MAX_DICTIONARY_CHOICES,
-        MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, PILL_BG, PILL_FG, PILL_HOVER_BG, SuggestionBadge,
-        SuggestionContent, SuggestionVariantsContent, compute_word_diff, estimate_panel_height,
-        estimate_payload_height,
+        DiffGranularity, DiffSegment, FallbackReason, FixPanelContent, FixPanelPayload,
+        INTERACTIVE_ACTIVE_BG, INTERACTIVE_HOVER_BG, MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT,
+        MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement, SuggestionBadge,
+        SuggestionContent, SuggestionVariantsContent, compute_char_diff, compute_word_diff,
+        diff_granularity_for_payload, diff_granularity_for_suggestion, estimate_panel_height,
+        estimate_payload_height, estimate_payload_size, estimate_payload_width,
+        is_single_word_replacement, parse_step_choice_delta, single_line_row_height,
+        step_choice_index, wheel_delta_step,
     };
+    use crate::typography::{
+        DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, UiTypeScale,
+    };
+    use nsh_core::element::AdaptiveColor;
 
     fn channel_to_linear(channel: f64) -> f64 {
         if channel <= 0.04045 {
@@ -1526,12 +2097,13 @@ mod tests {
     }
 
     #[test]
-    fn diff_and_pill_tokens_meet_wcag_aa_and_differ_across_themes() {
+    fn diff_and_row_surface_tokens_meet_wcag_aa_and_differ_across_themes() {
+        let popover_fg = AdaptiveColor::rgb(0x18_18_1B, 0xFA_FA_FA);
         let pairs = [
             ("diff removed", DIFF_REMOVED_FG, DIFF_REMOVED_BG),
             ("diff added", DIFF_ADDED_FG, DIFF_ADDED_BG),
-            ("pill resting", PILL_FG, PILL_BG),
-            ("pill hover", PILL_FG, PILL_HOVER_BG),
+            ("hover/active row surface", popover_fg, INTERACTIVE_HOVER_BG),
+            ("pressed row surface", popover_fg, INTERACTIVE_ACTIVE_BG),
         ];
         for (name, fg, bg) in pairs {
             assert_ne!(
@@ -1553,6 +2125,80 @@ mod tests {
                 "{name} Dark contrast {dark_ratio:.2}:1 below 4.5:1"
             );
         }
+    }
+
+    #[test]
+    fn classifies_single_word_replacements_and_category_labels() {
+        let single = SuggestionContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 3,
+            original: String::from("teh"),
+            replacement: String::from("the"),
+            explanation: SuggestionContent::default_explanation("teh", "the"),
+            detail: None,
+        };
+        assert!(is_single_word_replacement(&single));
+        assert_eq!(
+            FixPanelPayload::Suggestion(single).category_label(),
+            "Spelling"
+        );
+
+        let multi = SuggestionContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 10,
+            original: String::from("very quick"),
+            replacement: String::from("rapid"),
+            explanation: String::from("Tighten phrasing."),
+            detail: None,
+        };
+        assert!(!is_single_word_replacement(&multi));
+        assert_eq!(
+            FixPanelPayload::Suggestion(multi).category_label(),
+            "Suggestion"
+        );
+
+        let insert = SuggestionContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 0,
+            original: String::new(),
+            replacement: String::from("very"),
+            explanation: String::from("Insert."),
+            detail: None,
+        };
+        assert!(!is_single_word_replacement(&insert));
+
+        let dict = FixPanelPayload::DictionaryChoices(DictionaryChoicesContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 3,
+            original: String::from("teh"),
+            choices: vec![String::from("the"), String::from("ten")],
+            explanation: DictionaryChoicesContent::default_explanation("teh"),
+            detail: None,
+        });
+        assert_eq!(dict.category_label(), "Spelling · \"teh\"");
+
+        assert_eq!(
+            FallbackReason::LargeRewrite {
+                distance_percent: Some(42)
+            }
+            .short_label(),
+            "Large rewrite (42%)"
+        );
+        assert_eq!(
+            FallbackReason::LargeRewrite {
+                distance_percent: None
+            }
+            .short_label(),
+            "Large rewrite (>30%)"
+        );
     }
 
     #[test]
@@ -1594,11 +2240,182 @@ mod tests {
     }
 
     #[test]
-    fn estimates_height_within_bounds_and_caps_preview_lines() {
+    fn computes_char_level_diff_for_single_word_replacements_and_edge_cases() {
+        assert_eq!(
+            compute_char_diff("teh", "the"),
+            vec![
+                DiffSegment::Unchanged(String::from("t")),
+                DiffSegment::Removed(String::from("e")),
+                DiffSegment::Unchanged(String::from("h")),
+                DiffSegment::Added(String::from("e")),
+            ],
+            "transposition highlights only changed letters"
+        );
+        assert_eq!(
+            compute_char_diff("teh", "ten"),
+            vec![
+                DiffSegment::Unchanged(String::from("te")),
+                DiffSegment::Removed(String::from("h")),
+                DiffSegment::Added(String::from("n")),
+            ],
+            "trailing substitution merges unchanged prefix"
+        );
+        assert_eq!(
+            compute_char_diff("cat", "bat"),
+            vec![
+                DiffSegment::Removed(String::from("c")),
+                DiffSegment::Added(String::from("b")),
+                DiffSegment::Unchanged(String::from("at")),
+            ],
+            "leading letter replacement emits removed then added without extra padding"
+        );
+        assert_eq!(
+            compute_char_diff("recieve", "receive"),
+            vec![
+                DiffSegment::Unchanged(String::from("rec")),
+                DiffSegment::Removed(String::from("i")),
+                DiffSegment::Unchanged(String::from("e")),
+                DiffSegment::Added(String::from("i")),
+                DiffSegment::Unchanged(String::from("ve")),
+            ],
+            "interior transposition preserves surrounding unchanged letters"
+        );
+        assert_eq!(
+            compute_char_diff("", "the"),
+            vec![DiffSegment::Added(String::from("the"))],
+            "empty original emits plain added replacement"
+        );
+        assert_eq!(
+            compute_char_diff("extra", ""),
+            vec![DiffSegment::Removed(String::from("extra"))],
+            "empty replacement emits removed original"
+        );
+        assert_eq!(
+            compute_char_diff("the", "the"),
+            vec![DiffSegment::Unchanged(String::from("the"))],
+            "identical words emit single unchanged run"
+        );
+        assert_eq!(
+            compute_char_diff("", ""),
+            Vec::new(),
+            "empty pair emits no segments"
+        );
+        assert_eq!(
+            compute_char_diff("café", "cafe"),
+            vec![
+                DiffSegment::Unchanged(String::from("caf")),
+                DiffSegment::Removed(String::from("é")),
+                DiffSegment::Added(String::from("e")),
+            ],
+            "handles multi-byte Unicode scalar values cleanly"
+        );
+    }
+
+    #[test]
+    fn dispatches_char_diff_for_single_word_and_word_diff_for_other_suggestions() {
+        let make = |original: &str, replacement: &str| SuggestionContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: original.len(),
+            original: original.to_owned(),
+            replacement: replacement.to_owned(),
+            explanation: SuggestionContent::default_explanation(original, replacement),
+            detail: None,
+        };
+
+        let single = make("teh", "the");
+        assert_eq!(
+            diff_granularity_for_suggestion(&single),
+            DiffGranularity::Char
+        );
+        assert_eq!(
+            diff_granularity_for_payload(&FixPanelPayload::Suggestion(single.clone()), &single),
+            DiffGranularity::Char
+        );
+
+        let multi_orig = make("very quick", "rapid");
+        assert_eq!(
+            diff_granularity_for_suggestion(&multi_orig),
+            DiffGranularity::Word
+        );
+
+        let multi_repl = make("alot", "a lot");
+        assert_eq!(
+            diff_granularity_for_suggestion(&multi_repl),
+            DiffGranularity::Word
+        );
+
+        let insert = make("", "very");
+        assert_eq!(
+            diff_granularity_for_suggestion(&insert),
+            DiffGranularity::Word
+        );
+
+        let delete = make("extra", "");
+        assert_eq!(
+            diff_granularity_for_suggestion(&delete),
+            DiffGranularity::Word
+        );
+
+        let ai_variants = FixPanelPayload::SuggestionVariants(SuggestionVariantsContent {
+            badge: SuggestionBadge::AiRewrite,
+            initial_index: 0,
+            variants: vec![single.clone()],
+        });
+        assert_eq!(
+            diff_granularity_for_payload(&ai_variants, &single),
+            DiffGranularity::Word,
+            "AI rewrite variants always stay word-level"
+        );
+
+        let dict = FixPanelPayload::DictionaryChoices(DictionaryChoicesContent {
+            paragraph_index: 0,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 3,
+            original: String::from("teh"),
+            choices: vec![String::from("the"), String::from("ten")],
+            explanation: DictionaryChoicesContent::default_explanation("teh"),
+            detail: None,
+        });
+        assert_eq!(
+            diff_granularity_for_payload(&dict, &single),
+            DiffGranularity::Char,
+            "dictionary multi-choice active row uses letter-level diff"
+        );
+    }
+
+    #[test]
+    fn single_line_row_height_matches_control_height_and_scales_with_body_text() {
+        let min_scale = UiTypeScale::new(MIN_UI_FONT_SIZE);
+        let default_scale = UiTypeScale::new(DEFAULT_UI_FONT_SIZE);
+        let max_scale = UiTypeScale::new(MAX_UI_FONT_SIZE);
+
+        assert!(
+            (single_line_row_height(min_scale) - 28.0).abs() < f32::EPSILON,
+            "min scale single-line row height should be 28pt"
+        );
+        assert!(
+            (single_line_row_height(default_scale) - 28.0).abs() < f32::EPSILON,
+            "default scale single-line row height should be 28pt"
+        );
+        assert!(
+            single_line_row_height(max_scale) >= max_scale.control_height(),
+            "max scale single-line row height must stay >= control_height()"
+        );
+        assert!(
+            single_line_row_height(max_scale) >= max_scale.body() + 8.0,
+            "max scale single-line row height must fit body text + vertical padding"
+        );
+    }
+
+    #[test]
+    fn estimates_content_fitted_size_within_bounds_and_caps_preview_lines() {
         let short = estimate_panel_height("Hello world", None);
         assert!(
-            (short - MIN_PANEL_HEIGHT).abs() < f64::EPSILON,
-            "expected short text clamped to MIN_PANEL_HEIGHT, got {short}"
+            (short - MIN_PANEL_HEIGHT).abs() < 4.0,
+            "expected short fallback near MIN_PANEL_HEIGHT, got {short}"
         );
 
         let long_text = "word ".repeat(300);
@@ -1614,20 +2431,24 @@ mod tests {
             "expected long fallback capped to 4 preview lines ({four}), got {long}"
         );
 
-        let dict = FixPanelPayload::DictionaryChoices(DictionaryChoicesContent {
+        let single_word = FixPanelPayload::Suggestion(SuggestionContent {
             paragraph_index: 0,
             span_index: 0,
             start_utf16: 0,
             end_utf16: 3,
             original: String::from("teh"),
-            choices: (0..8).map(|i| format!("choice{i}")).collect(),
-            explanation: DictionaryChoicesContent::default_explanation("teh"),
+            replacement: String::from("the"),
+            explanation: SuggestionContent::default_explanation("teh", "the"),
             detail: None,
         });
-        let dict_h = estimate_payload_height(&dict);
+        let (sw, sh) = estimate_payload_size(&single_word);
         assert!(
-            (MIN_PANEL_HEIGHT..=MAX_PANEL_HEIGHT).contains(&dict_h),
-            "expected dictionary height within bounds, got {dict_h}"
+            (MIN_PANEL_WIDTH..=300.0).contains(&sw),
+            "expected compact width for single-word fix, got {sw}"
+        );
+        assert!(
+            (MIN_PANEL_HEIGHT..=100.0).contains(&sh),
+            "expected compact height for single-word fix, got {sh}"
         );
 
         let long_suggestion = FixPanelPayload::Suggestion(SuggestionContent {
@@ -1648,7 +2469,46 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_suggestion_and_variant_payloads() {
+    fn estimates_vertical_dictionary_list_height_and_caps_at_five_rows() {
+        let make_dict = |n: usize| {
+            FixPanelPayload::DictionaryChoices(DictionaryChoicesContent {
+                paragraph_index: 0,
+                span_index: 0,
+                start_utf16: 0,
+                end_utf16: 3,
+                original: String::from("teh"),
+                choices: (0..n).map(|i| format!("choice{i}")).collect(),
+                explanation: DictionaryChoicesContent::default_explanation("teh"),
+                detail: None,
+            })
+        };
+        let dict_one_h = estimate_payload_height(&make_dict(1));
+        let dict_three_h = estimate_payload_height(&make_dict(3));
+        let dict_five_h = estimate_payload_height(&make_dict(5));
+        let dict_eight = make_dict(8);
+        let dict_eight_w = estimate_payload_width(&dict_eight);
+        let dict_eight_h = estimate_payload_height(&dict_eight);
+
+        assert!(
+            (MIN_PANEL_WIDTH..=PANEL_WIDTH).contains(&dict_eight_w),
+            "expected dictionary width within bounds, got {dict_eight_w}"
+        );
+        assert!(
+            (MIN_PANEL_HEIGHT..=MAX_PANEL_HEIGHT).contains(&dict_eight_h),
+            "expected dictionary height within bounds, got {dict_eight_h}"
+        );
+        assert!(
+            dict_one_h < dict_three_h && dict_three_h < dict_five_h,
+            "expected vertical choice height to grow with row count: 1={dict_one_h}, 3={dict_three_h}, 5={dict_five_h}"
+        );
+        assert!(
+            (dict_eight_h - dict_five_h).abs() < f64::EPSILON,
+            "expected 8 choices to cap at 5-row height ({dict_five_h}), got {dict_eight_h}"
+        );
+    }
+
+    #[test]
+    fn round_trips_payloads_and_placement() {
         let suggestion = FixPanelPayload::Suggestion(SuggestionContent {
             paragraph_index: 1,
             span_index: 3,
@@ -1663,6 +2523,18 @@ mod tests {
             FixPanelPayload::from_json(&suggestion.to_json()),
             Some(suggestion.clone()),
             "expected suggestion payload JSON round-trip"
+        );
+        assert_eq!(
+            FixPanelPayload::from_json_with_placement(&suggestion.to_json()),
+            Some((suggestion.clone(), PanelPlacement::Above)),
+            "omitted placement must default to Above"
+        );
+        assert_eq!(
+            FixPanelPayload::from_json_with_placement(
+                &suggestion.to_json_with_placement(PanelPlacement::Below)
+            ),
+            Some((suggestion.clone(), PanelPlacement::Below)),
+            "explicit Below placement round-trips"
         );
 
         let variants = FixPanelPayload::SuggestionVariants(SuggestionVariantsContent {
@@ -1850,5 +2722,93 @@ mod tests {
                 "expected JSON round-trip for {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn steps_dictionary_choice_index_with_wrap_around() {
+        assert_eq!(step_choice_index(0, 3, 1), Some(1));
+        assert_eq!(step_choice_index(2, 3, 1), Some(0), "wraps forward");
+        assert_eq!(step_choice_index(0, 3, -1), Some(2), "wraps backward");
+        assert_eq!(step_choice_index(1, 3, -1), Some(0));
+        assert_eq!(step_choice_index(0, 1, 1), Some(0), "single choice stays 0");
+        assert_eq!(
+            step_choice_index(9, 3, 1),
+            Some(0),
+            "clamps out-of-range current before stepping"
+        );
+        assert_eq!(step_choice_index(0, 0, 1), None, "empty choices is no-op");
+        assert_eq!(step_choice_index(0, 3, 0), None, "zero delta is no-op");
+    }
+
+    #[test]
+    fn parses_step_choice_host_event_delta() {
+        assert_eq!(
+            parse_step_choice_delta(&serde_json::json!({ "delta": 1 })),
+            Some(1)
+        );
+        assert_eq!(
+            parse_step_choice_delta(&serde_json::json!({ "delta": -1 })),
+            Some(-1)
+        );
+        assert_eq!(
+            parse_step_choice_delta(&serde_json::json!({ "delta": 0 })),
+            None
+        );
+        assert_eq!(parse_step_choice_delta(&serde_json::json!({})), None);
+        assert_eq!(
+            parse_step_choice_delta(&serde_json::json!({ "delta": "1" })),
+            None
+        );
+    }
+
+    #[test]
+    fn converts_wheel_deltas_into_discrete_choice_steps() {
+        let accum = Cell::new(0.0_f32);
+
+        // Discrete mouse wheel notches step immediately.
+        assert_eq!(
+            wheel_delta_step(WheelDelta::Lines(Point { x: 0.0, y: 1.0 }), &accum),
+            Some(1)
+        );
+        assert_eq!(
+            wheel_delta_step(WheelDelta::Lines(Point { x: 0.0, y: -1.0 }), &accum),
+            Some(-1)
+        );
+        assert_eq!(
+            wheel_delta_step(WheelDelta::Lines(Point { x: 0.0, y: 0.0 }), &accum),
+            None
+        );
+
+        // Precise trackpad deltas accumulate until threshold.
+        assert_eq!(
+            wheel_delta_step(
+                WheelDelta::Points(Point {
+                    x: Points(0.0),
+                    y: Points(10.0),
+                }),
+                &accum
+            ),
+            None
+        );
+        assert_eq!(
+            wheel_delta_step(
+                WheelDelta::Points(Point {
+                    x: Points(0.0),
+                    y: Points(10.0),
+                }),
+                &accum
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            wheel_delta_step(
+                WheelDelta::Points(Point {
+                    x: Points(-20.0),
+                    y: Points(0.0),
+                }),
+                &accum
+            ),
+            Some(-1)
+        );
     }
 }

@@ -27,10 +27,12 @@ pub use fixtures::{
 pub use harness::{HARNESS_EVENT_SHOW, HarnessView, VisualHarness, harness_capabilities};
 pub use lint::{
     A11yNode, LAYOUT_TOLERANCE, LayoutLintOptions, WCAG_AA_LARGE, WCAG_AA_NORMAL, WorkDelta,
-    accessibility_tree, assert_clean_layout, assert_labeled_controls, assert_text_contrast,
-    assert_theme_differs, collect_accessibility_nodes, contrast_ratio, find_accessibility_node,
-    find_layout_node, format_batch_trace, measure_work, relative_luminance, set_color_scheme,
-    start_core_text, start_core_text_macos_windowed, trace_batches, viewport, work_delta,
+    accessibility_tree, assert_clean_layout, assert_icon_button_tooltips, assert_labeled_controls,
+    assert_text_contrast, assert_theme_differs, collect_accessibility_nodes, contrast_ratio,
+    find_accessibility_node, find_layout_node, format_batch_trace, is_icon_only_label,
+    measure_work, relative_luminance, set_color_scheme, start_core_text,
+    start_core_text_desktop_manual_clock, start_core_text_macos_windowed, trace_batches, viewport,
+    work_delta,
 };
 pub use storybook::{
     HostEventEntry, MAX_EVENT_LOG, StorybookState, StorybookView, format_event_payload,

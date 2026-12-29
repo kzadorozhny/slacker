@@ -888,15 +888,15 @@ impl ActiveEditorCoordinator {
     fn handle_apply(self: &Rc<Self>, suggestion: &SuggestionContent) {
         let snapshot = self.active_snapshot.borrow().clone();
         let focused = self.observer.borrow().focused_field();
-        let anchor = focused
-            .as_ref()
-            .and_then(|(_, _, field)| visible_frame_appkit(field, self.mtm))
-            .map_or_else(|| self.fallback_anchor(), panel_rect_from_ns);
-
         let (Some(snapshot), Some((app, field_id, field))) = (snapshot, focused) else {
+            let anchor = self.fallback_anchor();
             self.show_fallback(anchor, stale_text_fallback(&suggestion.replacement, None));
             return;
         };
+        let anchor = resolve_apply_fallback_anchor(
+            *self.last_anchor.borrow(),
+            visible_frame_appkit(&field, self.mtm).map(panel_rect_from_ns),
+        );
         if field_id != snapshot.field_id {
             self.show_fallback(anchor, stale_text_fallback(&suggestion.replacement, None));
             return;
@@ -954,7 +954,16 @@ impl ActiveEditorCoordinator {
     fn fallback_anchor(&self) -> PanelRect {
         self.last_anchor.borrow().unwrap_or(DEFAULT_ANCHOR)
     }
+}
 
+fn resolve_apply_fallback_anchor(
+    last_anchor: Option<PanelRect>,
+    field_frame: Option<PanelRect>,
+) -> PanelRect {
+    last_anchor.or(field_frame).unwrap_or(DEFAULT_ANCHOR)
+}
+
+impl ActiveEditorCoordinator {
     fn schedule_idle_poll(&self) {
         if self.idle_poll_scheduled.replace(true) {
             return;
@@ -1339,6 +1348,28 @@ mod tests {
         assert!(
             filtered.suggestions.is_empty(),
             "subsequent snapshot suppresses soft-ignored word during cooldown"
+        );
+    }
+
+    #[test]
+    fn apply_fallback_anchor_prefers_span_rect_over_field_rect() {
+        let span_rect = PanelRect::new(220.0, 410.0, 42.0, 18.0);
+        let field_rect = PanelRect::new(100.0, 300.0, 600.0, 220.0);
+
+        assert_eq!(
+            resolve_apply_fallback_anchor(Some(span_rect), Some(field_rect)),
+            span_rect,
+            "span anchor must take priority over enclosing edit control frame"
+        );
+        assert_eq!(
+            resolve_apply_fallback_anchor(None, Some(field_rect)),
+            field_rect,
+            "falls back to edit control frame when no span anchor exists"
+        );
+        assert_eq!(
+            resolve_apply_fallback_anchor(None, None),
+            DEFAULT_ANCHOR,
+            "falls back to DEFAULT_ANCHOR when neither span nor field frame exists"
         );
     }
 }

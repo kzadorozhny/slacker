@@ -5,6 +5,7 @@
 
 mod editor;
 mod fix_panel;
+mod icon_button;
 mod menu;
 mod overlay;
 mod settings;
@@ -12,13 +13,16 @@ mod typography;
 
 pub use editor::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView, render_editor};
 pub use fix_panel::{
-    DictionaryChoicesContent, FIX_PANEL_EVENT_SHOW, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
-    FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE, FallbackReason, FixPanelContent,
-    FixPanelPayload, FixPanelView, MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MAX_PREVIEW_LINES,
-    MIN_PANEL_HEIGHT, PANEL_WIDTH, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
-    estimate_panel_height, estimate_payload_height, fix_panel_capabilities, render_fix_panel,
-    render_fix_panel_with_font_size,
+    DictionaryChoicesContent, FIX_PANEL_EVENT_SHOW, FIX_PANEL_EVENT_STEP_CHOICE,
+    FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE,
+    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_DICTIONARY_CHOICES,
+    MAX_PANEL_HEIGHT, MAX_PREVIEW_LINES, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH,
+    PanelPlacement, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
+    estimate_panel_height, estimate_payload_height, estimate_payload_size, estimate_payload_width,
+    fix_panel_capabilities, render_fix_panel, render_fix_panel_with_font_size,
+    render_fix_panel_with_placement,
 };
+pub use icon_button::{IconButton, IconButtonState};
 pub use menu::{
     AppEnabled, AppInfo, AppMenuEntry, AppRunning, AppState, DEFAULT_ACCESSIBILITY_DESC,
     DEFAULT_FALLBACK_TITLE, DEFAULT_ICON, DEFAULT_SYMBOL_NAME, FlashStyle, FrontmostToggle,
