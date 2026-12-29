@@ -12,8 +12,8 @@ use nsh_core::{
     platform::Appearance,
     prelude::{
         AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
-        Length, ParentElement, SharedString, Styled, component, dark, dynamic, on_key, px, scroll,
-        set_color_scheme, signal, text, view, when,
+        Length, ParentElement, SharedString, Styled, component, computed, dark, dynamic, on_key,
+        px, scroll, set_color_scheme, signal, text, view, when,
     },
 };
 use serde_json::Value as JsonValue;
@@ -967,6 +967,7 @@ fn preview_stage(
     menu_bar_state: Signal<MenuBarPreviewPayload>,
     log_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
+    let selected_surface = computed(move || state.with(|s| s.selected().group));
     view()
         .test_id("storybook-stage")
         .flex_1()
@@ -990,34 +991,28 @@ fn preview_stage(
                         .border_color(move || theme().border)
                         .bg(move || theme().background)
                         .overflow_hidden()
-                        .child(dynamic(move || {
-                            let surface = state.with(|s| s.selected().group);
-                            match surface {
-                                FixtureSurface::ActiveEditorOverlay => {
-                                    render_overlay_preview(overlay_state, ui_font_size, log_action)
-                                        .into_element()
-                                }
-                                FixtureSurface::FixPanel => render_fix_panel_with_placement(
-                                    fix_panel.payload,
-                                    fix_panel.placement,
-                                    ui_font_size,
-                                    log_action,
-                                )
-                                .into_element(),
-                                FixtureSurface::Settings => render_settings_with_font_size(
-                                    settings_state,
-                                    ui_font_size,
-                                    move |section| {
-                                        log_action(
-                                            SETTINGS_POST_SECTION_CHANGED,
-                                            section.to_json(),
-                                        );
-                                    },
-                                )
-                                .into_element(),
-                                FixtureSurface::MenuBar => {
-                                    render_menu_bar_preview(menu_bar_state).into_element()
-                                }
+                        .child(dynamic(move || match selected_surface.get() {
+                            FixtureSurface::ActiveEditorOverlay => {
+                                render_overlay_preview(overlay_state, ui_font_size, log_action)
+                                    .into_element()
+                            }
+                            FixtureSurface::FixPanel => render_fix_panel_with_placement(
+                                fix_panel.payload,
+                                fix_panel.placement,
+                                ui_font_size,
+                                log_action,
+                            )
+                            .into_element(),
+                            FixtureSurface::Settings => render_settings_with_font_size(
+                                settings_state,
+                                ui_font_size,
+                                move |section| {
+                                    log_action(SETTINGS_POST_SECTION_CHANGED, section.to_json());
+                                },
+                            )
+                            .into_element(),
+                            FixtureSurface::MenuBar => {
+                                render_menu_bar_preview(menu_bar_state).into_element()
                             }
                         })),
                 ),

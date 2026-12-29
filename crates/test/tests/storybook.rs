@@ -1,12 +1,13 @@
 //! Tier 1 CoreText headless UI-lint tests for [`slacker_test::StorybookView`].
 
-use nsh_core::{AccessibilityRole, platform::ColorScheme};
+use nsh_core::{AccessibilityRole, geometry::Points, platform::ColorScheme};
 use nsh_engine::{HostChannel, Root};
 use slacker_test::{
     FixtureSurface, LAYOUT_TOLERANCE, LayoutLintOptions, StorybookState, StorybookView,
     WCAG_AA_NORMAL, accessibility_tree, all_fixtures, assert_clean_layout, assert_labeled_controls,
     assert_text_contrast, assert_theme_differs, find_accessibility_node, find_layout_node,
-    start_core_text, start_core_text_macos_windowed, viewport,
+    start_core_text, start_core_text_desktop_manual_clock, start_core_text_macos_windowed,
+    viewport,
 };
 use slacker_ui::{
     AppState, DEFAULT_UI_FONT_SIZE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
@@ -414,6 +415,42 @@ fn storybook_overlay_preview_interactive_select_apply_and_dismiss() {
     );
 }
 
+fn popup_anchor_gap_pt() -> f32 {
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "POPUP_ANCHOR_GAP is a small finite point constant"
+    )]
+    {
+        POPUP_ANCHOR_GAP as f32
+    }
+}
+
+fn assert_popup_anchored_above_span(screen: &nsh_testing::Screen, span_id: &str, context: &str) {
+    let nodes = screen.layout_nodes();
+    let span = find_layout_node(&nodes, span_id);
+    let popup = find_layout_node(&nodes, "overlay-popup-container");
+    let gap = popup_anchor_gap_pt();
+    assert!(
+        (popup.bounds.bottom().0 - (span.bounds.top().0 - gap)).abs() <= LAYOUT_TOLERANCE,
+        "{context}: expected popup bottom directly above {span_id} (gap={gap}): span={:?}, popup={:?}",
+        span.bounds,
+        popup.bounds
+    );
+    assert!(
+        (popup.bounds.left().0 - span.bounds.left().0).abs() <= LAYOUT_TOLERANCE,
+        "{context}: expected popup left aligned to {span_id} left: span={:?}, popup={:?}",
+        span.bounds,
+        popup.bounds
+    );
+    assert!(
+        popup.bounds.bottom().0 <= span.bounds.top().0 + LAYOUT_TOLERANCE,
+        "{context}: expected popup not to overlap {span_id}: span={:?}, popup={:?}",
+        span.bounds,
+        popup.bounds
+    );
+}
+
 #[test]
 fn storybook_overlay_preview_anchors_popup_above_and_flips_below() {
     let size = storybook_viewport();
@@ -430,32 +467,8 @@ fn storybook_overlay_preview_anchors_popup_above_and_flips_below() {
         .expect("expected above placement status");
     assert_clean_storybook_layout(app.screen(), size);
 
-    let above_nodes = app.screen().layout_nodes();
-    let above_span = find_layout_node(&above_nodes, "overlay-underline-0");
-    let above_popup = find_layout_node(&above_nodes, "overlay-popup-container");
-    let gap = {
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_possible_truncation,
-            reason = "POPUP_ANCHOR_GAP is a small finite point constant"
-        )]
-        {
-            POPUP_ANCHOR_GAP as f32
-        }
-    };
-    assert!(
-        (above_popup.bounds.bottom().0 - (above_span.bounds.top().0 - gap)).abs()
-            <= LAYOUT_TOLERANCE,
-        "expected above popup bottom directly above underlined span (gap={gap}): span={:?}, popup={:?}",
-        above_span.bounds,
-        above_popup.bounds
-    );
-    assert!(
-        (above_popup.bounds.left().0 - above_span.bounds.left().0).abs() <= LAYOUT_TOLERANCE,
-        "expected above popup left aligned to underlined span left: span={:?}, popup={:?}",
-        above_span.bounds,
-        above_popup.bounds
-    );
+    let gap = popup_anchor_gap_pt();
+    assert_popup_anchored_above_span(app.screen(), "overlay-underline-0", "overlay-popup-replace");
 
     app.press("id:storybook-fixture-overlay-popup-flipped-below")
         .expect("select flipped-below popup fixture");
@@ -486,6 +499,177 @@ fn storybook_overlay_preview_anchors_popup_above_and_flips_below() {
         below_field.bounds,
         below_span.bounds,
         below_popup.bounds
+    );
+}
+
+#[test]
+fn storybook_overlay_rich_draft_anchors_popup_above_scrolled_span_and_clips_offscreen() {
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    // 1. Scroll rich draft down to reveal line 3 ("recieve") and press it (H1).
+    app.press("id:storybook-fixture-overlay-rich-draft")
+        .expect("select rich draft overlay fixture");
+    app.wait_for("Slack — #design-review")
+        .expect("expected rich draft chrome title");
+    let initial_nodes = app.screen().layout_nodes();
+    let unscrolled_recieve_top = find_layout_node(&initial_nodes, "overlay-underline-1")
+        .bounds
+        .top()
+        .0;
+
+    app.scroll("id:overlay-field-scroll", Points(80.0))
+        .expect("scroll rich draft down to reveal recieve");
+    let scrolled_nodes = app.screen().layout_nodes();
+    let scroll_bounds = find_layout_node(&scrolled_nodes, "overlay-field-scroll").bounds;
+    let scrolled_recieve = find_layout_node(&scrolled_nodes, "overlay-underline-1").bounds;
+    assert!(
+        scrolled_recieve.top().0 < unscrolled_recieve_top,
+        "expected recieve to move up after scrolling: before={unscrolled_recieve_top}, after={scrolled_recieve:?}"
+    );
+    assert!(
+        scrolled_recieve.top().0 >= scroll_bounds.top().0 - LAYOUT_TOLERANCE
+            && scrolled_recieve.bottom().0 <= scroll_bounds.bottom().0 + LAYOUT_TOLERANCE,
+        "expected scrolled recieve within visible scroll viewport: scroll={scroll_bounds:?}, recieve={scrolled_recieve:?}"
+    );
+
+    app.press("id:overlay-underline-1")
+        .expect("press scrolled recieve underline");
+    app.wait_for("Popup above span")
+        .expect("expected above placement status for scrolled recieve");
+    app.wait_for("Spelling")
+        .expect("expected spelling fix panel open for scrolled recieve");
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_popup_anchored_above_span(
+        app.screen(),
+        "overlay-underline-1",
+        "scrolled recieve (press)",
+    );
+
+    // 2. Close recieve's popup, scroll back to top, open popup on "teh", scroll out, then restore (H3).
+    app.press("role:button[Close]")
+        .expect("close recieve popup before scrolling back to teh");
+    app.scroll("id:overlay-field-scroll", Points(-200.0))
+        .expect("scroll rich draft back to top");
+    app.press("id:overlay-underline-0")
+        .expect("press teh underline at top of rich draft");
+    app.wait_for("Popup above span")
+        .expect("expected popup above teh at top");
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_popup_anchored_above_span(app.screen(), "overlay-underline-0", "unscrolled teh");
+
+    app.scroll("id:overlay-field-scroll", Points(80.0))
+        .expect("scroll teh out of the clipped field viewport");
+    let hidden_nodes = app.screen().layout_nodes();
+    let hidden_scroll = find_layout_node(&hidden_nodes, "overlay-field-scroll").bounds;
+    let hidden_teh = find_layout_node(&hidden_nodes, "overlay-underline-0").bounds;
+    assert!(
+        hidden_teh.bottom().0 <= hidden_scroll.top().0 + LAYOUT_TOLERANCE,
+        "expected teh scrolled above viewport top: scroll={hidden_scroll:?}, teh={hidden_teh:?}"
+    );
+    app.wait_for("Hover or click an underline")
+        .expect("expected popup status cleared while active span is offscreen");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-popup-container"),
+        "expected popup hidden while active span is scrolled out of view"
+    );
+
+    app.scroll("id:overlay-field-scroll", Points(-200.0))
+        .expect("scroll teh back into view");
+    app.wait_for("Popup above span")
+        .expect("expected popup restored when active span scrolls back into view");
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_popup_anchored_above_span(app.screen(), "overlay-underline-0", "restored teh");
+}
+
+#[test]
+fn storybook_overlay_rich_draft_resets_scroll_on_switch_and_anchors_on_hover() {
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    // 3. Switching away from a scrolled fixture resets geometry and scroll offset (H2).
+    app.press("id:storybook-fixture-overlay-rich-draft")
+        .expect("select rich draft overlay fixture");
+    app.wait_for("Slack — #design-review")
+        .expect("expected rich draft chrome title");
+    let unscrolled_teh_top = find_layout_node(&app.screen().layout_nodes(), "overlay-underline-0")
+        .bounds
+        .top()
+        .0;
+
+    app.scroll("id:overlay-field-scroll", Points(80.0))
+        .expect("scroll rich draft down before switching fixtures");
+    app.press("id:overlay-underline-1")
+        .expect("open scrolled recieve popup before switching fixtures");
+    app.wait_for("Popup above span")
+        .expect("expected scrolled popup open before switching");
+
+    app.press("id:storybook-fixture-overlay-popup-replace")
+        .expect("switch to overlay-popup-replace from scrolled rich draft");
+    app.wait_for("Notes — Draft")
+        .expect("expected overlay-popup-replace chrome title");
+    app.wait_for("Popup above span")
+        .expect("expected popup above span after switching fixtures");
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_popup_anchored_above_span(
+        app.screen(),
+        "overlay-underline-0",
+        "overlay-popup-replace after scrolled rich draft",
+    );
+
+    app.press("id:storybook-fixture-overlay-rich-draft")
+        .expect("switch back to overlay-rich-draft");
+    app.wait_for("Slack — #design-review")
+        .expect("expected rich draft chrome title after switching back");
+    let reset_teh_top = find_layout_node(&app.screen().layout_nodes(), "overlay-underline-0")
+        .bounds
+        .top()
+        .0;
+    assert!(
+        (reset_teh_top - unscrolled_teh_top).abs() <= LAYOUT_TOLERANCE,
+        "expected rich draft scroll position reset to top: initial={unscrolled_teh_top}, after_switch={reset_teh_top}"
+    );
+
+    // 4. Desktop hover trigger on scrolled "recieve" also anchors cleanly above span (H1).
+    let mut desktop = start_core_text_desktop_manual_clock(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+    desktop
+        .press("id:storybook-fixture-overlay-rich-draft")
+        .expect("select rich draft fixture in desktop session");
+    desktop
+        .wait_for("Slack — #design-review")
+        .expect("expected rich draft chrome title in desktop session");
+    desktop
+        .scroll("id:overlay-field-scroll", Points(80.0))
+        .expect("scroll rich draft down in desktop session");
+    desktop
+        .hover("id:overlay-underline-1")
+        .expect("hover scrolled recieve underline");
+    desktop
+        .wait_for("Popup above span")
+        .expect("expected popup above scrolled recieve on hover");
+    desktop
+        .wait_for("Spelling")
+        .expect("expected spelling card on hover over scrolled recieve");
+    assert_clean_storybook_layout(desktop.screen(), size);
+    assert_popup_anchored_above_span(
+        desktop.screen(),
+        "overlay-underline-1",
+        "scrolled recieve (hover)",
     );
 }
 

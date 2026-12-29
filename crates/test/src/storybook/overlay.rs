@@ -16,8 +16,9 @@ use nsh_core::{
     element::Signal,
     geometry::{Bounds, Points},
     prelude::{
-        AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
-        ParentElement, Styled, dynamic, px, scroll, signal, text, view, when,
+        AccessibilityRole, Accessible, ComponentBuilder, Element, ElementRef, FontWeight,
+        Interactive, IntoElement, Memo, ParentElement, ScrollEvent, Styled, computed, dynamic,
+        effect, element_ref, px, scroll, signal, stored, text, view, watch_scroll, when,
     },
 };
 use serde_json::Value as JsonValue;
@@ -50,6 +51,10 @@ const FIELD_LINE_GAP_PT: f64 = 6.0;
 const FALLBACK_RANGE_SPAN_WIDTH_PT: f64 = 32.0;
 /// Minimum change in points required before updating measured layout geometry.
 const LAYOUT_EPSILON_PT: f64 = 0.01;
+/// Minimum visible width and height in points required for a clipped underline
+/// span inside `overlay-field-scroll` to anchor a popup (matching the live
+/// overlay's `2.0pt` sliver threshold).
+const MIN_VISIBLE_SPAN_PT: f64 = 2.0;
 
 fn type_scale(font_size: Signal<f32>) -> UiTypeScale {
     UiTypeScale::new(font_size.get())
@@ -757,18 +762,37 @@ pub fn overlay_fixture_specs() -> Vec<OverlayFixtureSpec> {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MeasuredSpanAnchor {
+    /// Layout measurements are not yet available for this span.
+    Unmeasured,
+    /// Span is measured and visible (possibly clipped) inside `overlay-field-scroll`.
+    Visible(OverlayRect),
+    /// Span is measured, but scrolled outside `overlay-field-scroll`'s visible viewport.
+    ScrolledOutOfView,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct MeasuredOverlayGeometry {
     canvas: Option<OverlayRect>,
     field_wrapper_origin: Option<(f64, f64)>,
     field_origin: Option<(f64, f64)>,
-    scroll_origin: Option<(f64, f64)>,
+    scroll_bounds: Option<OverlayRect>,
+    scroll_offset: (f64, f64),
     col_origin: Option<(f64, f64)>,
     row_origins: HashMap<usize, (f64, f64)>,
     span_bounds: HashMap<usize, (usize, OverlayRect)>,
 }
 
 impl MeasuredOverlayGeometry {
+    fn reset_for_fixture_change(&mut self) {
+        self.scroll_bounds = None;
+        self.scroll_offset = (0.0, 0.0);
+        self.col_origin = None;
+        self.row_origins.clear();
+        self.span_bounds.clear();
+    }
+
     fn canvas_viewport(&self, font_size: f32) -> OverlayRect {
         self.canvas.unwrap_or_else(|| {
             let chrome_height = f64::from(chrome_bar_height(UiTypeScale::new(font_size)));
@@ -781,20 +805,48 @@ impl MeasuredOverlayGeometry {
         })
     }
 
-    fn measured_span_rect(&self, span_index: usize) -> Option<OverlayRect> {
+    fn scroll_viewport_rect(&self) -> Option<OverlayRect> {
         let canvas = self.canvas?;
         let (wx, wy) = self.field_wrapper_origin?;
         let (fx, fy) = self.field_origin?;
-        let (sx, sy) = self.scroll_origin?;
-        let (cx, cy) = self.col_origin?;
-        let &(line_idx, span) = self.span_bounds.get(&span_index)?;
-        let &(rx, ry) = self.row_origins.get(&line_idx)?;
-        Some(OverlayRect::new(
-            canvas.x + wx + fx + sx + cx + rx + span.x,
-            canvas.y + wy + fy + sy + cy + ry + span.y,
+        let scroll = self.scroll_bounds?;
+        OverlayRect::from_bounds(
+            canvas.x + wx + fx + scroll.x,
+            canvas.y + wy + fy + scroll.y,
+            scroll.width,
+            scroll.height,
+        )
+    }
+
+    fn measured_span_anchor(&self, span_index: usize) -> MeasuredSpanAnchor {
+        let Some(scroll_viewport) = self.scroll_viewport_rect() else {
+            return MeasuredSpanAnchor::Unmeasured;
+        };
+        let Some((cx, cy)) = self.col_origin else {
+            return MeasuredSpanAnchor::Unmeasured;
+        };
+        let Some(&(line_idx, span)) = self.span_bounds.get(&span_index) else {
+            return MeasuredSpanAnchor::Unmeasured;
+        };
+        let Some(&(rx, ry)) = self.row_origins.get(&line_idx) else {
+            return MeasuredSpanAnchor::Unmeasured;
+        };
+        let (scroll_x, scroll_y) = self.scroll_offset;
+        let raw = OverlayRect::new(
+            scroll_viewport.x - scroll_x + cx + rx + span.x,
+            scroll_viewport.y - scroll_y + cy + ry + span.y,
             span.width,
             span.height,
-        ))
+        );
+        match raw.intersect(scroll_viewport) {
+            Some(clipped)
+                if clipped.width >= MIN_VISIBLE_SPAN_PT
+                    && clipped.height >= MIN_VISIBLE_SPAN_PT =>
+            {
+                MeasuredSpanAnchor::Visible(clipped)
+            }
+            _ => MeasuredSpanAnchor::ScrolledOutOfView,
+        }
     }
 }
 
@@ -832,10 +884,25 @@ fn rect_changed(prev: Option<OverlayRect>, next: OverlayRect) -> bool {
     }
 }
 
-fn record_canvas(geometry: Signal<MeasuredOverlayGeometry>, bounds: &Bounds<Points>) {
+fn record_rect(
+    geometry: Signal<MeasuredOverlayGeometry>,
+    slot: fn(&mut MeasuredOverlayGeometry) -> &mut Option<OverlayRect>,
+    read: fn(&MeasuredOverlayGeometry) -> Option<OverlayRect>,
+    bounds: &Bounds<Points>,
+) {
     let next = overlay_rect_from_bounds(bounds);
-    if geometry.with_untracked(|g| rect_changed(g.canvas, next)) {
-        geometry.update(|g| g.canvas = Some(next));
+    if geometry.with_untracked(|g| rect_changed(read(g), next)) {
+        geometry.update(|g| *slot(g) = Some(next));
+    }
+}
+
+fn record_scroll_offset(geometry: Signal<MeasuredOverlayGeometry>, event: &ScrollEvent) {
+    let next = (f64::from(event.offset.x.0), f64::from(event.offset.y.0));
+    if !next.0.is_finite() || !next.1.is_finite() {
+        return;
+    }
+    if geometry.with_untracked(|g| origin_changed(Some(g.scroll_offset), next)) {
+        geometry.update(|g| g.scroll_offset = next);
     }
 }
 
@@ -894,14 +961,17 @@ fn resolve_popup_layout(
         let suggestion = s.active_suggestion()?;
         let (anchor, canvas_viewport) = geometry.with(|g| {
             let canvas_viewport = g.canvas_viewport(current_font_size);
-            let anchor = g
-                .measured_span_rect(suggestion.content.span_index)
-                .unwrap_or_else(|| {
+            let anchor = match g.measured_span_anchor(suggestion.content.span_index) {
+                MeasuredSpanAnchor::Visible(rect) => Some(rect),
+                MeasuredSpanAnchor::Unmeasured => Some(
                     s.fixture()
-                        .estimated_span_anchor(suggestion, current_font_size)
-                });
+                        .estimated_span_anchor(suggestion, current_font_size),
+                ),
+                MeasuredSpanAnchor::ScrolledOutOfView => None,
+            };
             (anchor, canvas_viewport)
         });
+        let anchor = anchor?;
         let (popup_rect, placement) = s.fixture().compute_popup_layout_for_anchor(
             suggestion,
             current_font_size,
@@ -923,7 +993,17 @@ pub fn render_overlay_preview(
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
     let geometry = signal(MeasuredOverlayGeometry::default());
-    let has_active_popup = move || state.with(OverlayPreviewState::is_popup_open);
+    let scroll_ref = element_ref();
+    let active_fixture = computed(move || state.with(|s| s.fixture().clone()));
+    watch_scroll(
+        move || scroll_ref.node(),
+        move |event: &ScrollEvent| record_scroll_offset(geometry, event),
+    );
+    effect(move || {
+        active_fixture.with(|_| ());
+        geometry.update(MeasuredOverlayGeometry::reset_for_fixture_change);
+    });
+    let has_visible_popup = move || resolve_popup_layout(state, geometry, font_size).is_some();
     let push_field_down = move || state.with(|s| !s.fixture().anchor_near_top);
 
     view()
@@ -944,7 +1024,9 @@ pub fn render_overlay_preview(
                 .flex_col()
                 .py(px(pt_f32(CANVAS_PAD_Y_PT)))
                 .overflow_hidden()
-                .on_layout(move |bounds: &Bounds<Points>| record_canvas(geometry, bounds))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    record_rect(geometry, |g| &mut g.canvas, |g| g.canvas, bounds);
+                })
                 .child(when(push_field_down, || view().flex_1()))
                 .child(
                     view()
@@ -958,9 +1040,15 @@ pub fn render_overlay_preview(
                                 bounds,
                             );
                         })
-                        .child(target_text_field(state, geometry, font_size)),
+                        .child(target_text_field(
+                            state,
+                            active_fixture,
+                            geometry,
+                            scroll_ref,
+                            font_size,
+                        )),
                 )
-                .child(when(has_active_popup, move || {
+                .child(when(has_visible_popup, move || {
                     anchored_popup(state, geometry, font_size, on_post)
                 })),
         )
@@ -1012,9 +1100,12 @@ fn app_chrome_bar(
 
 fn target_text_field(
     state: Signal<OverlayPreviewState>,
+    active_fixture: Memo<OverlayPreviewFixture>,
     geometry: Signal<MeasuredOverlayGeometry>,
+    scroll_ref: ElementRef,
     font_size: Signal<f32>,
 ) -> impl IntoElement {
+    let fixture_epoch = stored(0u64);
     view()
         .test_id("overlay-target-field")
         .w_full()
@@ -1036,40 +1127,39 @@ fn target_text_field(
                 bounds,
             );
         })
-        .child(
+        .child(dynamic(move || {
+            let lines = active_fixture.with(|f| f.lines.clone());
+            let epoch = fixture_epoch.with(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            });
+            let mut col = view()
+                .flex_col()
+                .gap(px(pt_f32(FIELD_LINE_GAP_PT)))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    record_origin(geometry, |g| &mut g.col_origin, |g| g.col_origin, bounds);
+                });
+            for (line_idx, line) in lines.into_iter().enumerate() {
+                col = col.child(render_field_line(
+                    line_idx, line, state, geometry, font_size,
+                ));
+            }
             scroll()
+                .key(format!("overlay-field-scroll-{epoch}"))
+                .element_ref(&scroll_ref)
                 .test_id("overlay-field-scroll")
                 .flex_1()
                 .p(px(pt_f32(FIELD_SCROLL_PAD_PT)))
                 .on_layout(move |bounds: &Bounds<Points>| {
-                    record_origin(
+                    record_rect(
                         geometry,
-                        |g| &mut g.scroll_origin,
-                        |g| g.scroll_origin,
+                        |g| &mut g.scroll_bounds,
+                        |g| g.scroll_bounds,
                         bounds,
                     );
                 })
-                .child(dynamic(move || {
-                    let lines = state.with(|s| s.fixture().lines.clone());
-                    let mut col = view()
-                        .flex_col()
-                        .gap(px(pt_f32(FIELD_LINE_GAP_PT)))
-                        .on_layout(move |bounds: &Bounds<Points>| {
-                            record_origin(
-                                geometry,
-                                |g| &mut g.col_origin,
-                                |g| g.col_origin,
-                                bounds,
-                            );
-                        });
-                    for (line_idx, line) in lines.into_iter().enumerate() {
-                        col = col.child(render_field_line(
-                            line_idx, line, state, geometry, font_size,
-                        ));
-                    }
-                    col
-                })),
-        )
+                .child(col)
+        }))
 }
 
 fn render_field_line(
@@ -1278,6 +1368,18 @@ fn anchored_popup(
     font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
+    let popup_spec = computed(move || {
+        let payload = state.with(|s| {
+            s.active_suggestion()
+                .map(|item| FixPanelPayload::Suggestion(item.content.clone()))
+        })?;
+        let (_, placement, _) = resolve_popup_layout(state, geometry, font_size)?;
+        let placement = match placement {
+            PopupPlacement::Above => PanelPlacement::Above,
+            PopupPlacement::Below => PanelPlacement::Below,
+        };
+        Some((payload, placement))
+    });
     view()
         .test_id("overlay-popup-container")
         .role(AccessibilityRole::Group)
@@ -1305,42 +1407,36 @@ fn anchored_popup(
             px(pt_f32(height))
         })
         .child(dynamic(move || {
-            let payload = state.with(|s| {
-                s.active_suggestion()
-                    .map(|item| FixPanelPayload::Suggestion(item.content.clone()))
-                    .unwrap_or_default()
-            });
-            let placement =
-                match resolve_popup_layout(state, geometry, font_size).map(|(_, p, _)| p) {
-                    Some(PopupPlacement::Above) => PanelPlacement::Above,
-                    Some(PopupPlacement::Below) | None => PanelPlacement::Below,
-                };
-            let popup_signal = signal(payload);
-            let placement_signal = signal(placement);
-            render_fix_panel_with_placement(
-                popup_signal,
-                placement_signal,
-                font_size,
-                move |name, payload| {
-                    on_post(name, payload);
-                    if name == FIX_PANEL_POST_APPLY {
-                        state.update(OverlayPreviewState::apply_active);
-                    } else if name == FIX_PANEL_POST_DISMISS {
-                        state.update(OverlayPreviewState::dismiss_popup);
-                    }
-                },
-            )
-            .into_element()
+            popup_spec.get().map(|(payload, placement)| {
+                let popup_signal = signal(payload);
+                let placement_signal = signal(placement);
+                render_fix_panel_with_placement(
+                    popup_signal,
+                    placement_signal,
+                    font_size,
+                    move |name, payload| {
+                        on_post(name, payload);
+                        if name == FIX_PANEL_POST_APPLY {
+                            state.update(OverlayPreviewState::apply_active);
+                        } else if name == FIX_PANEL_POST_DISMISS {
+                            state.update(OverlayPreviewState::dismiss_popup);
+                        }
+                    },
+                )
+                .into_element()
+            })
         }))
 }
 
 #[cfg(test)]
 mod tests {
-    use slacker_ui::{DEFAULT_UI_FONT_SIZE, POPUP_ANCHOR_GAP, POPUP_SCREEN_MARGIN, PopupPlacement};
+    use slacker_ui::{
+        DEFAULT_UI_FONT_SIZE, OverlayRect, POPUP_ANCHOR_GAP, POPUP_SCREEN_MARGIN, PopupPlacement,
+    };
 
     use super::{
-        CANVAS_PAD_Y_PT, CHROME_HEIGHT_PT, OVERLAY_PREVIEW_WIDTH, OverlayPreviewState,
-        overlay_fixture_specs,
+        CANVAS_PAD_Y_PT, CHROME_HEIGHT_PT, MIN_VISIBLE_SPAN_PT, MeasuredOverlayGeometry,
+        MeasuredSpanAnchor, OVERLAY_PREVIEW_WIDTH, OverlayPreviewState, overlay_fixture_specs,
     };
 
     fn fixture_by_id(id: &str) -> OverlayPreviewState {
@@ -1509,5 +1605,120 @@ mod tests {
             .expect("non-finite font size should still compute layout");
         assert_eq!(nan_placement, default_placement);
         assert_eq!(nan_rect, default_rect);
+    }
+
+    fn sample_measured_geometry() -> MeasuredOverlayGeometry {
+        let mut geometry = MeasuredOverlayGeometry {
+            canvas: Some(OverlayRect::new(0.0, 32.0, 620.0, 408.0)),
+            field_wrapper_origin: Some((0.0, 304.0)),
+            field_origin: Some((16.0, 0.0)),
+            scroll_bounds: Some(OverlayRect::new(1.0, 1.0, 586.0, 90.0)),
+            scroll_offset: (0.0, 0.0),
+            col_origin: Some((12.0, 12.0)),
+            row_origins: std::collections::HashMap::new(),
+            span_bounds: std::collections::HashMap::new(),
+        };
+        geometry.row_origins.insert(2, (0.0, 56.0));
+        geometry
+            .span_bounds
+            .insert(1, (2, OverlayRect::new(48.0, 0.0, 52.0, 22.0)));
+        geometry
+    }
+
+    #[test]
+    fn measured_span_anchor_tracks_scroll_offset_clips_viewport_and_resets_per_fixture() {
+        let empty = MeasuredOverlayGeometry::default();
+        assert_eq!(
+            empty.measured_span_anchor(1),
+            MeasuredSpanAnchor::Unmeasured,
+            "default geometry should report Unmeasured"
+        );
+
+        let mut geometry = sample_measured_geometry();
+        // Scroll viewport origin: (17, 337), size: (586, 90) -> right=603, bottom=427.
+        // Unscrolled span: x=17+12+0+48=77, y=337+12+56+0=405, w=52, h=22 -> bottom=427.
+        assert_eq!(
+            geometry.measured_span_anchor(1),
+            MeasuredSpanAnchor::Visible(OverlayRect::new(77.0, 405.0, 52.0, 22.0)),
+            "unscrolled span should sit at bottom of scroll viewport"
+        );
+        assert_eq!(
+            geometry.measured_span_anchor(99),
+            MeasuredSpanAnchor::Unmeasured,
+            "unknown span index should report Unmeasured"
+        );
+
+        // Positive scroll_offset moves content left/up inside the viewport.
+        geometry.scroll_offset = (4.0, 40.0);
+        assert_eq!(
+            geometry.measured_span_anchor(1),
+            MeasuredSpanAnchor::Visible(OverlayRect::new(73.0, 365.0, 52.0, 22.0)),
+            "positive scroll_offset should shift visible span left and up"
+        );
+
+        // Partial clip at the top edge keeps only the visible intersection.
+        geometry.scroll_offset = (0.0, 78.0);
+        assert_eq!(
+            geometry.measured_span_anchor(1),
+            MeasuredSpanAnchor::Visible(OverlayRect::new(77.0, 337.0, 52.0, 12.0)),
+            "partially scrolled span should clip strictly to scroll viewport top"
+        );
+
+        // A sliver strictly narrower or shorter than MIN_VISIBLE_SPAN_PT hides the anchor.
+        geometry.scroll_offset = (0.0, 68.0 + 22.0 - (MIN_VISIBLE_SPAN_PT - 0.5));
+        assert_eq!(
+            geometry.measured_span_anchor(1),
+            MeasuredSpanAnchor::ScrolledOutOfView,
+            "sub-2pt vertical sliver should report ScrolledOutOfView"
+        );
+
+        // Fully scrolled above viewport top hides the anchor.
+        geometry.scroll_offset = (0.0, 120.0);
+        assert_eq!(
+            geometry.measured_span_anchor(1),
+            MeasuredSpanAnchor::ScrolledOutOfView,
+            "span scrolled above viewport should report ScrolledOutOfView"
+        );
+
+        // Fixture switch reset clears scroll/content state while preserving outer container frames.
+        geometry.reset_for_fixture_change();
+        assert_eq!(
+            geometry.canvas,
+            Some(OverlayRect::new(0.0, 32.0, 620.0, 408.0)),
+            "reset should preserve outer canvas rect"
+        );
+        assert_eq!(
+            geometry.field_wrapper_origin,
+            Some((0.0, 304.0)),
+            "reset should preserve outer field wrapper origin"
+        );
+        assert_eq!(
+            geometry.field_origin,
+            Some((16.0, 0.0)),
+            "reset should preserve outer field origin"
+        );
+        assert_eq!(
+            geometry.scroll_bounds, None,
+            "reset should clear scroll_bounds"
+        );
+        assert_eq!(
+            geometry.scroll_offset,
+            (0.0, 0.0),
+            "reset should zero scroll_offset"
+        );
+        assert_eq!(geometry.col_origin, None, "reset should clear col_origin");
+        assert!(
+            geometry.row_origins.is_empty(),
+            "reset should clear row_origins"
+        );
+        assert!(
+            geometry.span_bounds.is_empty(),
+            "reset should clear span_bounds"
+        );
+        assert_eq!(
+            geometry.measured_span_anchor(1),
+            MeasuredSpanAnchor::Unmeasured,
+            "reset geometry should report Unmeasured until re-layout"
+        );
     }
 }
