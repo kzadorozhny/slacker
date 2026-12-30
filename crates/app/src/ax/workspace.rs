@@ -29,6 +29,10 @@ const CHROMIUM_BROWSER_BUNDLE_IDS: &[&str] = &[
     "org.chromium.Chromium",
 ];
 
+/// Bundle IDs of `WebKit` browsers that expose web placeholder and text-marker semantics.
+const WEBKIT_BROWSER_BUNDLE_IDS: &[&str] =
+    &["com.apple.Safari", "com.apple.SafariTechnologyPreview"];
+
 /// Snapshot of a running macOS application from `NSWorkspace`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunningApp {
@@ -111,6 +115,16 @@ pub(crate) fn is_chromium_browser(bundle_id: &str) -> bool {
     CHROMIUM_BROWSER_BUNDLE_IDS.contains(&bundle_id)
 }
 
+/// Returns `true` if `bundle_id` belongs to a known `WebKit`-based browser.
+pub(crate) fn is_webkit_browser(bundle_id: &str) -> bool {
+    WEBKIT_BROWSER_BUNDLE_IDS.contains(&bundle_id)
+}
+
+/// Returns `true` if `app` is a Chromium browser, `WebKit` browser, or Electron app.
+pub(crate) fn is_web_or_electron_app(app: &RunningApp) -> bool {
+    is_chromium_browser(&app.bundle_id) || is_webkit_browser(&app.bundle_id) || is_electron_app(app)
+}
+
 /// Returns `true` if `bundle_path` looks like an Electron app bundle on disk.
 pub(crate) fn is_electron_bundle(bundle_path: &Path) -> bool {
     bundle_path
@@ -151,6 +165,36 @@ mod tests {
             !is_chromium_browser("com.apple.Safari"),
             "Safari is WebKit, not Chromium"
         );
+        assert!(
+            is_webkit_browser("com.apple.Safari"),
+            "Safari should match WebKit browser list"
+        );
+        assert!(
+            is_webkit_browser("com.apple.SafariTechnologyPreview"),
+            "Safari Technology Preview should match WebKit browser list"
+        );
+        assert!(
+            !is_webkit_browser("com.google.Chrome"),
+            "Chrome is Chromium, not WebKit"
+        );
+        assert!(is_web_or_electron_app(&RunningApp {
+            pid: 1,
+            bundle_id: String::from("com.apple.Safari"),
+            localized_name: None,
+            bundle_path: None,
+        }));
+        assert!(is_web_or_electron_app(&RunningApp {
+            pid: 2,
+            bundle_id: String::from("com.google.Chrome"),
+            localized_name: None,
+            bundle_path: None,
+        }));
+        assert!(!is_web_or_electron_app(&RunningApp {
+            pid: 3,
+            bundle_id: String::from("com.apple.Notes"),
+            localized_name: None,
+            bundle_path: None,
+        }));
     }
 
     #[test]

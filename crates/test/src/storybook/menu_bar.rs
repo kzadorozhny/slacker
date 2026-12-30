@@ -15,8 +15,7 @@ use nsh_core::{
     },
 };
 use slacker_ui::{
-    AppEnabled, AppMenuEntry, AppRunning, AppState, DEFAULT_ICON, FlashStyle, IconAppearance,
-    MenuSnapshot,
+    AppEnabled, AppMenuEntry, AppRunning, AppState, FlashStyle, IconAppearance, MenuSnapshot,
 };
 
 /// Width of the simulated main dropdown menu card in points.
@@ -45,7 +44,7 @@ impl StatusIconPreview {
     pub const fn icon(self) -> IconAppearance {
         match self.flash {
             Some(flash) => flash.appearance(),
-            None => DEFAULT_ICON,
+            None => self.state.icon_appearance(),
         }
     }
 
@@ -64,6 +63,7 @@ impl StatusIconPreview {
             AppState::AccessibilityNeeded => "!",
             AppState::ClaudeNotConfigured => "○",
             AppState::HotkeyUnavailable => "⊘",
+            AppState::HighlightsUnavailable => "✕",
             AppState::Waiting => "◷",
         }
     }
@@ -133,6 +133,7 @@ const fn state_short_label(state: AppState) -> &'static str {
         AppState::AccessibilityNeeded => "Accessibility",
         AppState::ClaudeNotConfigured => "No Claude",
         AppState::HotkeyUnavailable => "No Hotkey",
+        AppState::HighlightsUnavailable => "No Highlights",
         AppState::Waiting => "Waiting",
     }
 }
@@ -214,15 +215,16 @@ fn render_status_strip_scene(icons: &[StatusIconPreview]) -> impl IntoElement {
         strip_icons = strip_icons.child(status_bar_icon_chip(*entry, ChipState::Inactive));
     }
 
-    let mut state_row_one = view().flex_row().gap(px(8.0));
-    let mut state_row_two = view().flex_row().gap(px(8.0));
-    for (idx, entry) in state_icons.iter().copied().enumerate() {
-        let card = icon_state_card(entry);
-        if idx < 3 {
-            state_row_one = state_row_one.child(card);
-        } else {
-            state_row_two = state_row_two.child(card);
+    let mut state_grid = view().flex_col().gap(px(8.0));
+    for chunk in state_icons.chunks(3) {
+        let mut row = view().flex_row().gap(px(8.0));
+        for &entry in chunk {
+            row = row.child(icon_state_card(entry));
         }
+        for _ in chunk.len()..3 {
+            row = row.child(view().flex_1());
+        }
+        state_grid = state_grid.child(row);
     }
 
     let mut flash_row = view().flex_row().gap(px(8.0));
@@ -247,8 +249,7 @@ fn render_status_strip_scene(icons: &[StatusIconPreview]) -> impl IntoElement {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
-                .child(state_row_one)
-                .child(state_row_two)
+                .child(state_grid)
                 .child(
                     text("Flash Styles (StatusIconFlash)")
                         .text_size(px(11.0))
@@ -731,7 +732,7 @@ fn menu_separator() -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use slacker_ui::{AppState, DEFAULT_ICON, FlashStyle};
+    use slacker_ui::{AppState, FlashStyle};
 
     use super::default_status_icon_previews;
 
@@ -745,7 +746,7 @@ mod tests {
                 .iter()
                 .find(|entry| entry.flash.is_none() && entry.state == state)
                 .expect("expected preview entry for AppState");
-            assert_eq!(entry.icon(), DEFAULT_ICON);
+            assert_eq!(entry.icon(), state.icon_appearance());
             assert_ne!(entry.glyph(), "");
             assert_eq!(entry.detail(), state.label());
         }

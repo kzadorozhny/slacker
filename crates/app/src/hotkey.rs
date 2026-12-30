@@ -1,8 +1,9 @@
 //! Carbon global hotkey registration via `RegisterEventHotKey`.
 //!
 //! Uses Carbon's `extern "C"` API directly per ADR 0002 so the hotkey consumes
-//! keypresses without Input Monitoring permission. Under ADR 0009, pressing the
-//! global hotkey (`⌃⌥G`) opens and focuses Slacker's standalone editor window.
+//! keypresses without Input Monitoring permission. Under ADR 0015, pressing the
+//! global hotkey (`⌃⌥G`) drives keyboard active-editor corrections and inline AI
+//! rewrites (amending ADR 0009); outside opted-in active text fields it does nothing.
 
 use std::{
     ffi::c_void,

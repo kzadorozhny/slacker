@@ -16,11 +16,11 @@ use objc2_app_kit::{
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
-pub(crate) use slacker_ui::AppState;
 use slacker_ui::{
     AppInfo, AppMenuEntry, AppRunning, DEFAULT_ICON, MenuSnapshot, SnapshotInput, TrustStatus,
-    build_snapshot, effective_state,
+    build_snapshot, effective_state_with_highlights,
 };
+pub(crate) use slacker_ui::{AppState, HighlightsAvailability};
 
 use crate::pasteboard::{FlashStyle, StatusIconFlash};
 use crate::prefs::{AppEnabled, AppPrefs};
@@ -84,6 +84,7 @@ pub(crate) fn check_accessibility_trust() -> TrustStatus {
 struct MenuController {
     requested_state: AppState,
     trust: TrustStatus,
+    highlights: HighlightsAvailability,
     last_failure: Option<String>,
     prefs: AppPrefs,
     hooks: MenuHooks,
@@ -94,6 +95,7 @@ impl fmt::Debug for MenuController {
         f.debug_struct("MenuController")
             .field("requested_state", &self.requested_state)
             .field("trust", &self.trust)
+            .field("highlights", &self.highlights)
             .field("last_failure", &self.last_failure)
             .field("prefs", &self.prefs)
             .field("hooks", &self.hooks)
@@ -110,7 +112,7 @@ impl MenuController {
     }
 
     fn effective_state(&self) -> AppState {
-        effective_state(self.requested_state, self.trust)
+        effective_state_with_highlights(self.requested_state, self.trust, self.highlights)
     }
 
     fn snapshot(
@@ -119,8 +121,9 @@ impl MenuController {
         running: &[AppInfo],
         own: Option<&str>,
     ) -> MenuSnapshot {
+        let effective = self.effective_state();
         build_snapshot(&SnapshotInput {
-            requested_state: self.requested_state,
+            requested_state: effective,
             trust: self.trust,
             last_failure: self.last_failure.as_deref(),
             frontmost,
@@ -133,6 +136,7 @@ impl MenuController {
 
 struct DelegateIvars {
     controller: Rc<RefCell<MenuController>>,
+    flash: Rc<StatusIconFlash>,
     mtm: MainThreadMarker,
 }
 
@@ -173,6 +177,7 @@ define_class!(
                     controller.snapshot(frontmost.as_ref(), &running, own.as_deref()),
                 )
             };
+            ivars.flash.set_default_icon(effective.icon_appearance());
             populate_menu(ivars.mtm, menu, self, effective, &snapshot);
         }
     }
@@ -248,10 +253,16 @@ define_class!(
 );
 
 impl MenuDelegate {
-    fn new(mtm: MainThreadMarker, controller: Rc<RefCell<MenuController>>) -> Retained<Self> {
-        let this = mtm
-            .alloc::<Self>()
-            .set_ivars(DelegateIvars { controller, mtm });
+    fn new(
+        mtm: MainThreadMarker,
+        controller: Rc<RefCell<MenuController>>,
+        flash: Rc<StatusIconFlash>,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(DelegateIvars {
+            controller,
+            flash,
+            mtm,
+        });
         // SAFETY: `NSObject::init` is valid to call on a freshly allocated subclass instance.
         unsafe { objc2::msg_send![super(this), init] }
     }
@@ -260,7 +271,7 @@ impl MenuDelegate {
 /// Owns Slacker's menu bar status item, its `NSMenu`, and its delegate.
 pub(crate) struct StatusMenu {
     // Declared before `status_item` so any active flash cancels before removal.
-    flash: StatusIconFlash,
+    flash: Rc<StatusIconFlash>,
     status_item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     delegate: Retained<MenuDelegate>,
@@ -292,23 +303,23 @@ impl StatusMenu {
         let controller = Rc::new(RefCell::new(MenuController {
             requested_state: AppState::Ready,
             trust,
+            highlights: HighlightsAvailability::Available,
             last_failure: None,
             prefs,
             hooks,
         }));
-        let delegate = MenuDelegate::new(mtm, Rc::clone(&controller));
+        let status_item =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        configure_status_button(mtm, &status_item);
+        let flash = Rc::new(StatusIconFlash::new(mtm, status_item.clone()));
+        let delegate = MenuDelegate::new(mtm, Rc::clone(&controller), Rc::clone(&flash));
 
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         let delegate_proto: &ProtocolObject<dyn NSMenuDelegate> =
             ProtocolObject::from_ref(&*delegate);
         menu.setDelegate(Some(delegate_proto));
-
-        let status_item =
-            NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        configure_status_button(mtm, &status_item);
         status_item.setMenu(Some(&menu));
-        let flash = StatusIconFlash::new(mtm, status_item.clone());
 
         let this = Self {
             flash,
@@ -324,7 +335,26 @@ impl StatusMenu {
 
     /// Sets the requested high-level state shown on the menu's first line.
     pub(crate) fn set_state(&self, state: AppState) {
-        self.controller.borrow_mut().requested_state = state;
+        let effective = {
+            let mut controller = self.controller.borrow_mut();
+            controller.requested_state = state;
+            controller.effective_state()
+        };
+        self.flash.set_default_icon(effective.icon_appearance());
+        self.rebuild_now();
+    }
+
+    /// Updates whether the focused opted-in prose field exposes character screen bounds.
+    pub(crate) fn set_highlights_availability(&self, availability: HighlightsAvailability) {
+        let effective = {
+            let mut controller = self.controller.borrow_mut();
+            if controller.highlights == availability {
+                return;
+            }
+            controller.highlights = availability;
+            controller.effective_state()
+        };
+        self.flash.set_default_icon(effective.icon_appearance());
         self.rebuild_now();
     }
 
@@ -360,6 +390,8 @@ impl StatusMenu {
         if let Some(callback) = callback {
             callback(trust);
         }
+        let effective = self.controller.borrow().effective_state();
+        self.flash.set_default_icon(effective.icon_appearance());
         self.rebuild_now();
         trust
     }
@@ -657,5 +689,53 @@ mod tests {
                 "unexpected clickability for {state:?}"
             );
         }
+    }
+
+    #[test]
+    fn controller_reports_highlights_unavailable_and_respects_trust() {
+        let suite = format!("com.slacker.tests.menu.{}", std::process::id());
+        let prefs = crate::prefs::AppPrefs::for_suite(&suite)
+            .expect("suite NSUserDefaults should initialize");
+        let mut controller = super::MenuController {
+            requested_state: super::AppState::Ready,
+            trust: super::TrustStatus::Trusted,
+            highlights: super::HighlightsAvailability::Unavailable,
+            last_failure: None,
+            prefs,
+            hooks: super::MenuHooks::default(),
+        };
+        assert_eq!(
+            controller.effective_state(),
+            super::AppState::HighlightsUnavailable
+        );
+        assert_eq!(
+            controller.snapshot(None, &[], None).state_line,
+            "Highlights unavailable"
+        );
+        assert_eq!(
+            controller.effective_state().icon_appearance(),
+            slacker_ui::HIGHLIGHTS_UNAVAILABLE_ICON
+        );
+
+        controller.trust = super::TrustStatus::Untrusted;
+        assert_eq!(
+            controller.effective_state(),
+            super::AppState::AccessibilityNeeded
+        );
+        assert_eq!(
+            controller.effective_state().icon_appearance(),
+            slacker_ui::DEFAULT_ICON
+        );
+
+        controller.trust = super::TrustStatus::Trusted;
+        controller.highlights = super::HighlightsAvailability::Available;
+        assert_eq!(controller.effective_state(), super::AppState::Ready);
+        assert_eq!(
+            controller.effective_state().icon_appearance(),
+            slacker_ui::DEFAULT_ICON
+        );
+
+        let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+        defaults.removePersistentDomainForName(&objc2_foundation::NSString::from_str(&suite));
     }
 }

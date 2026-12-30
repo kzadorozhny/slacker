@@ -10,14 +10,16 @@ use crate::ax::element::error_name;
 /// Reasons the safety filter refuses to read or write a focused UI element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RefusalReason {
-    /// The element is not an `AXTextArea`, `AXTextField`, or `AXComboBox`.
+    /// The element is not an `AXTextArea` or `AXTextField`.
     NotTextInput,
     /// Password or secure input field (`AXSecureTextField`).
     SecureField,
     /// Search input field (`AXSearchField`).
     SearchField,
-    /// `AXTextField` or `AXComboBox` inside an `AXToolbar` before any `AXWebArea` or `AXWindow`.
+    /// `AXTextField` inside an `AXToolbar` before any `AXWebArea` or `AXWindow`.
     ToolbarField,
+    /// Small or non-prose control (number, date/time, selector, dropdown, combobox, etc.).
+    NonProseField,
     /// Read-only field (`AXEditable == false` or `AXValue` not settable).
     ReadOnly,
     /// Disabled control (`AXEnabled == false`).
@@ -31,6 +33,7 @@ impl fmt::Display for RefusalReason {
             Self::SecureField => "refusing secure text field",
             Self::SearchField => "refusing search field",
             Self::ToolbarField => "refusing toolbar text field",
+            Self::NonProseField => "refusing small or non-prose control",
             Self::ReadOnly => "refusing read-only field",
             Self::Disabled => "refusing disabled field",
         };

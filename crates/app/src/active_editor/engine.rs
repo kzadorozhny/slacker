@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use slacker_ui::UnderlineCategory;
 use tokio::{
     runtime::Handle,
     sync::mpsc,
@@ -50,6 +51,98 @@ pub(crate) struct SuggestionSpan {
     pub(crate) end_utf16: usize,
     pub(crate) original: String,
     pub(crate) replacement: String,
+    pub(crate) category: UnderlineCategory,
+}
+
+const GRAMMAR_WORD_SWAPS: &[(&str, &str)] = &[
+    ("a", "an"),
+    ("is", "are"),
+    ("was", "were"),
+    ("has", "have"),
+    ("do", "does"),
+    ("this", "these"),
+    ("that", "those"),
+    ("who", "whom"),
+    ("their", "there"),
+    ("their", "they're"),
+    ("there", "they're"),
+    ("your", "you're"),
+    ("affect", "effect"),
+    ("then", "than"),
+    ("fewer", "less"),
+];
+
+fn is_punctuation_only(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_punctuation())
+}
+
+fn eq_ignoring_whitespace_ascii_case(a: &str, b: &str) -> bool {
+    a.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_ascii_lowercase())
+        .eq(b
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .map(|ch| ch.to_ascii_lowercase()))
+}
+
+fn eq_ignoring_punctuation_and_case(a: &str, b: &str) -> bool {
+    a.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .eq(b
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase()))
+}
+
+fn is_grammar_word_swap(orig: &str, repl: &str) -> bool {
+    let a = orig.to_ascii_lowercase();
+    let b = repl.to_ascii_lowercase();
+    GRAMMAR_WORD_SWAPS
+        .iter()
+        .any(|&(left, right)| (a == left && b == right) || (a == right && b == left))
+}
+
+/// Classifies a localized edit into [`UnderlineCategory::Spelling`],
+/// [`UnderlineCategory::Grammar`], or [`UnderlineCategory::Clarity`].
+pub(crate) fn classify_suggestion_category(original: &str, replacement: &str) -> UnderlineCategory {
+    let orig = original.trim();
+    let repl = replacement.trim();
+    if orig.is_empty() && !repl.is_empty() {
+        return UnderlineCategory::Grammar;
+    }
+    if !orig.is_empty() && repl.is_empty() {
+        return if is_punctuation_only(orig) {
+            UnderlineCategory::Grammar
+        } else {
+            UnderlineCategory::Clarity
+        };
+    }
+
+    let orig_words = orig.split_whitespace().count();
+    let repl_words = repl.split_whitespace().count();
+    if orig_words > 1 || repl_words > 1 {
+        if eq_ignoring_whitespace_ascii_case(orig, repl) {
+            return UnderlineCategory::Spelling;
+        }
+        if eq_ignoring_punctuation_and_case(orig, repl) {
+            return UnderlineCategory::Grammar;
+        }
+        return if orig_words >= 3 || repl_words >= 3 {
+            UnderlineCategory::Clarity
+        } else {
+            UnderlineCategory::Grammar
+        };
+    }
+
+    if orig.eq_ignore_ascii_case(repl) || eq_ignoring_punctuation_and_case(orig, repl) {
+        return UnderlineCategory::Grammar;
+    }
+    if is_grammar_word_swap(orig, repl) {
+        return UnderlineCategory::Grammar;
+    }
+    UnderlineCategory::Spelling
 }
 
 /// Complete set of suggestions emitted for one checked draft snapshot.
@@ -176,12 +269,14 @@ pub(crate) fn diff_paragraph_suggestions(
             if orig_slice == edit.replacement {
                 continue;
             }
+            let category = classify_suggestion_category(&orig_slice, &edit.replacement);
             spans.push(SuggestionSpan {
                 paragraph_index,
                 start_utf16: joined_offset(&lengths, paragraph_index, edit.start),
                 end_utf16: joined_offset(&lengths, paragraph_index, edit.end),
                 original: orig_slice,
                 replacement: edit.replacement,
+                category,
             });
         }
     }
@@ -889,6 +984,7 @@ mod tests {
                     end_utf16: 6,
                     original: String::from("teh"),
                     replacement: String::from("the"),
+                    category: UnderlineCategory::Spelling,
                 },
                 SuggestionSpan {
                     paragraph_index: 2,
@@ -896,6 +992,7 @@ mod tests {
                     end_utf16: 18,
                     original: String::from("plz"),
                     replacement: String::from("please"),
+                    category: UnderlineCategory::Spelling,
                 },
             ],
             "UTF-16 suggestion spans should account for surrogate pairs and blank paragraphs"
@@ -936,6 +1033,50 @@ mod tests {
             checker.calls(),
             vec![String::from("teh dog")],
             "no requests dispatched while disabled"
+        );
+    }
+
+    #[test]
+    fn classifies_suggestions_into_spelling_grammar_and_clarity() {
+        assert_eq!(
+            classify_suggestion_category("teh", "the"),
+            UnderlineCategory::Spelling
+        );
+        assert_eq!(
+            classify_suggestion_category("alot", "a lot"),
+            UnderlineCategory::Spelling
+        );
+        assert_eq!(
+            classify_suggestion_category("", "very"),
+            UnderlineCategory::Grammar
+        );
+        assert_eq!(
+            classify_suggestion_category(",", ""),
+            UnderlineCategory::Grammar
+        );
+        assert_eq!(
+            classify_suggestion_category("a", "an"),
+            UnderlineCategory::Grammar
+        );
+        assert_eq!(
+            classify_suggestion_category("monday", "Monday"),
+            UnderlineCategory::Grammar
+        );
+        assert_eq!(
+            classify_suggestion_category("hello", "hello,"),
+            UnderlineCategory::Grammar
+        );
+        assert_eq!(
+            classify_suggestion_category("extra", ""),
+            UnderlineCategory::Clarity
+        );
+        assert_eq!(
+            classify_suggestion_category("in order to", "to"),
+            UnderlineCategory::Clarity
+        );
+        assert_eq!(
+            classify_suggestion_category("very big problem", "major issue"),
+            UnderlineCategory::Clarity
         );
     }
 }

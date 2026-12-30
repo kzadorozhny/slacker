@@ -24,6 +24,24 @@ pub const DEFAULT_ICON: IconAppearance = IconAppearance {
     is_template: true,
 };
 
+/// Template appearance shown when the focused opted-in field exposes no character bounds.
+pub const HIGHLIGHTS_UNAVAILABLE_ICON: IconAppearance = IconAppearance {
+    symbol_name: "text.badge.xmark",
+    fallback_title: "!",
+    accessibility_description: "Slacker — highlights unavailable",
+    is_template: true,
+};
+
+/// Whether the focused opted-in prose field currently exposes usable character screen bounds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HighlightsAvailability {
+    /// Character bounds resolved (or no field with suggestions is focused).
+    #[default]
+    Available,
+    /// Opted-in prose field has suggestions whose character screen bounds are unavailable.
+    Unavailable,
+}
+
 /// Visual representation applied to the menu bar status item button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IconAppearance {
@@ -124,18 +142,21 @@ pub enum AppState {
     Preparing,
     /// Global hotkey could not be registered.
     HotkeyUnavailable,
+    /// Focused opted-in prose field does not expose character screen bounds.
+    HighlightsUnavailable,
     /// Idle wait state reserved for transitional status updates.
     Waiting,
 }
 
 impl AppState {
     /// All application menu states in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Ready,
         Self::Preparing,
         Self::AccessibilityNeeded,
         Self::ClaudeNotConfigured,
         Self::HotkeyUnavailable,
+        Self::HighlightsUnavailable,
         Self::Waiting,
     ];
 
@@ -147,7 +168,21 @@ impl AppState {
             Self::ClaudeNotConfigured => "Claude not configured",
             Self::Preparing => "Preparing",
             Self::HotkeyUnavailable => "Hotkey unavailable",
+            Self::HighlightsUnavailable => "Highlights unavailable",
             Self::Waiting => "Waiting",
+        }
+    }
+
+    /// Persistent status-bar template icon appearance for this state.
+    pub const fn icon_appearance(self) -> IconAppearance {
+        match self {
+            Self::HighlightsUnavailable => HIGHLIGHTS_UNAVAILABLE_ICON,
+            Self::Ready
+            | Self::AccessibilityNeeded
+            | Self::ClaudeNotConfigured
+            | Self::Preparing
+            | Self::HotkeyUnavailable
+            | Self::Waiting => DEFAULT_ICON,
         }
     }
 }
@@ -235,13 +270,31 @@ pub struct SnapshotInput<'a> {
     pub own_bundle_id: Option<&'a str>,
 }
 
+/// Computes the displayed state after applying Accessibility trust and bounds availability.
+pub const fn effective_state_with_highlights(
+    requested: AppState,
+    trust: TrustStatus,
+    highlights: HighlightsAvailability,
+) -> AppState {
+    match (requested, trust, highlights) {
+        (_, TrustStatus::Untrusted, _) => AppState::AccessibilityNeeded,
+        (AppState::Preparing, TrustStatus::Trusted, _) => AppState::Preparing,
+        (AppState::ClaudeNotConfigured, TrustStatus::Trusted, _) => AppState::ClaudeNotConfigured,
+        (_, TrustStatus::Trusted, HighlightsAvailability::Unavailable) => {
+            AppState::HighlightsUnavailable
+        }
+        (
+            AppState::AccessibilityNeeded,
+            TrustStatus::Trusted,
+            HighlightsAvailability::Available,
+        ) => AppState::Ready,
+        (state, TrustStatus::Trusted, HighlightsAvailability::Available) => state,
+    }
+}
+
 /// Computes the displayed state after applying current Accessibility trust.
 pub const fn effective_state(requested: AppState, trust: TrustStatus) -> AppState {
-    match (requested, trust) {
-        (_, TrustStatus::Untrusted) => AppState::AccessibilityNeeded,
-        (AppState::AccessibilityNeeded, TrustStatus::Trusted) => AppState::Ready,
-        (state, TrustStatus::Trusted) => state,
-    }
+    effective_state_with_highlights(requested, trust, HighlightsAvailability::Available)
 }
 
 /// Formats a decoupled last-failure label (e.g. from `FixError::label()` / `ClaudeError::label()`).
@@ -369,8 +422,9 @@ mod tests {
 
     use super::{
         AppEnabled, AppInfo, AppMenuEntry, AppRunning, AppState, DEFAULT_ICON, FlashStyle,
-        SnapshotInput, TrustStatus, build_app_menu_entries, build_frontmost_toggle, build_snapshot,
-        effective_state, format_last_failure,
+        HIGHLIGHTS_UNAVAILABLE_ICON, HighlightsAvailability, SnapshotInput, TrustStatus,
+        build_app_menu_entries, build_frontmost_toggle, build_snapshot, effective_state,
+        effective_state_with_highlights, format_last_failure,
     };
 
     fn enabled(ids: &[&str]) -> BTreeSet<String> {
@@ -397,7 +451,73 @@ mod tests {
         );
         assert_eq!(AppState::Preparing.label(), "Preparing");
         assert_eq!(AppState::HotkeyUnavailable.label(), "Hotkey unavailable");
+        assert_eq!(
+            AppState::HighlightsUnavailable.label(),
+            "Highlights unavailable"
+        );
         assert_eq!(AppState::Waiting.label(), "Waiting");
+    }
+
+    #[test]
+    fn highlights_unavailable_state_precedence_and_icon() {
+        const { assert!(HIGHLIGHTS_UNAVAILABLE_ICON.is_template) };
+        assert_eq!(
+            AppState::HighlightsUnavailable.icon_appearance(),
+            HIGHLIGHTS_UNAVAILABLE_ICON
+        );
+        assert_eq!(AppState::Ready.icon_appearance(), DEFAULT_ICON);
+
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::Ready,
+                TrustStatus::Trusted,
+                HighlightsAvailability::Unavailable,
+            ),
+            AppState::HighlightsUnavailable
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::HotkeyUnavailable,
+                TrustStatus::Trusted,
+                HighlightsAvailability::Unavailable,
+            ),
+            AppState::HighlightsUnavailable
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::HotkeyUnavailable,
+                TrustStatus::Trusted,
+                HighlightsAvailability::Available,
+            ),
+            AppState::HotkeyUnavailable
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::Ready,
+                TrustStatus::Untrusted,
+                HighlightsAvailability::Unavailable,
+            ),
+            AppState::AccessibilityNeeded,
+            "missing Accessibility trust takes priority over missing bounds"
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::Preparing,
+                TrustStatus::Trusted,
+                HighlightsAvailability::Unavailable,
+            ),
+            AppState::Preparing,
+            "Preparing takes priority over missing bounds"
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::ClaudeNotConfigured,
+                TrustStatus::Trusted,
+                HighlightsAvailability::Unavailable,
+            ),
+            AppState::ClaudeNotConfigured,
+            "ClaudeNotConfigured takes priority over missing bounds"
+        );
     }
 
     #[test]

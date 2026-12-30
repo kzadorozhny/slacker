@@ -25,15 +25,19 @@ pub(crate) use caret_keys::{
     CaretKeysConfig, CaretKeysOutcome, RichFallbackReason, capture_rich_snapshot, write_rich_draft,
 };
 pub(crate) use draft::{
-    equal_utf16, joined_offset, paragraph_lengths, paragraphs_equal_utf16, paragraphs_to_text,
-    read_ax_value, read_plain_paragraphs, split_paragraphs, utf16_slice, word_edits,
+    SurfaceOrigin, equal_utf16, inspect_placeholder_signals, is_placeholder_only_draft,
+    joined_offset, locate_editor_offset, paragraph_lengths, paragraphs_equal_utf16,
+    paragraphs_to_text, read_ax_value, read_plain_paragraphs, split_paragraphs, utf16_len,
+    utf16_slice, word_edits,
 };
-pub(crate) use element::{app_element, copy_param, is_trusted};
+pub(crate) use element::{app_element, copy_param, is_trusted, selected_range, text_attr};
 pub(crate) use error::AxError;
 #[cfg(test)]
 pub(crate) use error::RichContentReason;
 pub(crate) use events::{AxEventSubscription, AxFieldEvent};
-pub(crate) use focus::{discover_focused_field, has_text_area};
+pub(crate) use focus::{discover_focused_field, has_text_area, has_web_area_ancestor};
 pub(crate) use geometry::{Rect, enclosing_clip_elements, visible_frame_appkit, visible_frame_cg};
-pub(crate) use workspace::{frontmost_app, primary_screen_height, voice_over_state};
+pub(crate) use workspace::{
+    frontmost_app, is_web_or_electron_app, primary_screen_height, voice_over_state,
+};
 pub(crate) use writer::{WriteConfig, WriteOutcome, write_plain_draft};

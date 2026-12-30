@@ -40,7 +40,8 @@ use objc2_core_foundation::{CFAttributedString, CFRange, CFString, CFType};
 use objc2_core_graphics::CGColor;
 use serde_json::{Value as JsonValue, json};
 use slacker_ui::{
-    FIX_PANEL_EVENT_SHOW, FIX_PANEL_EVENT_STEP_CHOICE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
+    FIX_PANEL_EVENT_SHOW, FIX_PANEL_EVENT_STEP_CHOICE, FIX_PANEL_EVENT_STEP_VARIANT,
+    FIX_PANEL_EVENT_TRIGGER_ACTION, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
     FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE, FixPanelContent, FixPanelPayload, FixPanelView,
     MIN_PANEL_HEIGHT, PANEL_WIDTH, PanelPlacement, SuggestionContent, estimate_payload_size,
     fix_panel_capabilities,
@@ -579,10 +580,6 @@ pub(crate) enum DismissCause {
         expect(dead_code, reason = "routed via FixPanel::on_dismiss")
     )]
     OutsideClick,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "routed via FixPanel::on_dismiss")
-    )]
     Escape,
     CloseButton,
     Apply,
@@ -590,11 +587,37 @@ pub(crate) enum DismissCause {
     Ignore,
 }
 
+/// Action dispatched from host keyboard navigation into [`FixPanelView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanelKeyAction {
+    Apply,
+    Ignore,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "mirrors fix_panel.trigger_action dismiss wire action"
+        )
+    )]
+    Dismiss,
+}
+
+impl PanelKeyAction {
+    pub(crate) const fn tag(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Ignore => "ignore",
+            Self::Dismiss => "dismiss",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelVisibility {
     Closed,
     FallbackOpen,
     SuggestionOpen { field_id: u64, span_index: usize },
+    HotkeyOpen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -664,6 +687,18 @@ impl FixPanelTriggerState {
         }
     }
 
+    /// Records that the panel was opened by the global hotkey (stays open on pointer exit
+    /// and ignores hover transitions until explicitly dismissed).
+    pub(crate) fn on_show_hotkey(&mut self) -> TriggerAction {
+        self.visibility = PanelVisibility::HotkeyOpen;
+        if self.hover_dismiss_timer == HoverDismissTimer::Pending {
+            self.hover_dismiss_timer = HoverDismissTimer::Idle;
+            TriggerAction::CancelHoverDismiss
+        } else {
+            TriggerAction::None
+        }
+    }
+
     /// Handles pointer hover changes on active-editor underline highlights.
     pub(crate) fn on_hover_highlight(&mut self, span: Option<(u64, usize)>) -> TriggerAction {
         self.pointer_on_highlight = if span.is_some() {
@@ -671,7 +706,8 @@ impl FixPanelTriggerState {
         } else {
             PointerPresence::Outside
         };
-        if self.mode != FixPanelTriggerMode::Hover {
+        if self.mode != FixPanelTriggerMode::Hover || self.visibility == PanelVisibility::HotkeyOpen
+        {
             return TriggerAction::None;
         }
         if let Some((field_id, span_index)) = span {
@@ -701,7 +737,8 @@ impl FixPanelTriggerState {
 
     /// Handles a left click on an underline highlight.
     pub(crate) fn on_left_click_highlight(&mut self, span: (u64, usize)) -> TriggerAction {
-        if self.mode != FixPanelTriggerMode::Hover {
+        if self.mode != FixPanelTriggerMode::Hover || self.visibility == PanelVisibility::HotkeyOpen
+        {
             return TriggerAction::None;
         }
         self.pointer_on_highlight = PointerPresence::Inside;
@@ -1381,6 +1418,23 @@ impl FixPanel {
         }
     }
 
+    /// Steps the active dictionary choice or rewrite variant from keyboard navigation.
+    pub(crate) fn step_variant(&self, delta: i32) {
+        let _ = self
+            .state
+            .app_view
+            .host()
+            .send(FIX_PANEL_EVENT_STEP_VARIANT, json!({ "delta": delta }));
+    }
+
+    /// Dispatches an apply/copy, ignore, or dismiss action from keyboard navigation.
+    pub(crate) fn trigger_action(&self, action: PanelKeyAction) {
+        let _ = self.state.app_view.host().send(
+            FIX_PANEL_EVENT_TRIGGER_ACTION,
+            json!({ "action": action.tag() }),
+        );
+    }
+
     /// Hides the panel and removes its event monitors.
     pub(crate) fn hide(&self) {
         self.state.hide();
@@ -1909,5 +1963,35 @@ mod tests {
 
         // Horizontal scroll works when dominant.
         assert_eq!(stepper.step(PreciseTrackpad, -20.0, 0.0, Began), Some(-1));
+    }
+
+    #[test]
+    fn trigger_state_hotkey_mode_stays_open_and_ignores_hover() {
+        let mut state = FixPanelTriggerState::new(FixPanelTriggerMode::Hover);
+        assert_eq!(state.on_show_hotkey(), TriggerAction::None);
+        assert!(state.is_open());
+
+        assert_eq!(state.on_hover_highlight(Some((1, 0))), TriggerAction::None);
+        assert_eq!(state.on_hover_highlight(None), TriggerAction::None);
+        assert_eq!(state.on_left_click_highlight((1, 0)), TriggerAction::None);
+        assert_eq!(
+            state.on_pointer_in_panel(PointerPresence::Outside),
+            TriggerAction::None
+        );
+        assert_eq!(state.on_hover_dismiss_timeout(), TriggerAction::None);
+        assert!(state.is_open());
+
+        assert_eq!(
+            state.on_dismiss(DismissCause::Escape),
+            TriggerAction::Dismiss
+        );
+        assert!(!state.is_open());
+    }
+
+    #[test]
+    fn panel_key_action_tags_match_wire_protocol() {
+        assert_eq!(super::PanelKeyAction::Apply.tag(), "apply");
+        assert_eq!(super::PanelKeyAction::Ignore.tag(), "ignore");
+        assert_eq!(super::PanelKeyAction::Dismiss.tag(), "dismiss");
     }
 }

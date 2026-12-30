@@ -17,9 +17,10 @@ use crate::{
     active_editor::engine::{ActiveEditorEngine, DraftKind, DraftSnapshot},
     ax::{
         ActivationState, AppActivation, AppInstance, AxEventSubscription, AxFieldEvent, Rect,
-        app_element, discover_focused_field, enclosing_clip_elements, frontmost_app, has_text_area,
-        is_trusted, paragraphs_to_text, read_ax_value, read_plain_paragraphs, split_paragraphs,
-        visible_frame_cg, voice_over_state,
+        SurfaceOrigin, app_element, discover_focused_field, enclosing_clip_elements, frontmost_app,
+        has_text_area, has_web_area_ancestor, inspect_placeholder_signals,
+        is_placeholder_only_draft, is_trusted, is_web_or_electron_app, paragraphs_to_text,
+        read_ax_value, read_plain_paragraphs, split_paragraphs, visible_frame_cg, voice_over_state,
     },
 };
 
@@ -187,7 +188,13 @@ impl ActiveEditorObserver {
             self.clear_focus();
             return;
         };
-        if full_text.trim().is_empty() {
+        let origin = if is_web_or_electron_app(&app) || has_web_area_ancestor(&field) {
+            SurfaceOrigin::WebOrElectron
+        } else {
+            SurfaceOrigin::Native
+        };
+        let placeholder_info = inspect_placeholder_signals(&field, origin);
+        if is_placeholder_only_draft(&full_text, &placeholder_info) {
             self.clear_focus();
             return;
         }
@@ -213,6 +220,18 @@ impl ActiveEditorObserver {
             full_text,
             kind,
         });
+    }
+
+    /// Updates `last_observed_text` after an in-place hotkey apply so the
+    /// resulting `AXValueChanged` event does not clear remaining shifted underlines.
+    pub(crate) fn record_applied_text(&mut self, field_id: u64, text: String) {
+        if self
+            .last_field
+            .as_ref()
+            .is_some_and(|(_, _, id)| *id == field_id)
+        {
+            self.last_observed_text = Some(text);
+        }
     }
 
     /// Releases Chromium AX activation flags when a bundle is opted out in prefs.

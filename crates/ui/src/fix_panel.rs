@@ -72,6 +72,10 @@ const MAX_LCS_CELLS: usize = 25_000;
 pub const FIX_PANEL_EVENT_SHOW: &str = "fix_panel.show";
 /// Host-to-NSH event stepping the active dictionary choice (`{ "delta": 1 | -1 }`).
 pub const FIX_PANEL_EVENT_STEP_CHOICE: &str = "fix_panel.step_choice";
+/// Host-to-NSH event stepping the active choice or rewrite variant (`{ "delta": 1 | -1 }`).
+pub const FIX_PANEL_EVENT_STEP_VARIANT: &str = "fix_panel.step_variant";
+/// Host-to-NSH event triggering apply/copy, ignore, or dismiss (`{ "action": "apply" | "ignore" | "dismiss" }`).
+pub const FIX_PANEL_EVENT_TRIGGER_ACTION: &str = "fix_panel.trigger_action";
 /// NSH-to-host post fired when the user applies a suggestion or dictionary choice.
 pub const FIX_PANEL_POST_APPLY: &str = "fix_panel.apply";
 /// NSH-to-host post fired when the user presses Copy in fallback mode.
@@ -1333,6 +1337,192 @@ fn step_choice_index(current: usize, count: usize, delta: i32) -> Option<usize> 
     Some((current + offset) % count)
 }
 
+/// Steps a multi-word or AI rewrite variant index bounded within `0..count` (no wrap).
+///
+/// Returns `None` when `count <= 1`, `delta == 0`, or the index cannot move further.
+fn step_variant_index(current: usize, count: usize, delta: i32) -> Option<usize> {
+    if count <= 1 || delta == 0 {
+        return None;
+    }
+    let clamped = current.min(count - 1);
+    let next = if delta > 0 {
+        clamped.saturating_add(1).min(count - 1)
+    } else {
+        clamped.saturating_sub(1)
+    };
+    (next != clamped).then_some(next)
+}
+
+/// Action triggered by keyboard navigation on a controlled or host-driven fix panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixPanelKeyAction {
+    /// Applies the active suggestion/choice, or copies `suggested_text` in Fallback mode.
+    Apply,
+    /// Soft-ignores the active suggestion/choice (no-op in Fallback mode).
+    Ignore,
+    /// Dismisses the popup without recording soft-ignore.
+    Dismiss,
+}
+
+/// Shared keyboard- and pointer-driven selection state for [`render_fix_panel_with_selection`].
+#[derive(Clone, Copy)]
+pub struct FixPanelSelection {
+    active_variant: LinkedSignal<usize>,
+    highlighted_choice: LinkedSignal<usize>,
+}
+
+impl std::fmt::Debug for FixPanelSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixPanelSelection").finish_non_exhaustive()
+    }
+}
+
+impl FixPanelSelection {
+    /// Creates selection state that resets whenever `state`'s payload changes.
+    pub fn for_payload(state: Signal<FixPanelPayload>) -> Self {
+        let active_variant = linked_signal(move || state.get().initial_variant_index());
+        let highlighted_choice = linked_signal(move || {
+            let _ = state.get();
+            0usize
+        });
+        Self {
+            active_variant,
+            highlighted_choice,
+        }
+    }
+
+    /// Creates selection state that resets whenever the `(epoch, initial_variant_index)`
+    /// pair returned by `source` changes, without writing signals inside an effect.
+    pub fn for_reset_source(source: impl Fn() -> (u64, usize) + 'static) -> Self {
+        let source = std::rc::Rc::new(source);
+        let source_for_variant = std::rc::Rc::clone(&source);
+        let active_variant = linked_signal(move || source_for_variant().1);
+        let highlighted_choice = linked_signal(move || {
+            let _ = source();
+            0usize
+        });
+        Self {
+            active_variant,
+            highlighted_choice,
+        }
+    }
+
+    /// Resets the highlighted dictionary choice and active variant for `payload`.
+    pub fn reset_for(&self, payload: &FixPanelPayload) {
+        self.active_variant.set(payload.initial_variant_index());
+        self.highlighted_choice.set(0);
+    }
+
+    /// Steps the highlighted dictionary choice (wrapping) or rewrite variant (bounded).
+    ///
+    /// Returns `true` when the selection moved.
+    pub fn step(&self, payload: &FixPanelPayload, delta: i32) -> bool {
+        match payload {
+            FixPanelPayload::DictionaryChoices(dict) => {
+                let count = dict.visible_choices().len();
+                if let Some(next) =
+                    step_choice_index(self.highlighted_choice.get_untracked(), count, delta)
+                {
+                    self.highlighted_choice.set(next);
+                    true
+                } else {
+                    false
+                }
+            }
+            FixPanelPayload::SuggestionVariants(group) => {
+                let current = self.active_variant.get_untracked();
+                if let Some(next) = step_variant_index(current, group.variants.len(), delta) {
+                    self.active_variant.set(next);
+                    true
+                } else {
+                    false
+                }
+            }
+            FixPanelPayload::Suggestion(_) | FixPanelPayload::Fallback(_) => false,
+        }
+    }
+
+    /// Dispatches `action` for `payload` using the current choice or variant index.
+    pub fn trigger(
+        &self,
+        payload: &FixPanelPayload,
+        action: FixPanelKeyAction,
+        on_post: impl Fn(&'static str, JsonValue),
+    ) {
+        dispatch_keyboard_action(
+            payload,
+            self.active_variant.get_untracked(),
+            self.highlighted_choice.get_untracked(),
+            action,
+            on_post,
+        );
+    }
+}
+
+fn parse_keyboard_action(payload: &JsonValue) -> Option<FixPanelKeyAction> {
+    match payload.get("action").and_then(JsonValue::as_str)? {
+        "apply" => Some(FixPanelKeyAction::Apply),
+        "ignore" => Some(FixPanelKeyAction::Ignore),
+        "dismiss" => Some(FixPanelKeyAction::Dismiss),
+        _ => None,
+    }
+}
+
+fn dispatch_keyboard_action(
+    payload: &FixPanelPayload,
+    active_variant: usize,
+    highlighted_choice: usize,
+    action: FixPanelKeyAction,
+    on_post: impl Fn(&'static str, JsonValue),
+) {
+    match action {
+        FixPanelKeyAction::Apply => match payload {
+            FixPanelPayload::DictionaryChoices(dict) => {
+                if let Some(suggestion) = dict.suggestion_for_choice(highlighted_choice) {
+                    on_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
+                }
+            }
+            FixPanelPayload::Suggestion(suggestion) => {
+                on_post(FIX_PANEL_POST_APPLY, suggestion.to_json());
+            }
+            FixPanelPayload::SuggestionVariants(group) => {
+                if let Some(variant) = group.variant_at(active_variant) {
+                    on_post(FIX_PANEL_POST_APPLY, variant.to_json());
+                }
+            }
+            FixPanelPayload::Fallback(content) => {
+                on_post(
+                    FIX_PANEL_POST_COPY,
+                    json!({ "text": content.suggested_text }),
+                );
+            }
+        },
+        FixPanelKeyAction::Ignore => match payload {
+            FixPanelPayload::DictionaryChoices(dict) => {
+                let suggestion = dict
+                    .suggestion_for_choice(highlighted_choice)
+                    .unwrap_or_else(|| dict.primary_suggestion());
+                on_post(FIX_PANEL_POST_IGNORE, suggestion.to_json());
+            }
+            FixPanelPayload::Suggestion(suggestion) => {
+                on_post(FIX_PANEL_POST_IGNORE, suggestion.to_json());
+            }
+            FixPanelPayload::SuggestionVariants(group) => {
+                if let Some(variant) = group.variant_at(active_variant) {
+                    on_post(FIX_PANEL_POST_IGNORE, variant.to_json());
+                }
+            }
+            FixPanelPayload::Fallback(_) => {}
+        },
+        FixPanelKeyAction::Dismiss => {
+            let body = payload
+                .active_suggestion(active_variant)
+                .map_or(JsonValue::Null, |suggestion| suggestion.to_json());
+            on_post(FIX_PANEL_POST_DISMISS, body);
+        }
+    }
+}
+
 fn parse_step_choice_delta(payload: &JsonValue) -> Option<i32> {
     let raw = payload.get("delta").and_then(JsonValue::as_i64)?;
     i32::try_from(raw).ok().filter(|&d| d != 0)
@@ -1399,35 +1589,35 @@ fn step_highlighted_choice(
 pub fn FixPanelView() -> impl IntoElement {
     let state = signal(FixPanelPayload::default());
     let placement = signal(PanelPlacement::default());
-    let active_variant = linked_signal(move || state.get().initial_variant_index());
-    let highlighted_choice = linked_signal(move || {
-        let _ = state.get();
-        0usize
-    });
+    let selection = FixPanelSelection::for_payload(state);
     on_host_event(FIX_PANEL_EVENT_SHOW, move |payload| {
         if let Some((next, next_placement)) = FixPanelPayload::from_json_with_placement(payload) {
-            let initial = next.initial_variant_index();
+            selection.reset_for(&next);
             state.set(next);
             placement.set(next_placement);
-            active_variant.set(initial);
-            highlighted_choice.set(0);
         }
     });
     on_host_event(FIX_PANEL_EVENT_STEP_CHOICE, move |payload| {
         if let Some(delta) = parse_step_choice_delta(payload) {
-            step_highlighted_choice(state, highlighted_choice, delta);
+            step_highlighted_choice(state, selection.highlighted_choice, delta);
+        }
+    });
+    on_host_event(FIX_PANEL_EVENT_STEP_VARIANT, move |payload| {
+        let Some(delta) = parse_step_choice_delta(payload) else {
+            return;
+        };
+        let current_payload = state.get_untracked();
+        let _ = selection.step(&current_payload, delta);
+    });
+    on_host_event(FIX_PANEL_EVENT_TRIGGER_ACTION, move |payload| {
+        if let Some(action) = parse_keyboard_action(payload) {
+            let current_payload = state.get_untracked();
+            selection.trigger(&current_payload, action, host_post);
         }
     });
 
     let font_size = signal(DEFAULT_UI_FONT_SIZE);
-    render_fix_panel_inner(
-        state,
-        placement,
-        active_variant,
-        highlighted_choice,
-        font_size,
-        host_post,
-    )
+    render_fix_panel_with_selection(state, placement, selection, font_size, host_post)
 }
 
 /// Renders the controlled [`FixPanelView`] backed by `state` and `on_post`
@@ -1458,16 +1648,24 @@ pub fn render_fix_panel_with_placement(
     font_size: Signal<f32>,
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
-    let active_variant = linked_signal(move || state.get().initial_variant_index());
-    let highlighted_choice = linked_signal(move || {
-        let _ = state.get();
-        0usize
-    });
+    let selection = FixPanelSelection::for_payload(state);
+    render_fix_panel_with_selection(state, placement, selection, font_size, on_post)
+}
+
+/// Renders the controlled [`FixPanelView`] backed by `state`, `placement`,
+/// caller-owned [`FixPanelSelection`], `font_size`, and `on_post`.
+pub fn render_fix_panel_with_selection(
+    state: Signal<FixPanelPayload>,
+    placement: Signal<PanelPlacement>,
+    selection: FixPanelSelection,
+    font_size: Signal<f32>,
+    on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
     render_fix_panel_inner(
         state,
         placement,
-        active_variant,
-        highlighted_choice,
+        selection.active_variant,
+        selection.highlighted_choice,
         font_size,
         on_post,
     )
@@ -2059,14 +2257,15 @@ mod tests {
 
     use super::{
         DIFF_ADDED_BG, DIFF_ADDED_FG, DIFF_REMOVED_BG, DIFF_REMOVED_FG, DictionaryChoicesContent,
-        DiffGranularity, DiffSegment, FallbackReason, FixPanelContent, FixPanelPayload,
-        INTERACTIVE_ACTIVE_BG, INTERACTIVE_HOVER_BG, MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT,
-        MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement, SuggestionBadge,
-        SuggestionContent, SuggestionVariantsContent, compute_char_diff, compute_word_diff,
-        diff_granularity_for_payload, diff_granularity_for_suggestion, estimate_panel_height,
-        estimate_payload_height, estimate_payload_size, estimate_payload_width,
-        is_single_word_replacement, parse_step_choice_delta, single_line_row_height,
-        step_choice_index, wheel_delta_step,
+        DiffGranularity, DiffSegment, FallbackReason, FixPanelContent, FixPanelKeyAction,
+        FixPanelPayload, INTERACTIVE_ACTIVE_BG, INTERACTIVE_HOVER_BG, MAX_DICTIONARY_CHOICES,
+        MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement,
+        SuggestionBadge, SuggestionContent, SuggestionVariantsContent, compute_char_diff,
+        compute_word_diff, diff_granularity_for_payload, diff_granularity_for_suggestion,
+        estimate_panel_height, estimate_payload_height, estimate_payload_size,
+        estimate_payload_width, is_single_word_replacement, parse_keyboard_action,
+        parse_step_choice_delta, single_line_row_height, step_choice_index, step_variant_index,
+        wheel_delta_step,
     };
     use crate::typography::{
         DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, UiTypeScale,
@@ -2759,6 +2958,48 @@ mod tests {
             parse_step_choice_delta(&serde_json::json!({ "delta": "1" })),
             None
         );
+    }
+
+    #[test]
+    fn steps_variant_index_bounded_without_wrapping() {
+        assert_eq!(step_variant_index(0, 3, 1), Some(1));
+        assert_eq!(step_variant_index(1, 3, 1), Some(2));
+        assert_eq!(step_variant_index(2, 3, 1), None, "clamped at last variant");
+        assert_eq!(step_variant_index(2, 3, -1), Some(1));
+        assert_eq!(
+            step_variant_index(0, 3, -1),
+            None,
+            "clamped at first variant"
+        );
+        assert_eq!(step_variant_index(0, 1, 1), None, "single variant is no-op");
+        assert_eq!(step_variant_index(0, 0, 1), None, "empty group is no-op");
+        assert_eq!(step_variant_index(1, 3, 0), None, "zero delta is no-op");
+        assert_eq!(
+            step_variant_index(9, 3, -1),
+            Some(1),
+            "clamps out-of-range index before stepping"
+        );
+    }
+
+    #[test]
+    fn parses_keyboard_action_host_events() {
+        assert_eq!(
+            parse_keyboard_action(&serde_json::json!({ "action": "apply" })),
+            Some(FixPanelKeyAction::Apply)
+        );
+        assert_eq!(
+            parse_keyboard_action(&serde_json::json!({ "action": "ignore" })),
+            Some(FixPanelKeyAction::Ignore)
+        );
+        assert_eq!(
+            parse_keyboard_action(&serde_json::json!({ "action": "dismiss" })),
+            Some(FixPanelKeyAction::Dismiss)
+        );
+        assert_eq!(
+            parse_keyboard_action(&serde_json::json!({ "action": "unknown" })),
+            None
+        );
+        assert_eq!(parse_keyboard_action(&serde_json::json!({})), None);
     }
 
     #[test]

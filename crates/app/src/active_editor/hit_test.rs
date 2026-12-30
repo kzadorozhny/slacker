@@ -218,6 +218,7 @@ mod tests {
             screen_rect: crate::active_editor::overlay::to_overlay_rect(screen_rect),
             draw_rect: crate::active_editor::overlay::to_overlay_rect(draw_rect),
             kind: slacker_ui::UnderlineSpanKind::Range,
+            category: slacker_ui::UnderlineCategory::Spelling,
         }
     }
 

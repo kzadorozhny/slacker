@@ -2,8 +2,210 @@
 
 use objc2_application_services::AXUIElement;
 
-use crate::ax::element::{array_len_attr, children, i64_attr, text_attr};
+use crate::ax::element::{array_len_attr, children, i64_attr, string_array_attr, text_attr};
 use crate::ax::error::RichContentReason;
+
+/// Maximum descendant nodes inspected while gathering placeholder signals.
+const MAX_PLACEHOLDER_SCAN_NODES: usize = 16;
+
+/// Explicit empty-editor DOM classes (never matches Tailwind `placeholder:*` utilities).
+const EMPTY_EDITOR_DOM_CLASSES: &[&str] = &[
+    "ql-blank",
+    "is-empty",
+    "is-editor-empty",
+    "editor-empty",
+    "empty-editor",
+    "placeholder-shown",
+    "is-placeholder",
+    "has-placeholder-visible",
+    "empty-placeholder",
+];
+
+/// Text-bearing child metadata inspected for placeholder/hint exclusion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChildTextHint {
+    pub(crate) role: String,
+    pub(crate) subrole: Option<String>,
+    pub(crate) dom_id: Option<String>,
+    pub(crate) dom_classes: Vec<String>,
+    pub(crate) value: Option<String>,
+}
+
+/// Origin class of the observed text surface for placeholder/hint detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceOrigin {
+    Native,
+    WebOrElectron,
+}
+
+/// Signals gathered from an `AXUIElement` to detect placeholder-only input fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceholderInspection {
+    pub(crate) origin: SurfaceOrigin,
+    pub(crate) raw_ax_value: Option<String>,
+    pub(crate) placeholder_value: Option<String>,
+    pub(crate) char_count: Option<i64>,
+    pub(crate) field_dom_classes: Vec<String>,
+    pub(crate) text_children: Vec<ChildTextHint>,
+}
+
+fn has_empty_editor_dom_class(class: &str) -> bool {
+    let lower = class.trim().to_ascii_lowercase();
+    EMPTY_EDITOR_DOM_CLASSES.contains(&lower.as_str())
+}
+
+fn has_placeholder_dom_class(class: &str) -> bool {
+    let lower = class.trim().to_ascii_lowercase();
+    if lower.starts_with("placeholder:") {
+        return false;
+    }
+    matches!(lower.as_str(), "placeholder" | "hint-text" | "input-hint")
+        || lower.ends_with("-placeholder")
+        || lower.ends_with("_placeholder")
+        || lower.ends_with("-hint")
+        || lower.ends_with("_hint")
+}
+
+fn has_placeholder_dom_id(dom_id: &str) -> bool {
+    let lower = dom_id.trim().to_ascii_lowercase();
+    lower == "placeholder" || lower.ends_with("-placeholder") || lower.ends_with("_placeholder")
+}
+
+fn child_has_placeholder_marker(child: &ChildTextHint) -> bool {
+    if matches!(child.subrole.as_deref(), Some("AXPlaceholder" | "AXHint")) {
+        return true;
+    }
+    if child.dom_id.as_deref().is_some_and(has_placeholder_dom_id) {
+        return true;
+    }
+    child
+        .dom_classes
+        .iter()
+        .any(|class| has_placeholder_dom_class(class))
+}
+
+/// Returns `true` when `observed_text` represents an empty field or solely
+/// placeholder/hint UI supplied by a web browser or Electron app.
+pub(crate) fn is_placeholder_only_draft(observed_text: &str, info: &PlaceholderInspection) -> bool {
+    let trimmed = observed_text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if info.char_count == Some(0) {
+        return true;
+    }
+    if info
+        .raw_ax_value
+        .as_deref()
+        .is_some_and(|raw| normalize_raw_value(raw).trim().is_empty())
+    {
+        return true;
+    }
+    if info.origin != SurfaceOrigin::WebOrElectron {
+        return false;
+    }
+    if info
+        .placeholder_value
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|placeholder| !placeholder.is_empty() && placeholder == trimmed)
+    {
+        return true;
+    }
+    if info
+        .field_dom_classes
+        .iter()
+        .any(|class| has_empty_editor_dom_class(class))
+    {
+        return true;
+    }
+    let non_blank_children: Vec<&ChildTextHint> = info
+        .text_children
+        .iter()
+        .filter(|child| {
+            child
+                .value
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+        .collect();
+    !non_blank_children.is_empty()
+        && non_blank_children
+            .iter()
+            .all(|child| child_has_placeholder_marker(child))
+}
+
+/// Reads placeholder/hint signals from a live `AXUIElement` with a bounded child scan.
+pub(crate) fn inspect_placeholder_signals(
+    field: &AXUIElement,
+    origin: SurfaceOrigin,
+) -> PlaceholderInspection {
+    let raw_ax_value = text_attr(field, "AXValue");
+    let placeholder_value = text_attr(field, "AXPlaceholderValue");
+    let char_count = i64_attr(field, "AXNumberOfCharacters");
+    let field_dom_classes = if origin == SurfaceOrigin::WebOrElectron {
+        string_array_attr(field, "AXDOMClassList")
+    } else {
+        Vec::new()
+    };
+    let mut text_children = Vec::new();
+    if origin == SurfaceOrigin::WebOrElectron {
+        let mut remaining = MAX_PLACEHOLDER_SCAN_NODES;
+        for child in children(field) {
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            let role = text_attr(&child, "AXRole").unwrap_or_default();
+            let subrole = text_attr(&child, "AXSubrole");
+            let dom_id = text_attr(&child, "AXDOMIdentifier");
+            let dom_classes = string_array_attr(&child, "AXDOMClassList");
+            let value = text_attr(&child, "AXValue");
+            if role == "AXStaticText" || value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                text_children.push(ChildTextHint {
+                    role,
+                    subrole,
+                    dom_id,
+                    dom_classes,
+                    value,
+                });
+                continue;
+            }
+            for grandchild in children(&child) {
+                if remaining == 0 {
+                    break;
+                }
+                remaining -= 1;
+                let g_role = text_attr(&grandchild, "AXRole").unwrap_or_default();
+                let g_value = text_attr(&grandchild, "AXValue");
+                if g_role != "AXStaticText"
+                    && g_value.as_deref().is_none_or(|v| v.trim().is_empty())
+                {
+                    continue;
+                }
+                let mut merged_classes = dom_classes.clone();
+                merged_classes.extend(string_array_attr(&grandchild, "AXDOMClassList"));
+                let g_dom_id = text_attr(&grandchild, "AXDOMIdentifier").or_else(|| dom_id.clone());
+                text_children.push(ChildTextHint {
+                    role: g_role,
+                    subrole: text_attr(&grandchild, "AXSubrole").or_else(|| subrole.clone()),
+                    dom_id: g_dom_id,
+                    dom_classes: merged_classes,
+                    value: g_value,
+                });
+            }
+        }
+    }
+
+    PlaceholderInspection {
+        origin,
+        raw_ax_value,
+        placeholder_value,
+        char_count,
+        field_dom_classes,
+        text_children,
+    }
+}
 
 /// Line separator used when writing paragraphs via `AXValue` to avoid the extra
 /// empty paragraph Slack inserts for `\n`.
@@ -591,5 +793,103 @@ mod tests {
             .map(|e| (e.start, e.end, e.replacement.as_str()))
             .collect();
         assert_eq!(summary, vec![(0, 4, "Hello"), (11, 14, "the")]);
+    }
+
+    fn base_inspection(origin: SurfaceOrigin) -> PlaceholderInspection {
+        PlaceholderInspection {
+            origin,
+            raw_ax_value: None,
+            placeholder_value: None,
+            char_count: None,
+            field_dom_classes: Vec::new(),
+            text_children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn placeholder_detection_ignores_empty_hints_and_keeps_real_text() {
+        let mut exact_match = base_inspection(SurfaceOrigin::WebOrElectron);
+        exact_match.placeholder_value = Some(String::from("Ask Gemini"));
+        assert!(
+            is_placeholder_only_draft("Ask Gemini", &exact_match),
+            "AXPlaceholderValue exact match must be ignored"
+        );
+        assert!(
+            !is_placeholder_only_draft("Ask Gemini about Rust", &exact_match),
+            "user draft extending past placeholder text must be checked"
+        );
+
+        let mut empty_value = base_inspection(SurfaceOrigin::WebOrElectron);
+        empty_value.raw_ax_value = Some(String::from("\n"));
+        assert!(
+            is_placeholder_only_draft("Message #channel", &empty_value),
+            "empty/newline AXValue with placeholder child text must be ignored"
+        );
+
+        let mut zero_chars = base_inspection(SurfaceOrigin::Native);
+        zero_chars.char_count = Some(0);
+        assert!(
+            is_placeholder_only_draft("Ask Gemini", &zero_chars),
+            "AXNumberOfCharacters == 0 must be ignored"
+        );
+
+        let mut blank_class = base_inspection(SurfaceOrigin::WebOrElectron);
+        blank_class.field_dom_classes = vec![String::from("ql-blank")];
+        assert!(
+            is_placeholder_only_draft("Message #channel", &blank_class),
+            "ql-blank empty editor class must be ignored"
+        );
+
+        let mut tailwind = base_inspection(SurfaceOrigin::WebOrElectron);
+        tailwind.field_dom_classes = vec![
+            String::from("placeholder:text-gray-400"),
+            String::from("placeholder-slate-500"),
+        ];
+        assert!(
+            !is_placeholder_only_draft("real draft text", &tailwind),
+            "Tailwind placeholder utility classes must NOT mark a field empty"
+        );
+
+        let mut child_placeholder = base_inspection(SurfaceOrigin::WebOrElectron);
+        child_placeholder.text_children = vec![ChildTextHint {
+            role: String::from("AXStaticText"),
+            subrole: None,
+            dom_id: Some(String::from("input-placeholder")),
+            dom_classes: Vec::new(),
+            value: Some(String::from("Ask Gemini")),
+        }];
+        assert!(
+            is_placeholder_only_draft("Ask Gemini", &child_placeholder),
+            "DOM placeholder child node must be ignored"
+        );
+
+        let mut mixed_children = base_inspection(SurfaceOrigin::WebOrElectron);
+        mixed_children.text_children = vec![
+            ChildTextHint {
+                role: String::from("AXStaticText"),
+                subrole: Some(String::from("AXPlaceholder")),
+                dom_id: None,
+                dom_classes: Vec::new(),
+                value: Some(String::from("Hint")),
+            },
+            ChildTextHint {
+                role: String::from("AXStaticText"),
+                subrole: None,
+                dom_id: None,
+                dom_classes: Vec::new(),
+                value: Some(String::from("User typed text")),
+            },
+        ];
+        assert!(
+            !is_placeholder_only_draft("User typed text", &mixed_children),
+            "mixed real text and hint children must still be checked"
+        );
+
+        let mut native_app = base_inspection(SurfaceOrigin::Native);
+        native_app.placeholder_value = Some(String::from("Ask Gemini"));
+        assert!(
+            !is_placeholder_only_draft("Ask Gemini", &native_app),
+            "native non-web apps only check emptiness/char_count/raw_ax_value"
+        );
     }
 }

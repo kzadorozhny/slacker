@@ -14,24 +14,28 @@ mod typography;
 pub use editor::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView, render_editor};
 pub use fix_panel::{
     DictionaryChoicesContent, FIX_PANEL_EVENT_SHOW, FIX_PANEL_EVENT_STEP_CHOICE,
-    FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE,
-    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_DICTIONARY_CHOICES,
-    MAX_PANEL_HEIGHT, MAX_PREVIEW_LINES, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH,
-    PanelPlacement, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
+    FIX_PANEL_EVENT_STEP_VARIANT, FIX_PANEL_EVENT_TRIGGER_ACTION, FIX_PANEL_POST_APPLY,
+    FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE, FallbackReason,
+    FixPanelContent, FixPanelKeyAction, FixPanelPayload, FixPanelSelection, FixPanelView,
+    MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MAX_PREVIEW_LINES, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH,
+    PANEL_WIDTH, PanelPlacement, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
     estimate_panel_height, estimate_payload_height, estimate_payload_size, estimate_payload_width,
     fix_panel_capabilities, render_fix_panel, render_fix_panel_with_font_size,
-    render_fix_panel_with_placement,
+    render_fix_panel_with_placement, render_fix_panel_with_selection,
 };
 pub use icon_button::{IconButton, IconButtonState};
 pub use menu::{
     AppEnabled, AppInfo, AppMenuEntry, AppRunning, AppState, DEFAULT_ACCESSIBILITY_DESC,
     DEFAULT_FALLBACK_TITLE, DEFAULT_ICON, DEFAULT_SYMBOL_NAME, FlashStyle, FrontmostToggle,
-    IconAppearance, MenuSnapshot, SnapshotInput, TrustStatus, build_app_menu_entries,
-    build_frontmost_toggle, build_snapshot, effective_state, format_last_failure,
+    HIGHLIGHTS_UNAVAILABLE_ICON, HighlightsAvailability, IconAppearance, MenuSnapshot,
+    SnapshotInput, TrustStatus, build_app_menu_entries, build_frontmost_toggle, build_snapshot,
+    effective_state, effective_state_with_highlights, format_last_failure,
 };
 pub use overlay::{
     INSERTION_INDICATOR_WIDTH, OverlayRect, POPUP_ANCHOR_GAP, POPUP_SCREEN_MARGIN, PopupPlacement,
-    UNDERLINE_CORNER_RADIUS, UNDERLINE_HEIGHT, UNDERLINE_RGBA, UNDERLINE_RGBA_HEX,
+    UNDERLINE_CLARITY_RGBA, UNDERLINE_CLARITY_RGBA_HEX, UNDERLINE_CORNER_RADIUS,
+    UNDERLINE_GRAMMAR_RGBA, UNDERLINE_GRAMMAR_RGBA_HEX, UNDERLINE_HEIGHT, UNDERLINE_RGBA,
+    UNDERLINE_RGBA_HEX, UNDERLINE_SPELLING_RGBA, UNDERLINE_SPELLING_RGBA_HEX, UnderlineCategory,
     UnderlineSegment, UnderlineSpanKind, position_popup_top_down,
 };
 pub use settings::{

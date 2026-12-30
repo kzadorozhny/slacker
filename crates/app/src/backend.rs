@@ -203,6 +203,14 @@ impl BackendKind {
             Self::AppleIntelligence => "Apple Intelligence (On-Device)",
         }
     }
+
+    /// Maximum single-request input length in Unicode scalar values.
+    pub(crate) const fn max_input_chars(self) -> usize {
+        match self {
+            Self::Claude => crate::claude::MAX_INPUT_CHARS,
+            Self::AppleIntelligence => crate::apple::MAX_PARAGRAPH_CHARS,
+        }
+    }
 }
 
 /// Async correction backend dispatching to either Claude or Apple Intelligence.

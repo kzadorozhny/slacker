@@ -15,7 +15,7 @@ use crate::ax::draft::{editor_offset, locate_joined_offset};
 use crate::ax::element::{ax_rect_value, copy_param};
 use crate::ax::geometry::{Rect, visible_frame_appkit};
 use crate::ax::workspace::{
-    RunningApp, is_chromium_browser, is_electron_app, primary_screen_height,
+    RunningApp, is_chromium_browser, is_electron_app, is_webkit_browser, primary_screen_height,
 };
 
 /// Minimum visible width (in points) required to render an underline segment after clipping.
@@ -30,10 +30,6 @@ const MAX_WRAP_SPLIT_DEPTH: usize = 6;
 const MAX_WRAP_PROBES: usize = 64;
 /// Maximum span length (in UTF-16 code units) for which text markers are walked to split wraps.
 const MAX_WRAP_WALK_SPAN: usize = 128;
-
-/// `WebKit` browser bundle IDs that prefer `AXBoundsForTextMarkerRange` over `AXBoundsForRange`.
-const WEBKIT_BROWSER_BUNDLE_IDS: &[&str] =
-    &["com.apple.Safari", "com.apple.SafariTechnologyPreview"];
 
 /// Whether a span covers a non-empty text range or a zero-length insertion point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +111,7 @@ pub(crate) enum SpanBoundsResult {
 pub(crate) fn strategy_for_app(app: &RunningApp) -> BoundsStrategy {
     if is_electron_app(app)
         || is_chromium_browser(&app.bundle_id)
-        || WEBKIT_BROWSER_BUNDLE_IDS.contains(&app.bundle_id.as_str())
+        || is_webkit_browser(&app.bundle_id)
     {
         BoundsStrategy::TextMarkerFirst
     } else {

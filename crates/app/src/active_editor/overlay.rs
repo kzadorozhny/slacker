@@ -35,8 +35,8 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
 use slacker_ui::{
-    OverlayRect, UNDERLINE_CORNER_RADIUS, UNDERLINE_HEIGHT, UNDERLINE_RGBA, UnderlineSegment,
-    UnderlineSpanKind,
+    HighlightsAvailability, OverlayRect, UNDERLINE_CORNER_RADIUS, UNDERLINE_HEIGHT,
+    UnderlineCategory, UnderlineSegment, UnderlineSpanKind,
 };
 
 use crate::active_editor::engine::{DraftKind, SuggestionSnapshot, SuggestionSpan};
@@ -190,7 +190,7 @@ impl OverlayState {
             return self.clear();
         };
 
-        let segments = build_underline_segments(spans, *visible_frame);
+        let segments = build_underline_segments(spans, &snapshot.suggestions, *visible_frame);
         let overlay_frame = compute_overlay_frame(*visible_frame, &segments);
         let was_visible = self.is_visible();
 
@@ -227,7 +227,7 @@ impl OverlayState {
             return self.clear();
         };
 
-        let segments = build_underline_segments(spans, *visible_frame);
+        let segments = build_underline_segments(spans, &current.suggestions, *visible_frame);
         let overlay_frame = compute_overlay_frame(*visible_frame, &segments);
         let was_visible = !current.segments.is_empty();
 
@@ -293,10 +293,14 @@ impl OverlayState {
 /// Converts [`ResolvedSpanBounds`] into clipped underline draw segments.
 pub(crate) fn build_underline_segments(
     spans: &[ResolvedSpanBounds],
+    suggestions: &[SuggestionSpan],
     visible_frame: Rect,
 ) -> Vec<UnderlineSegment> {
     let mut segments = Vec::new();
     for span in spans {
+        let category = suggestions
+            .get(span.span_index)
+            .map_or(UnderlineCategory::Spelling, |s| s.category);
         for &screen_rect in &span.rects {
             if let Some(draw_rect) = compute_underline_rect(screen_rect, visible_frame) {
                 segments.push(UnderlineSegment {
@@ -304,6 +308,7 @@ pub(crate) fn build_underline_segments(
                     screen_rect: to_overlay_rect(screen_rect),
                     draw_rect: to_overlay_rect(draw_rect),
                     kind: to_underline_span_kind(span.kind),
+                    category,
                 });
             }
         }
@@ -408,7 +413,7 @@ define_class!(
 
 #[derive(Default)]
 struct UnderlineViewIvars {
-    draw_rects: RefCell<Vec<NSRect>>,
+    draw_rects: RefCell<Vec<(NSRect, UnderlineCategory)>>,
 }
 
 define_class!(
@@ -433,10 +438,10 @@ define_class!(
             if rects.is_empty() {
                 return;
             }
-            let (r, g, b, a) = UNDERLINE_RGBA;
-            let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
-            color.setFill();
-            for &rect in rects.iter() {
+            for &(rect, category) in rects.iter() {
+                let (r, g, b, a) = category.rgba();
+                let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
+                color.setFill();
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                     rect,
                     UNDERLINE_CORNER_RADIUS,
@@ -455,7 +460,7 @@ impl UnderlineView {
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
     }
 
-    fn set_draw_rects(&self, rects: Vec<NSRect>) {
+    fn set_draw_rects(&self, rects: Vec<(NSRect, UnderlineCategory)>) {
         *self.ivars().draw_rects.borrow_mut() = rects;
         self.setNeedsDisplay(true);
     }
@@ -836,15 +841,18 @@ impl UnderlineOverlay {
     }
 
     /// Resolves span bounds for `snapshot` on `field` and updates the overlay panel.
+    ///
+    /// Returns [`HighlightsAvailability::Unavailable`] when suggestions exist but
+    /// the target field exposes no usable character screen bounds.
     pub(crate) fn apply_suggestions(
         &mut self,
         field: &AXUIElement,
         snapshot: &SuggestionSnapshot,
         strategy: BoundsStrategy,
-    ) {
+    ) -> HighlightsAvailability {
         if snapshot.suggestions.is_empty() {
             self.clear();
-            return;
+            return HighlightsAvailability::Available;
         }
         let spans = suggestion_range_spans(&snapshot.suggestions);
         let offset_mode = offset_mode_for_snapshot(
@@ -860,11 +868,20 @@ impl UnderlineOverlay {
             &offset_mode,
             self.mtm,
         );
+        let availability = if matches!(bounds, SpanBoundsResult::Unavailable) {
+            HighlightsAvailability::Unavailable
+        } else {
+            HighlightsAvailability::Available
+        };
         let action = self.state.apply_suggestions(snapshot, &bounds);
         self.apply_action(action);
+        availability
     }
 
     /// Repositions active underlines after a window move, scroll, or resize.
+    ///
+    /// Returns `Some(HighlightsAvailability)` when this overlay owns `field_id`
+    /// and bounds resolution ran.
     pub(crate) fn reposition(
         &mut self,
         field_id: u64,
@@ -872,13 +889,11 @@ impl UnderlineOverlay {
         kind: DraftKind,
         bundle_id: &str,
         strategy: BoundsStrategy,
-    ) {
+    ) -> Option<HighlightsAvailability> {
         if self.state.active_field_id() != Some(field_id) {
-            return;
+            return None;
         }
-        let Some(checked_text) = self.state.active_checked_text().map(str::to_owned) else {
-            return;
-        };
+        let checked_text = self.state.active_checked_text().map(str::to_owned)?;
         let spans = suggestion_range_spans(self.state.active_suggestions());
         let offset_mode = offset_mode_for_snapshot(kind, bundle_id, &checked_text);
         let bounds = resolve_span_bounds(
@@ -889,8 +904,14 @@ impl UnderlineOverlay {
             &offset_mode,
             self.mtm,
         );
+        let availability = if matches!(bounds, SpanBoundsResult::Unavailable) {
+            HighlightsAvailability::Unavailable
+        } else {
+            HighlightsAvailability::Available
+        };
         let action = self.state.reposition(field_id, &bounds);
         self.apply_action(action);
+        Some(availability)
     }
 
     /// Clears underlines immediately when the active field's text diverges from what was checked.
@@ -913,19 +934,11 @@ impl UnderlineOverlay {
     }
 
     /// Current rendered underline segments in `AppKit` screen coordinates (for `slacker-1eo`).
-    #[expect(
-        dead_code,
-        reason = "kept for overlay inspection and live verification"
-    )]
     pub(crate) fn active_segments(&self) -> &[UnderlineSegment] {
         self.state.active_segments()
     }
 
     /// Current suggestion spans corresponding to `UnderlineSegment::span_index`.
-    #[expect(
-        dead_code,
-        reason = "kept for overlay inspection and live verification"
-    )]
     pub(crate) fn active_suggestions(&self) -> &[SuggestionSpan] {
         self.state.active_suggestions()
     }
@@ -938,6 +951,11 @@ impl UnderlineOverlay {
     /// Returns the checked draft text backing the currently active underlines.
     pub(crate) fn active_checked_text(&self) -> Option<&str> {
         self.state.active_checked_text()
+    }
+
+    /// Returns the field ID backing the currently active underlines, if any.
+    pub(crate) fn active_field_id(&self) -> Option<u64> {
+        self.state.active_field_id()
     }
 
     /// Current clipped visible frame of the underlined field in `AppKit` coordinates.
@@ -989,6 +1007,7 @@ impl UnderlineOverlay {
             screen_rect: to_overlay_rect(field_rect),
             draw_rect: to_overlay_rect(draw_rect),
             kind: UnderlineSpanKind::Range,
+            category: UnderlineCategory::Spelling,
         };
         self.apply_action(OverlayAction::Show {
             frame: draw_rect,
@@ -1142,9 +1161,14 @@ impl UnderlineOverlay {
     fn apply_action(&self, action: OverlayAction) {
         match action {
             OverlayAction::Show { frame, segments } => {
-                let local_rects: Vec<NSRect> = segments
+                let local_rects: Vec<(NSRect, UnderlineCategory)> = segments
                     .iter()
-                    .map(|seg| to_panel_local_rect(from_overlay_rect(seg.draw_rect), frame))
+                    .map(|seg| {
+                        (
+                            to_panel_local_rect(from_overlay_rect(seg.draw_rect), frame),
+                            seg.category,
+                        )
+                    })
                     .collect();
                 let (stale_hover_event, on_hover) = {
                     let mut ctx = self.hit_ctx.borrow_mut();
@@ -1241,6 +1265,7 @@ mod tests {
                 end_utf16: 3,
                 original: String::from("teh"),
                 replacement: String::from("the"),
+                category: UnderlineCategory::Spelling,
             }],
             large_rewrite: None,
         }
@@ -1271,6 +1296,7 @@ mod tests {
             screen_rect: to_overlay_rect(span),
             draw_rect: to_overlay_rect(draw),
             kind: UnderlineSpanKind::Range,
+            category: UnderlineCategory::Spelling,
         }];
         let frame = compute_overlay_frame(visible, &segments).expect("overlay frame");
         assert_eq!(frame, draw);
@@ -1428,5 +1454,66 @@ mod tests {
     fn converts_cg_event_point_to_appkit_coordinates() {
         assert_eq!(cg_point_to_appkit(120.0, 200.0, 900.0), (120.0, 700.0));
         assert_eq!(cg_point_to_appkit(0.0, 900.0, 900.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn build_underline_segments_preserves_suggestion_categories() {
+        let visible = rect(0.0, 0.0, 400.0, 80.0);
+        let spans = vec![
+            ResolvedSpanBounds {
+                span_index: 0,
+                rects: vec![rect(10.0, 20.0, 28.0, 16.0)],
+                kind: SpanKind::Range,
+                source: BoundsSource::Range,
+            },
+            ResolvedSpanBounds {
+                span_index: 1,
+                rects: vec![rect(50.0, 20.0, 6.0, 16.0)],
+                kind: SpanKind::Insertion,
+                source: BoundsSource::Range,
+            },
+            ResolvedSpanBounds {
+                span_index: 2,
+                rects: vec![rect(80.0, 20.0, 34.0, 16.0)],
+                kind: SpanKind::Range,
+                source: BoundsSource::Range,
+            },
+        ];
+        let suggestions = vec![
+            SuggestionSpan {
+                paragraph_index: 0,
+                start_utf16: 0,
+                end_utf16: 3,
+                original: String::from("teh"),
+                replacement: String::from("the"),
+                category: UnderlineCategory::Spelling,
+            },
+            SuggestionSpan {
+                paragraph_index: 0,
+                start_utf16: 4,
+                end_utf16: 4,
+                original: String::new(),
+                replacement: String::from("very"),
+                category: UnderlineCategory::Grammar,
+            },
+            SuggestionSpan {
+                paragraph_index: 0,
+                start_utf16: 5,
+                end_utf16: 10,
+                original: String::from("extra"),
+                replacement: String::new(),
+                category: UnderlineCategory::Clarity,
+            },
+        ];
+        let segments = build_underline_segments(&spans, &suggestions, visible);
+        let categories: Vec<UnderlineCategory> = segments.iter().map(|s| s.category).collect();
+        assert_eq!(
+            categories,
+            vec![
+                UnderlineCategory::Spelling,
+                UnderlineCategory::Grammar,
+                UnderlineCategory::Clarity,
+            ]
+        );
     }
 }

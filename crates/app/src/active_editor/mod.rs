@@ -9,6 +9,7 @@
 mod coordinator;
 mod engine;
 mod hit_test;
+mod hotkey_mode;
 mod observer;
 mod overlay;
 mod soft_ignore;

@@ -18,7 +18,8 @@ use slacker_test::{
 use slacker_ui::{
     AppState, DEFAULT_UI_FONT_SIZE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
     FIX_PANEL_POST_DISMISS, FlashStyle, POPUP_ANCHOR_GAP, SETTINGS_POST_SECTION_CHANGED,
-    SettingsSection, UNDERLINE_RGBA_HEX, UiTypeScale,
+    SettingsSection, UNDERLINE_CLARITY_RGBA_HEX, UNDERLINE_GRAMMAR_RGBA_HEX, UNDERLINE_RGBA_HEX,
+    UNDERLINE_SPELLING_RGBA_HEX, UiTypeScale,
 };
 
 fn storybook_viewport() -> nsh_core::geometry::Size<nsh_core::geometry::Points> {
@@ -1752,4 +1753,317 @@ fn storybook_toolbar_copies_active_fixture_id_with_feedback_contrast_and_layout(
     assert_theme_differs(light_text, dark_text, "Storybook Copy ID foreground");
     assert_theme_differs(light_surface, dark_surface, "Storybook Copy ID background");
     assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+}
+
+#[test]
+fn storybook_overlay_palette_and_placeholder_hint() {
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    // Multi-category underline palette: Spelling (coral-red), Grammar (blue), Clarity (green).
+    app.press("id:storybook-fixture-overlay-multiple-underlines")
+        .expect("select multiple underlines fixture");
+    app.wait_for("Notes — Quarterly Update")
+        .expect("expected multiple underlines chrome title");
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    for (bar_id, expected_hex, label) in [
+        (
+            "id:overlay-underline-bar-0",
+            UNDERLINE_SPELLING_RGBA_HEX,
+            "spelling coral-red",
+        ),
+        (
+            "id:overlay-underline-bar-1",
+            UNDERLINE_GRAMMAR_RGBA_HEX,
+            "grammar blue",
+        ),
+        (
+            "id:overlay-underline-bar-2",
+            UNDERLINE_CLARITY_RGBA_HEX,
+            "clarity green",
+        ),
+    ] {
+        let actual = app
+            .screen()
+            .view_style(bar_id)
+            .expect("read underline bar style")
+            .and_then(|s| s.background_color)
+            .expect("underline bar should have background color");
+        assert_eq!(
+            actual, expected_hex,
+            "{label}: expected #{expected_hex:08x}, got #{actual:08x}"
+        );
+    }
+
+    // Placeholder hint fixture: treated as empty (zero underlines, zero buttons in field).
+    app.press("id:storybook-fixture-overlay-placeholder-hint")
+        .expect("select placeholder hint fixture");
+    app.wait_for("Ask Gemini")
+        .expect("expected placeholder hint text rendered");
+    assert!(app.shows("No issues"), "expected No issues status");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-underline-bar-0"),
+        "placeholder fixture must render zero underlines"
+    );
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-popup-container"),
+        "placeholder fixture must render no popup"
+    );
+    let placeholder_a11y = accessibility_tree(app.screen(), Some("id:overlay-target-field"))
+        .expect("placeholder target field accessibility tree");
+    for node in slacker_test::collect_accessibility_nodes(&placeholder_a11y) {
+        assert_ne!(
+            node.role,
+            Some(AccessibilityRole::Button),
+            "placeholder target field must contain zero buttons, found {:?}",
+            node.name
+        );
+    }
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+}
+
+#[test]
+fn storybook_overlay_hotkey_keyboard_and_ai_rewrite() {
+    let size = storybook_viewport();
+    let mut app = start_core_text(
+        Root::of::<StorybookView>(),
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    // Hotkey keyboard navigation fixture: FixPanel opens above first underline with choices.
+    app.press("id:storybook-fixture-overlay-hotkey-keyboard")
+        .expect("select hotkey keyboard fixture");
+    app.wait_for("Popup above span")
+        .expect("expected hotkey keyboard popup above first underline");
+    assert!(
+        app.shows("Spelling · \"recieve\""),
+        "expected dictionary choices metadata in hotkey keyboard fixture"
+    );
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_popup_anchored_above_span(
+        app.screen(),
+        "overlay-underline-0",
+        "overlay-hotkey-keyboard",
+    );
+
+    // Hotkey inline AI rewrite fixture: FixPanel opens in AI Rewrite mode above selection.
+    app.press("id:storybook-fixture-overlay-hotkey-ai-rewrite")
+        .expect("select hotkey inline AI rewrite fixture");
+    app.wait_for("AI Rewrite")
+        .expect("expected AI Rewrite metadata in inline rewrite fixture");
+    assert!(
+        has_layout_test_id(app.screen(), "fix-panel-next-variant"),
+        "expected variant navigation controls in AI Rewrite fixture"
+    );
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_popup_anchored_above_span(
+        app.screen(),
+        "overlay-selected-0",
+        "overlay-hotkey-ai-rewrite",
+    );
+
+    // Toggle Dark theme and verify layout & contrast remain clean on AI rewrite fixture.
+    app.press("id:storybook-theme-toggle")
+        .expect("toggle to Dark theme");
+    app.wait_for("Theme: Dark")
+        .expect("expected Dark theme label");
+    assert_clean_storybook_layout(app.screen(), size);
+    assert_text_contrast(
+        app.screen(),
+        "id:overlay-selected-0 >> text:We should schedule",
+        "id:overlay-selected-0",
+        WCAG_AA_NORMAL,
+        "Overlay Dark selected text",
+    );
+}
+
+#[test]
+fn storybook_overlay_hotkey_keyboard_navigation_and_reset() {
+    let size = storybook_viewport();
+    let mut app = start_core_text_macos_windowed::<StorybookView>(
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    app.press("id:storybook-fixture-overlay-hotkey-keyboard")
+        .expect("select hotkey keyboard fixture");
+    app.wait_for("Popup above span")
+        .expect("expected hotkey popup above first underline");
+
+    // Down/Up wrap across dictionary choices without stepping Storybook fixtures.
+    app.press_key("down").expect("down steps dictionary choice");
+    app.press_key("up")
+        .expect("up steps dictionary choice back to 0");
+    app.press_key("up")
+        .expect("up wraps dictionary choice to 'deceive'");
+    assert!(
+        app.shows("Notes — Quarterly Update"),
+        "Up/Down must keep focus on hotkey keyboard fixture"
+    );
+
+    // Right/Left wrap across unresolved underlines and re-anchor the popup.
+    app.press_key("right").expect("right moves to span 1");
+    app.wait_for("very")
+        .expect("expected insertion suggestion 'very' on span 1");
+    app.press_key("left").expect("left moves back to span 0");
+    app.wait_for("Spelling · \"recieve\"")
+        .expect("expected dictionary choices metadata back on span 0");
+    app.press_key("up")
+        .expect("up wraps dictionary choice to 'deceive' after re-anchor");
+
+    // Enter applies chosen replacement ('deceive') and advances to span 1.
+    app.press_key("enter").expect("enter applies 'deceive'");
+    app.wait_for("deceive")
+        .expect("expected applied text 'deceive' rendered in field");
+    app.wait_for("very")
+        .expect("expected popup to advance to span 1");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-underline-bar-0"),
+        "resolved span 0 underline bar must disappear"
+    );
+
+    // Backspace soft-ignores span 1 and advances to span 2.
+    app.press_key("backspace")
+        .expect("backspace ignores span 1");
+    app.wait_for("Suggestion")
+        .expect("expected popup to remain open on span 2");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-underline-bar-1"),
+        "ignored span 1 underline bar must disappear"
+    );
+
+    // Esc dismisses while keeping span 2 underline visible; Ctrl+Alt+G re-opens it.
+    app.press_key("escape").expect("escape dismisses popup");
+    app.wait_for("Popup dismissed")
+        .expect("expected Popup dismissed status");
+    assert!(
+        has_layout_test_id(app.screen(), "overlay-underline-bar-2"),
+        "span 2 underline bar must stay visible after Esc"
+    );
+    app.press_key("ctrl+alt+g")
+        .expect("ctrl+alt+g re-opens remaining span 2");
+    app.wait_for("Popup above span")
+        .expect("expected span 2 popup re-opened");
+    assert!(
+        app.shows("Suggestion"),
+        "expected span 2 suggestion metadata after re-trigger"
+    );
+
+    // Delete soft-ignores final span 2 and closes with 'All resolved'.
+    app.press_key("delete").expect("delete ignores final span");
+    app.wait_for("All resolved")
+        .expect("expected All resolved status after final span");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-underline-bar-2"),
+        "all underline bars must disappear once resolved"
+    );
+
+    // Reset button restores all 3 spans and re-opens popup on span 0.
+    app.press("id:overlay-hotkey-reset")
+        .expect("press reset button");
+    app.wait_for("Spelling · \"recieve\"")
+        .expect("expected reset to restore span 0 popup");
+    for bar_id in [
+        "overlay-underline-bar-0",
+        "overlay-underline-bar-1",
+        "overlay-underline-bar-2",
+    ] {
+        assert!(
+            has_layout_test_id(app.screen(), bar_id),
+            "expected {bar_id} restored after reset"
+        );
+    }
+    assert_clean_storybook_layout(app.screen(), size);
+    let root_a11y = accessibility_tree(app.screen(), None).expect("storybook accessibility tree");
+    assert_labeled_controls(&root_a11y);
+
+    // After closing via Esc, Down resumes Storybook fixture stepping.
+    app.press_key("escape").expect("escape closes popup");
+    app.wait_for("Popup dismissed")
+        .expect("expected popup closed before stepping fixture");
+    app.press_key("down")
+        .expect("down resumes stepping to next Storybook fixture");
+    app.wait_for("Notes — Proposal")
+        .expect("expected Storybook to advance to overlay-hotkey-ai-rewrite");
+}
+
+#[test]
+fn storybook_overlay_hotkey_ai_rewrite_keyboard_flow() {
+    let size = storybook_viewport();
+    let mut app = start_core_text_macos_windowed::<StorybookView>(
+        size,
+        ColorScheme::Light,
+        HostChannel::new(),
+    );
+
+    app.press("id:storybook-fixture-overlay-hotkey-ai-rewrite")
+        .expect("select hotkey AI rewrite fixture");
+    app.wait_for("AI Rewrite")
+        .expect("expected AI Rewrite popup");
+
+    // Left/Right are no-ops; Up is bounded at variant 0; Down moves to variant 1.
+    app.press_key("left").expect("left is a no-op");
+    app.press_key("right").expect("right is a no-op");
+    app.press_key("up").expect("up stays bounded at variant 0");
+    app.wait_for("We should schedule a quick meeting Let's meet briefly to discuss. review this.")
+        .expect("expected variant 0 word-diff text");
+    app.press_key("down").expect("down steps to variant 1");
+    app.wait_for("We should schedule a quick meeting Can we meet briefly to discuss. discuss?")
+        .expect("expected variant 1 word-diff text");
+
+    // Enter applies variant 1 and replaces the selected text cleanly.
+    app.press_key("enter").expect("enter applies variant 1");
+    app.wait_for("All resolved")
+        .expect("expected All resolved after applying rewrite");
+    assert!(
+        !has_layout_test_id(app.screen(), "overlay-selected-0"),
+        "selected highlight must be replaced with plain applied text"
+    );
+    assert!(
+        app.shows("Can we meet briefly to discuss?"),
+        "applied rewrite text must remain visible in field"
+    );
+
+    // Reset button restores original selection and opens popup back at variant 0.
+    app.press("id:overlay-hotkey-reset")
+        .expect("press reset on AI rewrite fixture");
+    app.wait_for("We should schedule a quick meeting Let's meet briefly to discuss. review this.")
+        .expect("expected reset to restore variant 0");
+    assert!(
+        has_layout_test_id(app.screen(), "overlay-selected-0"),
+        "original selected span must return after reset"
+    );
+
+    // Verify Light/Dark contrast and theme difference on the reset button.
+    let (light_text, light_surface) = assert_text_contrast(
+        app.screen(),
+        "id:overlay-hotkey-reset >> text:Reset",
+        "id:overlay-hotkey-reset",
+        WCAG_AA_NORMAL,
+        "Light hotkey reset button",
+    );
+
+    app.press("id:storybook-theme-toggle")
+        .expect("toggle to Dark theme");
+    app.wait_for("Theme: Dark")
+        .expect("expected Dark theme label");
+    let (dark_text, dark_surface) = assert_text_contrast(
+        app.screen(),
+        "id:overlay-hotkey-reset >> text:Reset",
+        "id:overlay-hotkey-reset",
+        WCAG_AA_NORMAL,
+        "Dark hotkey reset button",
+    );
+    assert_theme_differs(light_text, dark_text, "Hotkey reset foreground");
+    assert_theme_differs(light_surface, dark_surface, "Hotkey reset background");
+    assert_clean_storybook_layout(app.screen(), size);
 }

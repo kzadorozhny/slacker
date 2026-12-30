@@ -690,7 +690,7 @@ fn menu_bar_fixtures() -> Vec<Fixture> {
             "Status Icon States",
             "All AppState template states and FlashStyle overrides",
             760,
-            340,
+            412,
             MenuBarPreviewPayload::StatusStrip {
                 icons: default_status_icon_previews(),
             },
@@ -807,7 +807,7 @@ fn menu_bar_submenu_fixtures(slack: &AppInfo, running_mixed: &[AppInfo]) -> Vec<
 
 /// Builds the complete, deterministically ordered Slacker visual fixture catalog.
 pub fn all_fixtures() -> Vec<Fixture> {
-    let mut fixtures = Vec::with_capacity(41);
+    let mut fixtures = Vec::with_capacity(44);
     // Standalone Editor surface (commented out until implemented).
     // fixtures.push(Fixture {
     //     id: "editor-default",
@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 41, "expected 41 fixtures in catalog");
+        assert_eq!(fixtures.len(), 44, "expected 44 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {
@@ -998,7 +998,11 @@ mod tests {
     #[test]
     fn overlay_fixtures_cover_all_underlines_popups_and_rich_draft_states() {
         let overlays = fixtures_for_surface(FixtureSurface::ActiveEditorOverlay);
-        assert_eq!(overlays.len(), 9, "expected 9 ActiveEditorOverlay fixtures");
+        assert_eq!(
+            overlays.len(),
+            12,
+            "expected 12 ActiveEditorOverlay fixtures"
+        );
 
         for id in [
             "overlay-no-issues",
@@ -1010,6 +1014,9 @@ mod tests {
             "overlay-popup-flipped-below",
             "overlay-rich-draft",
             "overlay-dismissed",
+            "overlay-placeholder-hint",
+            "overlay-hotkey-keyboard",
+            "overlay-hotkey-ai-rewrite",
         ] {
             assert!(
                 find_fixture(&overlays, id).is_some(),

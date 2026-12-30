@@ -22,10 +22,11 @@ use slacker_test::{
 };
 use slacker_ui::{
     DEFAULT_UI_FONT_SIZE, DictionaryChoicesContent, FIX_PANEL_EVENT_SHOW,
-    FIX_PANEL_EVENT_STEP_CHOICE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-    FIX_PANEL_POST_IGNORE, FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView,
-    MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH,
-    PanelPlacement, SuggestionBadge, SuggestionContent, SuggestionVariantsContent, UiTypeScale,
+    FIX_PANEL_EVENT_STEP_CHOICE, FIX_PANEL_EVENT_STEP_VARIANT, FIX_PANEL_EVENT_TRIGGER_ACTION,
+    FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE,
+    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_DICTIONARY_CHOICES,
+    MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement,
+    SuggestionBadge, SuggestionContent, SuggestionVariantsContent, UiTypeScale,
     estimate_panel_height, estimate_payload_height, estimate_payload_size, fix_panel_capabilities,
 };
 
@@ -1995,4 +1996,129 @@ fn fix_panel_word_level_multiword_and_ignore_hover_contrast() {
         hovered_ignore_bg
     });
     assert_theme_differs(light_hover_bg, dark_hover_bg, "Ignore hover background");
+}
+
+fn collect_fix_panel_posts(host: &HostChannel) -> Arc<Mutex<Vec<(String, serde_json::Value)>>> {
+    let posts: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    for event_name in [
+        FIX_PANEL_POST_APPLY,
+        FIX_PANEL_POST_COPY,
+        FIX_PANEL_POST_DISMISS,
+        FIX_PANEL_POST_IGNORE,
+    ] {
+        let log = Arc::clone(&posts);
+        let name = event_name.to_owned();
+        host.handle(event_name, move |call| {
+            log.lock()
+                .expect("posts lock")
+                .push((name.clone(), call.data().clone()));
+        });
+    }
+    posts
+}
+
+#[test]
+fn fix_panel_hotkey_steps_choices_and_variants() {
+    let host = HostChannel::new();
+    let posts = collect_fix_panel_posts(&host);
+
+    let dict = fixture_payload("fix-panel-dictionary-choices");
+    let mut app = start_desktop_fix_panel(payload_viewport(&dict), ColorScheme::Light, host);
+    show_payload(&mut app, &dict, PanelPlacement::Above);
+
+    // Stepping backward wraps around from index 0 to index 2 ("tea"), then Enter applies "tea".
+    app.send_host_event(
+        FIX_PANEL_EVENT_STEP_VARIANT,
+        serde_json::json!({ "delta": -1 }),
+    )
+    .expect("step dictionary choice backward with wrap");
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "apply" }),
+    )
+    .expect("trigger apply on wrapped choice");
+    {
+        let mut recorded = posts.lock().expect("posts lock");
+        assert_eq!(recorded.len(), 1, "expected one apply post");
+        assert_eq!(recorded[0].0, FIX_PANEL_POST_APPLY);
+        assert_eq!(recorded[0].1["replacement"], "tea");
+        recorded.clear();
+    }
+
+    // Trigger ignore in dictionary mode emits fix_panel.ignore.
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "ignore" }),
+    )
+    .expect("trigger ignore on dictionary choice");
+    {
+        let mut recorded = posts.lock().expect("posts lock");
+        assert_eq!(recorded.len(), 1, "expected one ignore post");
+        assert_eq!(recorded[0].0, FIX_PANEL_POST_IGNORE);
+        recorded.clear();
+    }
+
+    // SuggestionVariants steps bounded (no wrap) and applies the selected variant.
+    let variants = fixture_payload("fix-panel-suggestion-variants");
+    app.set_viewport(payload_viewport(&variants))
+        .expect("set variants viewport");
+    show_payload(&mut app, &variants, PanelPlacement::Above);
+    app.send_host_event(
+        FIX_PANEL_EVENT_STEP_VARIANT,
+        serde_json::json!({ "delta": -1 }),
+    )
+    .expect("bounded step before index 0 stays at 0");
+    app.send_host_event(
+        FIX_PANEL_EVENT_STEP_VARIANT,
+        serde_json::json!({ "delta": 1 }),
+    )
+    .expect("step to variant 1");
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "apply" }),
+    )
+    .expect("apply variant 1");
+    let recorded = posts.lock().expect("posts lock");
+    assert_eq!(recorded.len(), 1, "expected one apply post for variant 1");
+    assert_eq!(recorded[0].0, FIX_PANEL_POST_APPLY);
+    assert_eq!(
+        recorded[0].1["replacement"],
+        "Can we meet briefly to discuss the proposal?"
+    );
+}
+
+#[test]
+fn fix_panel_hotkey_fallback_copy_ignore_and_dismiss() {
+    let host = HostChannel::new();
+    let posts = collect_fix_panel_posts(&host);
+
+    let fallback = fixture_payload("fix-panel-long-truncated");
+    let mut app = start_desktop_fix_panel(payload_viewport(&fallback), ColorScheme::Light, host);
+    show_payload(&mut app, &fallback, PanelPlacement::Above);
+
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "ignore" }),
+    )
+    .expect("ignore in fallback mode is a no-op");
+    assert!(
+        posts.lock().expect("posts lock").is_empty(),
+        "fallback mode must ignore Del/ignore trigger"
+    );
+
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "apply" }),
+    )
+    .expect("apply in fallback mode copies full suggested_text");
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "dismiss" }),
+    )
+    .expect("dismiss in fallback mode posts fix_panel.dismiss");
+    let recorded = posts.lock().expect("posts lock");
+    assert_eq!(recorded.len(), 2, "expected copy then dismiss posts");
+    assert_eq!(recorded[0].0, FIX_PANEL_POST_COPY);
+    assert_eq!(recorded[0].1["text"], long_scrolling_text());
+    assert_eq!(recorded[1].0, FIX_PANEL_POST_DISMISS);
 }

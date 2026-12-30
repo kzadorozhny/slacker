@@ -463,6 +463,21 @@ impl FlashStateMachine {
         }
     }
 
+    /// Updates the resting default icon, returning it immediately when idle.
+    ///
+    /// When a temporary flash is active, returns `None` so the pending revert
+    /// restores the updated default icon automatically.
+    pub(crate) fn set_default_icon(
+        &mut self,
+        default_icon: IconAppearance,
+    ) -> Option<IconAppearance> {
+        if self.default_icon == default_icon {
+            return None;
+        }
+        self.default_icon = default_icon;
+        matches!(self.phase, FlashPhase::Idle).then_some(default_icon)
+    }
+
     /// Cancels an active flash, returning the default icon to restore if one was active.
     pub(crate) fn cancel(&mut self) -> Option<IconAppearance> {
         if matches!(self.phase, FlashPhase::Idle) {
@@ -572,6 +587,14 @@ impl StatusIconFlash {
         }
     }
 
+    /// Updates the resting default icon, applying immediately when no flash is active.
+    pub(crate) fn set_default_icon(&self, default_icon: IconAppearance) {
+        let apply_now = self.inner.state.borrow_mut().set_default_icon(default_icon);
+        if let Some(icon) = apply_now {
+            apply_icon(self.inner.mtm, &self.inner.status_item, icon);
+        }
+    }
+
     /// Cancels any active flash and immediately restores the default template icon.
     pub(crate) fn reset(&self) {
         let revert = self.inner.state.borrow_mut().cancel();
@@ -632,6 +655,7 @@ fn apply_icon(mtm: MainThreadMarker, status_item: &NSStatusItem, appearance: Ico
     };
     let symbol_name = NSString::from_str(appearance.symbol_name);
     let description = NSString::from_str(appearance.accessibility_description);
+    button.setToolTip(Some(&description));
     if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &symbol_name,
         Some(&description),
@@ -1017,5 +1041,32 @@ mod tests {
             FlashCommand::Revert(custom_default)
         );
         assert_eq!(sm.phase(), FlashPhase::Idle);
+    }
+
+    #[test]
+    fn set_default_icon_applies_when_idle_and_defers_while_flashing() {
+        let alt_default = IconAppearance {
+            symbol_name: "text.badge.xmark",
+            fallback_title: "!",
+            accessibility_description: "Slacker — highlights unavailable",
+            is_template: true,
+        };
+        let mut sm = FlashStateMachine::new();
+        assert_eq!(sm.set_default_icon(DEFAULT_ICON), None);
+        assert_eq!(sm.set_default_icon(alt_default), Some(alt_default));
+        assert_eq!(sm.current_appearance(), alt_default);
+
+        let t0 = Instant::now();
+        let FlashCommand::Show { generation, .. } =
+            sm.trigger(FlashStyle::Copied, Duration::from_millis(500), t0)
+        else {
+            panic!("expected Show command");
+        };
+        assert_eq!(sm.set_default_icon(DEFAULT_ICON), None);
+        assert_eq!(sm.current_appearance(), FlashStyle::Copied.appearance());
+        assert_eq!(
+            sm.on_timer(generation, t0 + Duration::from_millis(500)),
+            TimerOutcome::Revert(DEFAULT_ICON)
+        );
     }
 }

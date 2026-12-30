@@ -176,6 +176,7 @@ mod tests {
             end_utf16: original.encode_utf16().count(),
             original: original.to_owned(),
             replacement: replacement.to_owned(),
+            category: slacker_ui::UnderlineCategory::Spelling,
         }
     }
 

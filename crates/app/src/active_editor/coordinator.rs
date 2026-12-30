@@ -15,11 +15,16 @@ use std::{
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
+use objc2_application_services::AXUIElement;
 use slacker_ui::{
-    FallbackReason, FixPanelContent, FixPanelPayload, SuggestionBadge, SuggestionContent,
-    SuggestionVariantsContent,
+    FallbackReason, FixPanelContent, FixPanelPayload, HighlightsAvailability, SuggestionBadge,
+    SuggestionContent, SuggestionVariantsContent,
 };
-use tokio::{runtime::Builder as RuntimeBuilder, sync::oneshot};
+use tokio::{
+    runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle},
+    sync::oneshot,
+    task::JoinHandle,
+};
 
 use crate::{
     active_editor::{
@@ -28,8 +33,13 @@ use crate::{
             SuggestionSpan, TextChecker,
         },
         hit_test::UnderlineHit,
+        hotkey_mode::{
+            HotkeyCommand, HotkeyKeyTap, HotkeyNavKey, HotkeySession, InterceptMode,
+            NavigableUnderline, advance_snapshot_after_apply, build_navigable_underlines,
+            next_underline_index_after_removal, resolve_selection_span, select_field_rewrite_scope,
+        },
         observer::ActiveEditorObserver,
-        overlay::{OverlayWindowInfo, UnderlineOverlay},
+        overlay::{OverlayWindowInfo, UnderlineOverlay, offset_mode_for_snapshot},
         soft_ignore::SoftIgnoreTracker,
         writeback::{
             WritebackRequest, WritebackResult, apply_utf16_replacement, execute_writeback,
@@ -37,8 +47,10 @@ use crate::{
         },
     },
     ax::{
-        AppInstance, AxFieldEvent, BoundsStrategy, Rect as AxRect, equal_utf16, frontmost_app,
-        paragraphs_to_text, strategy_for_app, visible_frame_appkit,
+        AppInstance, AxFieldEvent, BoundsStrategy, RangeSpan, Rect as AxRect, SpanBoundsResult,
+        equal_utf16, frontmost_app, joined_offset, locate_editor_offset, paragraph_lengths,
+        paragraphs_to_text, resolve_span_bounds, selected_range, strategy_for_app, text_attr,
+        utf16_len, visible_frame_appkit,
     },
     backend::{BackendKind, FixBackend, FixError},
     menu::{AppState, StatusMenu},
@@ -272,9 +284,42 @@ pub(crate) fn remove_ignored_span(
     snapshot.suggestions.len() != before
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyOrigin {
+    Pointer,
+    Hotkey,
+}
+
+#[derive(Debug, Clone)]
+struct RewriteContext {
+    app: AppInstance,
+    field_id: u64,
+    kind: DraftKind,
+    checked_text: String,
+}
+
+struct InlineRewriteRequest {
+    app: AppInstance,
+    field_id: u64,
+    kind: DraftKind,
+    checked_text: String,
+    paragraph_index: usize,
+    start_utf16: usize,
+    end_utf16: usize,
+    text: String,
+    anchor: PanelRect,
+}
+
+struct InlineRewriteCompletion {
+    generation: u64,
+    request: InlineRewriteRequest,
+    backend: BackendKind,
+    outcome: Result<crate::backend::Correction, FixError>,
+}
+
 /// Coordinates active-editor observation, background Tokio checking, underlines,
 /// suggestion/fallback popups, soft-ignore backoff, trigger modes, status menu updates,
-/// and write-back on the main thread.
+/// hotkey keyboard mode (ADR 0015), and write-back on the main thread.
 pub(crate) struct ActiveEditorCoordinator {
     id: u64,
     mtm: MainThreadMarker,
@@ -283,6 +328,7 @@ pub(crate) struct ActiveEditorCoordinator {
     fix_panel: Rc<FixPanel>,
     status_menu: Rc<StatusMenu>,
     active_snapshot: RefCell<Option<SuggestionSnapshot>>,
+    active_rewrite_context: RefCell<Option<RewriteContext>>,
     last_anchor: RefCell<Option<PanelRect>>,
     attached_field_id: Cell<Option<u64>>,
     pending_reposition: Cell<bool>,
@@ -291,6 +337,12 @@ pub(crate) struct ActiveEditorCoordinator {
     hover_dismiss_gen: Cell<u64>,
     soft_ignores: RefCell<SoftIgnoreTracker>,
     ai_backend: Cell<Option<BackendKind>>,
+    checker: RefCell<Option<Arc<dyn TextChecker>>>,
+    runtime_handle: RuntimeHandle,
+    hotkey_session: RefCell<HotkeySession>,
+    hotkey_tap: RefCell<Option<HotkeyKeyTap>>,
+    ai_rewrite_task: RefCell<Option<JoinHandle<()>>>,
+    rewrite_gen: Cell<u64>,
     shutdown_tx: RefCell<Option<oneshot::Sender<()>>>,
     runtime_thread: RefCell<Option<std::thread::JoinHandle<()>>>,
 }
@@ -320,9 +372,10 @@ impl ActiveEditorCoordinator {
         let trigger_mode = prefs.fix_panel_trigger_mode();
 
         let runtime = RuntimeBuilder::new_current_thread().enable_all().build()?;
+        let runtime_handle = runtime.handle().clone();
         let checker = activate_checker(ai_backend);
         let (engine, mut event_rx) =
-            ActiveEditorEngine::new(checker, DEFAULT_DEBOUNCE, runtime.handle());
+            ActiveEditorEngine::new(checker.clone(), DEFAULT_DEBOUNCE, runtime.handle());
 
         let id = NEXT_COORDINATOR_ID.fetch_add(1, Ordering::Relaxed);
         let forwarder_task = runtime.handle().spawn(async move {
@@ -358,6 +411,7 @@ impl ActiveEditorCoordinator {
             fix_panel,
             status_menu,
             active_snapshot: RefCell::new(None),
+            active_rewrite_context: RefCell::new(None),
             last_anchor: RefCell::new(None),
             attached_field_id: Cell::new(None),
             pending_reposition: Cell::new(false),
@@ -366,6 +420,12 @@ impl ActiveEditorCoordinator {
             hover_dismiss_gen: Cell::new(0),
             soft_ignores: RefCell::new(SoftIgnoreTracker::new()),
             ai_backend: Cell::new(ai_backend),
+            checker: RefCell::new(checker),
+            runtime_handle,
+            hotkey_session: RefCell::new(HotkeySession::new()),
+            hotkey_tap: RefCell::new(None),
+            ai_rewrite_task: RefCell::new(None),
+            rewrite_gen: Cell::new(0),
             shutdown_tx: RefCell::new(Some(shutdown_tx)),
             runtime_thread: RefCell::new(Some(runtime_thread)),
         });
@@ -386,8 +446,12 @@ impl ActiveEditorCoordinator {
             return;
         }
         let checker = activate_checker(backend);
+        (*self.checker.borrow_mut()).clone_from(&checker);
+        self.exit_hotkey_mode();
         if backend.is_none() {
             self.overlay.borrow_mut().clear();
+            self.status_menu
+                .set_highlights_availability(HighlightsAvailability::Available);
             self.fix_panel.hide();
             self.active_snapshot.borrow_mut().take();
             let _ = self
@@ -549,6 +613,7 @@ impl ActiveEditorCoordinator {
             // `FixPanel` writes via `pasteboard::copy_text` before invoking this hook.
             if let Some(coord) = weak_copy.upgrade() {
                 coord.cancel_hover_dismiss();
+                coord.exit_hotkey_mode();
                 let _ = coord
                     .trigger_state
                     .borrow_mut()
@@ -562,6 +627,7 @@ impl ActiveEditorCoordinator {
             // Closing via `[×]`, Escape, or outside click never records soft-ignore.
             if let Some(coord) = weak_dismiss.upgrade() {
                 coord.cancel_hover_dismiss();
+                coord.exit_hotkey_mode();
                 let _ = coord
                     .trigger_state
                     .borrow_mut()
@@ -656,13 +722,193 @@ impl ActiveEditorCoordinator {
         self.overlay.borrow_mut().force_hide();
     }
 
+    /// Handles the global hotkey (ADR 0015): active only inside eligible opted-in fields.
+    ///
+    /// Priority order:
+    /// 1. Non-empty selection -> inline AI rewrite in floating `FixPanel` (if AI enabled).
+    /// 2. Active visible underlines -> keyboard-driven mode on the first underline.
+    /// 3. No selection and no active underlines -> inline AI rewrite of entire field or
+    ///    cursor-bounded last paragraph up to the active backend's limit (if AI enabled).
+    pub(crate) fn on_global_hotkey(self: &Rc<Self>) {
+        self.exit_hotkey_mode();
+        self.poll_and_attach();
+        let Some((app, field_id, field)) = self.observer.borrow().focused_field() else {
+            return;
+        };
+        let (kind, live_text) = match read_live_draft_state(&field) {
+            crate::active_editor::writeback::LiveDraftState::Plain(paragraphs) => {
+                (DraftKind::Plain, paragraphs_to_text(&paragraphs))
+            }
+            crate::active_editor::writeback::LiveDraftState::Rich(text) => (DraftKind::Rich, text),
+            crate::active_editor::writeback::LiveDraftState::Unreadable => return,
+        };
+        if live_text.trim().is_empty() {
+            return;
+        }
+        let raw_selection = selected_range(&field);
+        if self.try_hotkey_selection_rewrite(
+            &field,
+            &app,
+            field_id,
+            kind,
+            &live_text,
+            raw_selection,
+        ) {
+            return;
+        }
+        if self.try_hotkey_underlines(field_id, &live_text) {
+            return;
+        }
+        self.try_hotkey_field_rewrite(&field, &app, field_id, kind, &live_text, raw_selection);
+    }
+
+    fn try_hotkey_selection_rewrite(
+        self: &Rc<Self>,
+        field: &AXUIElement,
+        app: &AppInstance,
+        field_id: u64,
+        kind: DraftKind,
+        live_text: &str,
+        raw_selection: Option<(usize, usize)>,
+    ) -> bool {
+        let selected_text = text_attr(field, "AXSelectedText");
+        let Some(sel) = resolve_selection_span(
+            live_text,
+            kind,
+            &app.bundle_id,
+            raw_selection,
+            selected_text.as_deref(),
+        ) else {
+            return false;
+        };
+        if self.ai_backend.get().is_none() {
+            return true;
+        }
+        let anchor = resolve_span_anchor(
+            field,
+            app,
+            kind,
+            live_text,
+            sel.start_utf16,
+            sel.end_utf16,
+            self.mtm,
+        )
+        .unwrap_or_else(|| self.fallback_anchor());
+        self.start_inline_ai_rewrite(InlineRewriteRequest {
+            app: app.clone(),
+            field_id,
+            kind,
+            checked_text: live_text.to_owned(),
+            paragraph_index: sel.paragraph_index,
+            start_utf16: sel.start_utf16,
+            end_utf16: sel.end_utf16,
+            text: sel.text,
+            anchor,
+        });
+        true
+    }
+
+    fn try_hotkey_underlines(self: &Rc<Self>, field_id: u64, live_text: &str) -> bool {
+        let nav = {
+            let overlay = self.overlay.borrow();
+            if overlay.active_field_id() == Some(field_id)
+                && overlay
+                    .active_checked_text()
+                    .is_some_and(|checked| equal_utf16(checked, live_text))
+            {
+                build_navigable_underlines(
+                    field_id,
+                    overlay.active_segments(),
+                    overlay.active_suggestions(),
+                )
+            } else {
+                Vec::new()
+            }
+        };
+        if nav.is_empty() {
+            return false;
+        }
+        let Some(first) = self
+            .hotkey_session
+            .borrow_mut()
+            .start_underlines(field_id, nav)
+        else {
+            return false;
+        };
+        self.ensure_hotkey_tap(InterceptMode::AllSevenKeys);
+        self.show_hotkey_underline(&first);
+        true
+    }
+
+    fn try_hotkey_field_rewrite(
+        self: &Rc<Self>,
+        field: &AXUIElement,
+        app: &AppInstance,
+        field_id: u64,
+        kind: DraftKind,
+        live_text: &str,
+        raw_selection: Option<(usize, usize)>,
+    ) {
+        let Some(backend) = self.ai_backend.get() else {
+            return;
+        };
+        let cursor_utf16 = raw_selection
+            .and_then(|(loc, len)| {
+                let raw_end = loc.saturating_add(len);
+                if kind == DraftKind::Plain && app.bundle_id == "com.tinyspeck.slackmacgap" {
+                    let paragraphs: Vec<String> =
+                        live_text.split('\n').map(str::to_owned).collect();
+                    let lengths = paragraph_lengths(&paragraphs);
+                    locate_editor_offset(&lengths, raw_end)
+                        .map(|(p, w)| joined_offset(&lengths, p, w))
+                } else {
+                    Some(raw_end)
+                }
+            })
+            .unwrap_or_else(|| utf16_len(live_text));
+        let Some(scope) =
+            select_field_rewrite_scope(live_text, cursor_utf16, backend.max_input_chars())
+        else {
+            return;
+        };
+        let anchor = if scope.is_whole_field {
+            visible_frame_appkit(field, self.mtm)
+                .map_or_else(|| self.fallback_anchor(), panel_rect_from_ns)
+        } else {
+            resolve_span_anchor(
+                field,
+                app,
+                kind,
+                live_text,
+                scope.start_utf16,
+                scope.end_utf16,
+                self.mtm,
+            )
+            .unwrap_or_else(|| self.fallback_anchor())
+        };
+        self.start_inline_ai_rewrite(InlineRewriteRequest {
+            app: app.clone(),
+            field_id,
+            kind,
+            checked_text: live_text.to_owned(),
+            paragraph_index: scope.paragraph_index,
+            start_utf16: scope.start_utf16,
+            end_utf16: scope.end_utf16,
+            text: scope.text,
+            anchor,
+        });
+    }
+
     /// Releases Chromium AX activation flags and hides active overlays before exit.
     pub(crate) fn shutdown(&self) {
+        self.exit_hotkey_mode();
         self.observer.borrow_mut().shutdown();
         if let Some(tx) = self.shutdown_tx.borrow_mut().take() {
             let _ = tx.send(());
         }
         self.overlay.borrow_mut().clear();
+        self.status_menu
+            .set_highlights_availability(HighlightsAvailability::Available);
         self.fix_panel.hide();
         self.active_snapshot.borrow_mut().take();
         self.attached_field_id.set(None);
@@ -671,7 +917,227 @@ impl ActiveEditorCoordinator {
         }
     }
 
+    fn exit_hotkey_mode(&self) {
+        self.rewrite_gen.set(self.rewrite_gen.get().wrapping_add(1));
+        if let Some(task) = self.ai_rewrite_task.borrow_mut().take() {
+            task.abort();
+        }
+        self.active_rewrite_context.borrow_mut().take();
+        self.hotkey_session.borrow_mut().exit();
+        self.hotkey_tap.borrow_mut().take();
+    }
+
+    fn ensure_hotkey_tap(self: &Rc<Self>, mode: InterceptMode) {
+        if let Some(tap) = self.hotkey_tap.borrow().as_ref() {
+            tap.set_intercept_mode(mode);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let tap = HotkeyKeyTap::install(mode, move |key| {
+            if let Some(coord) = weak.upgrade() {
+                coord.handle_hotkey_nav_key(key);
+            }
+        });
+        *self.hotkey_tap.borrow_mut() = Some(tap);
+    }
+
+    fn set_hotkey_tap_mode(&self, mode: InterceptMode) {
+        if let Some(tap) = self.hotkey_tap.borrow().as_ref() {
+            tap.set_intercept_mode(mode);
+        }
+    }
+
+    fn handle_hotkey_nav_key(self: &Rc<Self>, key: HotkeyNavKey) {
+        let command = self.hotkey_session.borrow_mut().handle_key(key);
+        match command {
+            HotkeyCommand::None => {}
+            HotkeyCommand::ClosePanel => {
+                self.exit_hotkey_mode();
+                self.cancel_hover_dismiss();
+                let _ = self
+                    .trigger_state
+                    .borrow_mut()
+                    .on_dismiss(DismissCause::Escape);
+                self.fix_panel.hide();
+            }
+            HotkeyCommand::StepVariant(delta) => self.fix_panel.step_variant(delta),
+            HotkeyCommand::FocusUnderline(nav) => self.show_hotkey_underline(&nav),
+            HotkeyCommand::TriggerAction(action) => {
+                if !self.hotkey_session.borrow().is_active() {
+                    self.hotkey_tap.borrow_mut().take();
+                }
+                self.fix_panel.trigger_action(action);
+            }
+        }
+    }
+
+    fn show_hotkey_underline(&self, nav: &NavigableUnderline) {
+        self.active_rewrite_context.borrow_mut().take();
+        let (payload, checked_text, start_utf16) = {
+            let overlay = self.overlay.borrow();
+            let Some(span) = overlay.active_suggestion_for(nav.span_index) else {
+                drop(overlay);
+                self.exit_hotkey_mode();
+                let _ = self
+                    .trigger_state
+                    .borrow_mut()
+                    .on_dismiss(DismissCause::CloseButton);
+                self.fix_panel.hide();
+                return;
+            };
+            let Some(checked_text) = overlay.active_checked_text().map(str::to_owned) else {
+                drop(overlay);
+                self.exit_hotkey_mode();
+                let _ = self
+                    .trigger_state
+                    .borrow_mut()
+                    .on_dismiss(DismissCause::CloseButton);
+                self.fix_panel.hide();
+                return;
+            };
+            let payload =
+                build_panel_payload_for_span(nav.span_index, span, self.ai_backend.get(), &[]);
+            (payload, checked_text, span.start_utf16)
+        };
+        let appearance = self.observer.borrow().focused_field().map_or(
+            EditorAppearance::System,
+            |(app, _, field)| {
+                detect_editor_appearance(Some(&field), Some(&app.bundle_id), start_utf16)
+            },
+        );
+        let anchor = panel_rect(nav.anchor_rect);
+        *self.last_anchor.borrow_mut() = Some(anchor);
+        self.cancel_hover_dismiss();
+        let _ = self.trigger_state.borrow_mut().on_show_hotkey();
+        self.fix_panel.show_payload_for_target(
+            anchor,
+            payload,
+            PopupTarget {
+                field_id: nav.field_id,
+                checked_text,
+            },
+            appearance,
+        );
+    }
+
+    fn start_inline_ai_rewrite(self: &Rc<Self>, request: InlineRewriteRequest) {
+        let Some(checker) = self.checker.borrow().as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(backend) = self.ai_backend.get() else {
+            return;
+        };
+        let generation = self.rewrite_gen.get().wrapping_add(1);
+        self.rewrite_gen.set(generation);
+        if let Some(prev) = self.ai_rewrite_task.borrow_mut().take() {
+            prev.abort();
+        }
+        self.hotkey_session
+            .borrow_mut()
+            .start_pending_ai_rewrite(generation, request.field_id);
+        self.ensure_hotkey_tap(InterceptMode::EscapeOnly);
+
+        let coord_id = self.id;
+        let task = self.runtime_handle.spawn(async move {
+            let outcome = checker.check(&request.text).await;
+            let completion = InlineRewriteCompletion {
+                generation,
+                request,
+                backend,
+                outcome,
+            };
+            DispatchQueue::main().exec_async(move || {
+                with_coordinator(coord_id, |coord| {
+                    coord.handle_ai_rewrite_completion(completion);
+                });
+            });
+        });
+        *self.ai_rewrite_task.borrow_mut() = Some(task);
+    }
+
+    fn handle_ai_rewrite_completion(&self, completion: InlineRewriteCompletion) {
+        if completion.generation != self.rewrite_gen.get() {
+            return;
+        }
+        self.ai_rewrite_task.borrow_mut().take();
+        let request = completion.request;
+        if self.hotkey_session.borrow().active_field_id() != Some(request.field_id) {
+            return;
+        }
+        let focused = self.observer.borrow().focused_field();
+        let Some((app, field_id, field)) = focused else {
+            self.exit_hotkey_mode();
+            return;
+        };
+        let live_text = match read_live_draft_state(&field) {
+            crate::active_editor::writeback::LiveDraftState::Plain(paragraphs) => {
+                paragraphs_to_text(&paragraphs)
+            }
+            crate::active_editor::writeback::LiveDraftState::Rich(text) => text,
+            crate::active_editor::writeback::LiveDraftState::Unreadable => {
+                self.exit_hotkey_mode();
+                return;
+            }
+        };
+        if field_id != request.field_id || !equal_utf16(&live_text, &request.checked_text) {
+            self.exit_hotkey_mode();
+            return;
+        }
+
+        let correction = match completion.outcome {
+            Ok(corr) => corr,
+            Err(error) => {
+                let menu_state = if matches!(error, FixError::NotConfigured(_)) {
+                    AppState::ClaudeNotConfigured
+                } else {
+                    AppState::Ready
+                };
+                self.status_menu
+                    .set_last_failure(Some(error.label().to_owned()));
+                self.status_menu.set_state(menu_state);
+                self.exit_hotkey_mode();
+                return;
+            }
+        };
+        self.status_menu.set_last_failure(None);
+        let Some(payload) = build_ai_rewrite_payload(
+            request.paragraph_index,
+            request.start_utf16,
+            request.end_utf16,
+            &request.text,
+            &[correction.text],
+            Some(completion.backend),
+        ) else {
+            self.exit_hotkey_mode();
+            return;
+        };
+
+        let appearance =
+            detect_editor_appearance(Some(&field), Some(&app.bundle_id), request.start_utf16);
+        *self.active_rewrite_context.borrow_mut() = Some(RewriteContext {
+            app: request.app,
+            field_id,
+            kind: request.kind,
+            checked_text: request.checked_text.clone(),
+        });
+        *self.last_anchor.borrow_mut() = Some(request.anchor);
+        self.hotkey_session.borrow_mut().enter_ai_rewrite(field_id);
+        self.set_hotkey_tap_mode(InterceptMode::AllSevenKeys);
+        self.cancel_hover_dismiss();
+        let _ = self.trigger_state.borrow_mut().on_show_hotkey();
+        self.fix_panel.show_payload_for_target(
+            request.anchor,
+            payload,
+            PopupTarget {
+                field_id,
+                checked_text: request.checked_text,
+            },
+            appearance,
+        );
+    }
+
     fn handle_text_changed(&self, field_id: u64, live_text: &str) {
+        self.exit_hotkey_mode();
         self.overlay
             .borrow_mut()
             .on_text_changed(field_id, live_text);
@@ -682,11 +1148,16 @@ impl ActiveEditorCoordinator {
             .is_some_and(|s| s.field_id == field_id && !equal_utf16(&s.checked_text, live_text))
         {
             *active = None;
+            self.status_menu
+                .set_highlights_availability(HighlightsAvailability::Available);
         }
     }
 
     fn handle_focus_cleared(&self) {
+        self.exit_hotkey_mode();
         self.overlay.borrow_mut().clear();
+        self.status_menu
+            .set_highlights_availability(HighlightsAvailability::Available);
         self.fix_panel.on_target_focus_changed(None);
         self.active_snapshot.borrow_mut().take();
         self.attached_field_id.set(None);
@@ -712,9 +1183,34 @@ impl ActiveEditorCoordinator {
             .filter(|snapshot| snapshot.field_id == field_id)
             .map_or(DraftKind::Rich, |snapshot| snapshot.kind);
         let strategy = strategy_for_instance(&app);
-        self.overlay
-            .borrow_mut()
-            .reposition(field_id, &field, kind, &app.bundle_id, strategy);
+        if let Some(availability) =
+            self.overlay
+                .borrow_mut()
+                .reposition(field_id, &field, kind, &app.bundle_id, strategy)
+        {
+            self.status_menu.set_highlights_availability(availability);
+            if self.hotkey_session.borrow().is_underlines_mode() {
+                let active_span_visible = {
+                    let session = self.hotkey_session.borrow();
+                    let overlay = self.overlay.borrow();
+                    session.active_underline().is_some_and(|nav| {
+                        overlay
+                            .active_segments()
+                            .iter()
+                            .any(|seg| seg.span_index == nav.span_index)
+                    })
+                };
+                if !active_span_visible {
+                    self.exit_hotkey_mode();
+                    self.cancel_hover_dismiss();
+                    let _ = self
+                        .trigger_state
+                        .borrow_mut()
+                        .on_dismiss(DismissCause::CloseButton);
+                    self.fix_panel.hide();
+                }
+            }
+        }
     }
 
     fn handle_observer_event(&self, event: ObserverEvent) {
@@ -737,7 +1233,10 @@ impl ActiveEditorCoordinator {
         match route_observer_event(event, live_field_id, live_text.as_deref()) {
             CoordinatorAction::SetMenuState(state) => self.status_menu.set_state(state),
             CoordinatorAction::ClearOverlays { menu_state } => {
+                self.exit_hotkey_mode();
                 self.overlay.borrow_mut().clear();
+                self.status_menu
+                    .set_highlights_availability(HighlightsAvailability::Available);
                 self.fix_panel.on_target_focus_changed(None);
                 self.active_snapshot.borrow_mut().take();
                 self.status_menu.set_state(menu_state);
@@ -747,6 +1246,14 @@ impl ActiveEditorCoordinator {
                 self.status_menu.set_state(menu_state);
             }
             CoordinatorAction::ApplyUnderlines { snapshot } => {
+                if self.hotkey_session.borrow().is_underlines_mode() {
+                    self.exit_hotkey_mode();
+                    let _ = self
+                        .trigger_state
+                        .borrow_mut()
+                        .on_dismiss(DismissCause::CloseButton);
+                    self.fix_panel.hide();
+                }
                 self.status_menu.set_last_failure(None);
                 self.status_menu.set_state(AppState::Ready);
                 let filtered = filter_soft_ignored_snapshot(
@@ -756,18 +1263,25 @@ impl ActiveEditorCoordinator {
                 );
                 if filtered.suggestions.is_empty() {
                     self.overlay.borrow_mut().clear();
+                    self.status_menu
+                        .set_highlights_availability(HighlightsAvailability::Available);
                     *self.active_snapshot.borrow_mut() = Some(filtered);
                 } else if let Some((app, _, field)) = focused {
                     let strategy = strategy_for_instance(&app);
-                    self.overlay
+                    let availability = self
+                        .overlay
                         .borrow_mut()
                         .apply_suggestions(&field, &filtered, strategy);
+                    self.status_menu.set_highlights_availability(availability);
                     *self.active_snapshot.borrow_mut() = Some(filtered);
                 }
             }
             CoordinatorAction::ShowLargeRewrite { snapshot, content } => {
+                self.exit_hotkey_mode();
                 self.status_menu.set_last_failure(None);
                 self.status_menu.set_state(AppState::Ready);
+                self.status_menu
+                    .set_highlights_availability(HighlightsAvailability::Available);
                 self.overlay.borrow_mut().clear();
                 let anchor = focused
                     .as_ref()
@@ -792,6 +1306,8 @@ impl ActiveEditorCoordinator {
     }
 
     fn show_suggestion_popup(&self, hit: &UnderlineHit) {
+        self.exit_hotkey_mode();
+        self.active_rewrite_context.borrow_mut().take();
         let (payload, checked_text, start_utf16) = {
             let overlay = self.overlay.borrow();
             let Some(span) = overlay.active_suggestion_for(hit.span_index) else {
@@ -824,27 +1340,73 @@ impl ActiveEditorCoordinator {
     }
 
     fn handle_ignore(&self, suggestion: &SuggestionContent) {
+        self.active_rewrite_context.borrow_mut().take();
+        let was_underlines = self.hotkey_session.borrow().is_underlines_mode();
+        let was_hotkey_active = self.hotkey_session.borrow().is_active();
         let _cooldown = self
             .soft_ignores
             .borrow_mut()
             .record_ignore(suggestion, Instant::now());
+        if !was_underlines && was_hotkey_active {
+            self.exit_hotkey_mode();
+            return;
+        }
         let updated = {
             let mut active = self.active_snapshot.borrow_mut();
             let Some(snapshot) = active.as_mut() else {
+                if was_underlines {
+                    self.exit_hotkey_mode();
+                }
                 return;
             };
             if !remove_ignored_span(snapshot, suggestion) {
+                if was_underlines {
+                    self.hotkey_session.borrow_mut().clear_awaiting();
+                }
                 return;
             }
             snapshot.clone()
         };
         if updated.suggestions.is_empty() {
             self.overlay.borrow_mut().clear();
-        } else if let Some((app, _, field)) = self.observer.borrow().focused_field() {
+            self.status_menu
+                .set_highlights_availability(HighlightsAvailability::Available);
+            if was_underlines {
+                self.exit_hotkey_mode();
+            }
+            return;
+        }
+        if let Some((app, field_id, field)) = self.observer.borrow().focused_field() {
             let strategy = strategy_for_instance(&app);
-            self.overlay
+            let availability = self
+                .overlay
                 .borrow_mut()
                 .apply_suggestions(&field, &updated, strategy);
+            self.status_menu.set_highlights_availability(availability);
+            if was_underlines {
+                let nav = {
+                    let overlay = self.overlay.borrow();
+                    build_navigable_underlines(
+                        field_id,
+                        overlay.active_segments(),
+                        overlay.active_suggestions(),
+                    )
+                };
+                if let Some(next_idx) =
+                    next_underline_index_after_removal(&nav, suggestion.start_utf16)
+                    && let Some(target) = self
+                        .hotkey_session
+                        .borrow_mut()
+                        .replace_underlines(field_id, nav, next_idx)
+                {
+                    self.set_hotkey_tap_mode(InterceptMode::AllSevenKeys);
+                    self.show_hotkey_underline(&target);
+                } else {
+                    self.exit_hotkey_mode();
+                }
+            }
+        } else if was_underlines {
+            self.exit_hotkey_mode();
         }
     }
 
@@ -886,28 +1448,66 @@ impl ActiveEditorCoordinator {
     }
 
     fn handle_apply(self: &Rc<Self>, suggestion: &SuggestionContent) {
-        let snapshot = self.active_snapshot.borrow().clone();
+        let rewrite_ctx = self.active_rewrite_context.borrow_mut().take();
+        let was_underlines =
+            rewrite_ctx.is_none() && self.hotkey_session.borrow().is_underlines_mode();
+        let origin = if self.hotkey_session.borrow().is_active() {
+            ApplyOrigin::Hotkey
+        } else {
+            ApplyOrigin::Pointer
+        };
+        let target_state = rewrite_ctx.map_or_else(
+            || {
+                self.active_snapshot.borrow().clone().map(|snap| {
+                    (
+                        snap.app.clone(),
+                        snap.field_id,
+                        snap.kind,
+                        snap.checked_text.clone(),
+                        Some(snap),
+                    )
+                })
+            },
+            |ctx| Some((ctx.app, ctx.field_id, ctx.kind, ctx.checked_text, None)),
+        );
         let focused = self.observer.borrow().focused_field();
-        let (Some(snapshot), Some((app, field_id, field))) = (snapshot, focused) else {
+        let (
+            Some((target_app, target_field_id, target_kind, checked_text, maybe_snapshot)),
+            Some((_app, field_id, field)),
+        ) = (target_state, focused)
+        else {
             let anchor = self.fallback_anchor();
-            self.show_fallback(anchor, stale_text_fallback(&suggestion.replacement, None));
+            let active_id = self.hotkey_session.borrow().active_field_id().unwrap_or(0);
+            self.show_apply_fallback(
+                origin,
+                active_id,
+                anchor,
+                stale_text_fallback(&suggestion.replacement, None),
+            );
             return;
         };
         let anchor = resolve_apply_fallback_anchor(
             *self.last_anchor.borrow(),
             visible_frame_appkit(&field, self.mtm).map(panel_rect_from_ns),
         );
-        if field_id != snapshot.field_id {
-            self.show_fallback(anchor, stale_text_fallback(&suggestion.replacement, None));
+        if field_id != target_field_id {
+            self.show_apply_fallback(
+                origin,
+                field_id,
+                anchor,
+                stale_text_fallback(&suggestion.replacement, None),
+            );
             return;
         }
         let Some(corrected_text) = apply_utf16_replacement(
-            &snapshot.checked_text,
+            &checked_text,
             suggestion.start_utf16,
             suggestion.end_utf16,
             &suggestion.replacement,
         ) else {
-            self.show_fallback(
+            self.show_apply_fallback(
+                origin,
+                field_id,
                 anchor,
                 FixPanelContent {
                     reason: FallbackReason::RichDraftMarkerOrFocusFailed,
@@ -919,19 +1519,116 @@ impl ActiveEditorCoordinator {
         };
 
         let request = WritebackRequest {
-            app,
+            app: target_app.clone(),
             field_id,
-            kind: snapshot.kind,
-            checked_text: snapshot.checked_text,
-            corrected_text,
+            kind: target_kind,
+            checked_text,
+            corrected_text: corrected_text.clone(),
         };
+        // Pause key interception synchronously so caret_keys synthetic backspaces pass through.
+        self.set_hotkey_tap_mode(InterceptMode::Paused);
         match execute_writeback(&field, &request) {
             WritebackResult::Applied | WritebackResult::Unchanged => {
-                self.overlay.borrow_mut().clear();
-                self.active_snapshot.borrow_mut().take();
-                self.poll_and_attach();
+                if was_underlines && let Some(snapshot) = maybe_snapshot {
+                    self.advance_hotkey_underlines_after_apply(
+                        &field,
+                        &target_app,
+                        field_id,
+                        &snapshot,
+                        suggestion,
+                        corrected_text,
+                    );
+                } else {
+                    self.finish_applied_write(field_id, corrected_text);
+                }
             }
-            WritebackResult::Fallback(content) => self.show_fallback(anchor, content),
+            WritebackResult::Fallback(content) => {
+                self.show_apply_fallback(origin, field_id, anchor, content);
+            }
+        }
+    }
+
+    fn finish_applied_write(self: &Rc<Self>, field_id: u64, corrected_text: String) {
+        self.observer
+            .borrow_mut()
+            .record_applied_text(field_id, corrected_text);
+        self.exit_hotkey_mode();
+        self.overlay.borrow_mut().clear();
+        self.status_menu
+            .set_highlights_availability(HighlightsAvailability::Available);
+        self.active_snapshot.borrow_mut().take();
+        self.poll_and_attach();
+    }
+
+    fn show_apply_fallback(
+        &self,
+        origin: ApplyOrigin,
+        field_id: u64,
+        anchor: PanelRect,
+        content: FixPanelContent,
+    ) {
+        if origin == ApplyOrigin::Hotkey {
+            self.hotkey_session.borrow_mut().enter_fallback(field_id);
+            self.set_hotkey_tap_mode(InterceptMode::AllSevenKeys);
+        }
+        self.show_fallback(anchor, content);
+    }
+
+    fn advance_hotkey_underlines_after_apply(
+        &self,
+        field: &AXUIElement,
+        target_app: &AppInstance,
+        field_id: u64,
+        snapshot: &SuggestionSnapshot,
+        suggestion: &SuggestionContent,
+        corrected_text: String,
+    ) {
+        self.observer
+            .borrow_mut()
+            .record_applied_text(field_id, corrected_text.clone());
+        let updated = advance_snapshot_after_apply(
+            snapshot,
+            suggestion.start_utf16,
+            suggestion.end_utf16,
+            &suggestion.replacement,
+            corrected_text,
+        );
+        if updated.suggestions.is_empty() {
+            self.overlay.borrow_mut().clear();
+            self.status_menu
+                .set_highlights_availability(HighlightsAvailability::Available);
+            *self.active_snapshot.borrow_mut() = Some(updated);
+            self.exit_hotkey_mode();
+            return;
+        }
+        let strategy = strategy_for_instance(target_app);
+        let availability = self
+            .overlay
+            .borrow_mut()
+            .apply_suggestions(field, &updated, strategy);
+        self.status_menu.set_highlights_availability(availability);
+        *self.active_snapshot.borrow_mut() = Some(updated);
+        let nav = {
+            let overlay = self.overlay.borrow();
+            build_navigable_underlines(
+                field_id,
+                overlay.active_segments(),
+                overlay.active_suggestions(),
+            )
+        };
+        let pivot = suggestion
+            .start_utf16
+            .saturating_add(utf16_len(&suggestion.replacement));
+        if let Some(next_idx) = next_underline_index_after_removal(&nav, pivot)
+            && let Some(target) = self
+                .hotkey_session
+                .borrow_mut()
+                .replace_underlines(field_id, nav, next_idx)
+        {
+            self.set_hotkey_tap_mode(InterceptMode::AllSevenKeys);
+            self.show_hotkey_underline(&target);
+        } else {
+            self.exit_hotkey_mode();
         }
     }
 
@@ -953,6 +1650,35 @@ impl ActiveEditorCoordinator {
 
     fn fallback_anchor(&self) -> PanelRect {
         self.last_anchor.borrow().unwrap_or(DEFAULT_ANCHOR)
+    }
+}
+
+fn resolve_span_anchor(
+    field: &AXUIElement,
+    app: &AppInstance,
+    kind: DraftKind,
+    live_text: &str,
+    start_utf16: usize,
+    end_utf16: usize,
+    mtm: MainThreadMarker,
+) -> Option<PanelRect> {
+    let strategy = strategy_for_instance(app);
+    let offset_mode = offset_mode_for_snapshot(kind, &app.bundle_id, live_text);
+    let spans = [RangeSpan {
+        start_utf16,
+        end_utf16,
+    }];
+    match resolve_span_bounds(field, live_text, &spans, strategy, &offset_mode, mtm) {
+        SpanBoundsResult::Resolved {
+            visible_frame,
+            spans,
+            ..
+        } => spans
+            .first()
+            .and_then(|s| s.rects.first().copied())
+            .or(Some(visible_frame))
+            .map(panel_rect),
+        SpanBoundsResult::Unavailable => visible_frame_appkit(field, mtm).map(panel_rect_from_ns),
     }
 }
 
@@ -1029,6 +1755,8 @@ const fn panel_rect_from_ns(rect: objc2_foundation::NSRect) -> PanelRect {
 
 #[cfg(test)]
 mod tests {
+    use slacker_ui::UnderlineCategory;
+
     use crate::ax::AppInstance;
 
     use super::*;
@@ -1052,6 +1780,7 @@ mod tests {
                 end_utf16: 3,
                 original: String::from("teh"),
                 replacement: String::from("the"),
+                category: UnderlineCategory::Spelling,
             }],
             large_rewrite: large_rewrite.map(str::to_owned),
         }
@@ -1212,6 +1941,7 @@ mod tests {
             end_utf16: 15,
             original: String::from("teh"),
             replacement: String::from("the"),
+            category: UnderlineCategory::Spelling,
         };
         let content = build_suggestion_content(3, &span);
         assert_eq!(content.paragraph_index, 1, "paragraph index preserved");
@@ -1234,6 +1964,7 @@ mod tests {
             end_utf16: 3,
             original: String::from("teh"),
             replacement: String::from("the"),
+            category: UnderlineCategory::Spelling,
         };
         let sentence = SuggestionSpan {
             paragraph_index: 0,
@@ -1241,6 +1972,7 @@ mod tests {
             end_utf16: 24,
             original: String::from("this sentence are broken"),
             replacement: String::from("this sentence is fixed"),
+            category: UnderlineCategory::Clarity,
         };
 
         // Disabled AI backend never emits AI Rewrite payloads.

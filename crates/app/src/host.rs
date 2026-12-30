@@ -77,9 +77,11 @@ pub(crate) fn run() {
             }
         };
 
-    let editor_for_hotkey = Rc::clone(&editor_window);
+    let coord_for_hotkey = Rc::clone(&coordinator_slot);
     let hotkey = match GlobalHotkey::register(mtm, HotkeySpec::DEFAULT, move || {
-        editor_for_hotkey.open();
+        if let Some(coord) = coord_for_hotkey.borrow().as_ref().and_then(Weak::upgrade) {
+            coord.on_global_hotkey();
+        }
     }) {
         Ok(reg) => {
             log::info!("Registered global hotkey (Ctrl+Option+G)");

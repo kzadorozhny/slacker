@@ -135,6 +135,23 @@ pub(crate) fn array_len_attr(element: &AXUIElement, name: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Reads a string array attribute (e.g. `AXDOMClassList`), ignoring non-string entries.
+pub(crate) fn string_array_attr(element: &AXUIElement, name: &str) -> Vec<String> {
+    let Ok(value) = copy_attr(element, name) else {
+        return Vec::new();
+    };
+    let Ok(array) = value.downcast::<CFArray>() else {
+        return Vec::new();
+    };
+    // SAFETY: Core Foundation arrays returned by AX attributes contain CF objects;
+    // each element is runtime-checked via `downcast::<CFString>()` below.
+    let array: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(array) };
+    (0..array.len())
+        .filter_map(|index| array.get(index)?.downcast::<CFString>().ok())
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// Reads a child-element attribute as an `AXUIElement`.
 pub(crate) fn element_attr(element: &AXUIElement, name: &str) -> Option<CFRetained<AXUIElement>> {
     copy_attr(element, name)
