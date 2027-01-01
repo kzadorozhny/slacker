@@ -19,10 +19,10 @@ Slacker is a native macOS writing assistant with two modes: live, non-intrusive 
 
 UI surfaces stay decoupled from Accessibility and model-backend internals, interacting with them through narrow state and command boundaries ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)), with per-surface visual treatments and interaction contracts maintained in `docs/specs/ui/` ([0014](decisions/0014-ui-spec-contract-and-workflow.md)). Pure NSH views share a single proportional typography scale (`16pt` base, [0013](decisions/0013-storybook-and-tier3-app-test-hook.md)) and build icon-only buttons through the shared `IconButton` helper (`crates/ui/src/icon_button.rs`) so every icon button exposes a non-focus-stealing hover tooltip.
 
-- **Menu bar:** Background menu bar presence showing current state, unavailable-highlights/failure notices, per-app opt-in toggles, live Accessibility trust status, and access to the editor window, settings, and quit.
+- **Menu bar:** Background menu bar presence ([menu-bar.md](specs/ui/menu-bar.md)) showing current state, unavailable-highlights/failure notices, frontmost-app and active browser-host toggles, live Accessibility trust status, and direct access to `Apps & Permissions`, settings, and quit.
 - **Editor window:** Standalone writing and review window opened from the menu bar ([0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md)).
 - **Active-editor overlays:** Transparent click-through underlines ([active-editor-overlay.md](specs/ui/active-editor-overlay.md)) over issues in opted-in external fields, paired with non-activating suggestion popups ([fix-panel.md](specs/ui/fix-panel.md)) driven by pointer or global-hotkey keyboard navigation — explicitly no floating field button or badge ([0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md)).
-- **Settings window:** Single-instance preferences window for general behavior, model backend selection, and per-app opt-in / permission status ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
+- **Settings window:** Single-instance preferences window for general behavior, model backend selection, per-app opt-in, excluded browser hosts, and permission status ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
 
 ### Active-Editor Flow
 
@@ -38,7 +38,7 @@ UI surfaces stay decoupled from Accessibility and model-backend internals, inter
 
 All providers sit behind a single backend abstraction that shares copy-editing rules, structured correction results (including rewrite-size signaling), and user-facing error reporting ([0008](decisions/0008-model-backend-abstraction.md)). Selection is a 3-state preference defaulting to `None` (AI disabled) so inference runs only after the user explicitly chooses a provider in Settings ([0012](decisions/0012-three-state-ai-backend-selection.md)):
 
-- **None (AI disabled, default target):** Disables AI checking across active-editor and editor flows, skips prewarming, and clears active suggestions.
+- **None (AI disabled, default target):** Disables AI checking across active-editor and editor flows, skips prewarming, and clears active AI suggestions and underlines while operating as a local-only checker with no AI-disabled or backend-issue indicator in the menu bar or Settings ([0012](decisions/0012-three-state-ai-backend-selection.md), [0016](decisions/0016-omit-ai-disabled-status-indicator.md)).
 - **Claude:** Reuses user-level Claude Code configuration and credentials over ephemeral async requests with bounded input size and retries ([0003](decisions/0003-nsurlsession-gateway.md), [0007](decisions/0007-tokio-async-gateway.md), [0012](decisions/0012-three-state-ai-backend-selection.md)).
 - **On-device Apple Intelligence (optional):** Local inference on supported macOS versions with live availability checks, chunking for long drafts, and best-effort prewarming ([0008](decisions/0008-model-backend-abstraction.md)).
 
@@ -72,6 +72,8 @@ Pure UI components are isolated from macOS host, Accessibility, and model-backen
 - [0013: Add interactive Storybook, split crates/test layout, and gate Tier 3 app-test on an opt-in hook](decisions/0013-storybook-and-tier3-app-test-hook.md)
 - [0014: Track per-view UI contracts in two-part specs with read-only final status](decisions/0014-ui-spec-contract-and-workflow.md)
 - [0015: Use the global hotkey for keyboard-driven active-editor corrections and inline AI rewrites](decisions/0015-hotkey-keyboard-correction-workflow.md)
+- [0016: Omit AI-disabled status indicators in the menu bar and Settings](decisions/0016-omit-ai-disabled-status-indicator.md)
 - [active-editor-overlay.md](specs/ui/active-editor-overlay.md)
 - [fix-panel.md](specs/ui/fix-panel.md)
+- [menu-bar.md](specs/ui/menu-bar.md)
 - [slack-composer.md](findings/slack-composer.md)

@@ -3,7 +3,7 @@
 - **Date:** 2026-10-31
 - **Amended by:** [0009](0009-editor-hotkey-and-live-active-editor.md): global hotkey opens the editor window instead of triggering an in-place check
 - **Required by:** [0015](0015-hotkey-keyboard-correction-workflow.md)
-- **Related:** [design.md](../design.md), [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md)
+- **Related:** [design.md](../design.md), [2026-10-31-ax-spike.md](../history/2026-10-31-ax-spike.md), [menu-bar.md](../specs/ui/menu-bar.md)
 
 ## Context
 

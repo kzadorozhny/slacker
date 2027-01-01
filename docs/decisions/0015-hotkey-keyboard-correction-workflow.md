@@ -3,7 +3,7 @@
 - **Date:** 2026-12-29
 - **Amends:** [0009](0009-editor-hotkey-and-live-active-editor.md): global hotkey drives keyboard active-editor corrections and inline AI rewrites instead of opening the standalone editor window
 - **Depends on:** [0002](0002-carbon-hotkey.md)
-- **Related:** [0001](0001-plain-draft-write-only.md), [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0008](0008-model-backend-abstraction.md), [0012](0012-three-state-ai-backend-selection.md), [design.md](../design.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md), [fix-panel.md](../specs/ui/fix-panel.md)
+- **Related:** [0001](0001-plain-draft-write-only.md), [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0008](0008-model-backend-abstraction.md), [0012](0012-three-state-ai-backend-selection.md), [0016](0016-omit-ai-disabled-status-indicator.md), [design.md](../design.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md), [fix-panel.md](../specs/ui/fix-panel.md), [menu-bar.md](../specs/ui/menu-bar.md)
 
 ## Context
 

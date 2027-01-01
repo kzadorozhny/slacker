@@ -4,7 +4,7 @@
 - **Amends:** [0010](0010-three-tier-visual-testing-and-ui-crate.md): adds interactive Storybook, splits Rust/TypeScript test layout, renames Tier 3 to app-test with opt-in file-IPC hook
 - **Depends on:** [0011](0011-workspace-crate-naming.md)
 - **Required by:** [0014](0014-ui-spec-contract-and-workflow.md)
-- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [0005](0005-mise-and-cargo-build-tooling.md), [design.md](../design.md), [fix-panel.md](../specs/ui/fix-panel.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md)
+- **Related:** [0004](0004-rust-and-nsh-for-further-ui.md), [0005](0005-mise-and-cargo-build-tooling.md), [design.md](../design.md), [fix-panel.md](../specs/ui/fix-panel.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md), [menu-bar.md](../specs/ui/menu-bar.md)
 
 ## Context
 
