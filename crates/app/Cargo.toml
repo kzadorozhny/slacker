@@ -17,9 +17,9 @@ nsh-base = { workspace = true }
 nsh-engine = { workspace = true }
 nsh-platform-macos = { workspace = true }
 objc2 = { workspace = true, features = ["std"] }
-objc2-app-kit = { workspace = true, features = ["NSAccessibility", "NSApplication", "NSBezierPath", "NSButton", "NSCell", "NSColor", "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "block2", "libc", "std"] }
+objc2-app-kit = { workspace = true, features = ["NSAccessibility", "NSApplication", "NSBezierPath", "NSButton", "NSCell", "NSColor", "NSControl", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "block2", "libc", "std"] }
 objc2-application-services = { workspace = true, features = ["AXError", "AXUIElement", "AXValue", "HIServices", "libc", "std"] }
-objc2-core-foundation = { workspace = true, features = ["CFArray", "CFAttributedString", "CFBase", "CFData", "CFDate", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString", "std"] }
+objc2-core-foundation = { workspace = true, features = ["CFArray", "CFAttributedString", "CFBase", "CFData", "CFDate", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString", "CFURL", "std"] }
 objc2-core-graphics = { workspace = true, features = ["CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "libc", "std"] }
 objc2-foundation = { workspace = true, features = ["NSArray", "NSBundle", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSString", "NSURL", "NSURLError", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUserDefaults", "block2", "std"] }
 oslog = { workspace = true }

@@ -33,6 +33,12 @@ const CHROMIUM_BROWSER_BUNDLE_IDS: &[&str] = &[
 const WEBKIT_BROWSER_BUNDLE_IDS: &[&str] =
     &["com.apple.Safari", "com.apple.SafariTechnologyPreview"];
 
+/// Returns `true` when `bundle_id` is a supported Safari or Chromium-based browser.
+pub(crate) fn is_supported_browser_bundle(bundle_id: &str) -> bool {
+    let trimmed = bundle_id.trim();
+    CHROMIUM_BROWSER_BUNDLE_IDS.contains(&trimmed) || WEBKIT_BROWSER_BUNDLE_IDS.contains(&trimmed)
+}
+
 /// Snapshot of a running macOS application from `NSWorkspace`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunningApp {

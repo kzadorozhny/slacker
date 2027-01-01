@@ -7,10 +7,12 @@ use objc2_foundation::{NSArray, NSString, NSUserDefaults};
 
 use crate::backend::BackendKind;
 
-pub(crate) use slacker_ui::AppEnabled;
+pub(crate) use slacker_ui::{AppEnabled, normalize_browser_host};
 
 /// `NSUserDefaults` key storing the opted-in application bundle identifiers.
 pub(crate) const ENABLED_APPS_KEY: &str = "enabledBundleIds";
+/// `NSUserDefaults` key storing globally excluded exact browser hostnames.
+pub(crate) const EXCLUDED_BROWSER_HOSTS_KEY: &str = "excludedBrowserHosts";
 /// `NSUserDefaults` key storing the configured fix-panel trigger/dismissal mode.
 pub(crate) const FIX_PANEL_TRIGGER_MODE_KEY: &str = "fixPanelTriggerMode";
 /// `NSUserDefaults` key storing the 3-state AI backend selection (ADR 0012).
@@ -62,6 +64,7 @@ impl FixPanelTriggerMode {
 pub(crate) struct AppPrefs {
     defaults: Retained<NSUserDefaults>,
     enabled: BTreeSet<String>,
+    excluded_browser_hosts: BTreeSet<String>,
     fix_panel_trigger_mode: FixPanelTriggerMode,
     ai_backend: Option<BackendKind>,
 }
@@ -70,6 +73,7 @@ impl fmt::Debug for AppPrefs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppPrefs")
             .field("enabled", &self.enabled)
+            .field("excluded_browser_hosts", &self.excluded_browser_hosts)
             .field("fix_panel_trigger_mode", &self.fix_panel_trigger_mode)
             .field("ai_backend", &self.ai_backend)
             .finish_non_exhaustive()
@@ -85,11 +89,14 @@ impl AppPrefs {
     /// Opens preferences backed by the provided `NSUserDefaults` instance.
     pub(crate) fn for_defaults(defaults: Retained<NSUserDefaults>) -> Self {
         let enabled = load_from_defaults(&defaults, ENABLED_APPS_KEY);
+        let excluded_browser_hosts =
+            load_hosts_from_defaults(&defaults, EXCLUDED_BROWSER_HOSTS_KEY);
         let fix_panel_trigger_mode = load_trigger_mode(&defaults, FIX_PANEL_TRIGGER_MODE_KEY);
         let ai_backend = load_ai_backend(&defaults, AI_BACKEND_KEY);
         Self {
             defaults,
             enabled,
+            excluded_browser_hosts,
             fix_panel_trigger_mode,
             ai_backend,
         }
@@ -151,6 +158,53 @@ impl AppPrefs {
         Some(next)
     }
 
+    /// Returns whether `host` is globally excluded across opted-in browsers.
+    pub(crate) fn is_host_excluded(&self, host: &str) -> bool {
+        normalize_browser_host(host).is_some_and(|norm| self.excluded_browser_hosts.contains(&norm))
+    }
+
+    /// Returns the sorted set of globally excluded normalized browser hostnames.
+    pub(crate) const fn excluded_browser_hosts(&self) -> &BTreeSet<String> {
+        &self.excluded_browser_hosts
+    }
+
+    /// Updates whether `host` is enabled (`Enabled`) or globally excluded (`Disabled`),
+    /// persisting changes immediately.
+    ///
+    /// Returns `true` if the persisted set changed.
+    pub(crate) fn set_host_enabled(&mut self, host: &str, state: AppEnabled) -> bool {
+        let Some(norm) = normalize_browser_host(host) else {
+            return false;
+        };
+        let changed = match state {
+            AppEnabled::Enabled => self.excluded_browser_hosts.remove(&norm),
+            AppEnabled::Disabled => self.excluded_browser_hosts.insert(norm),
+        };
+        if changed {
+            save_to_defaults(
+                &self.defaults,
+                EXCLUDED_BROWSER_HOSTS_KEY,
+                &self.excluded_browser_hosts,
+            );
+        }
+        changed
+    }
+
+    /// Toggles whether `host` is checked across opted-in browsers and persists the change.
+    ///
+    /// Returns `AppEnabled::Enabled` when the host is now active (removed from exclusions),
+    /// `AppEnabled::Disabled` when now excluded, or `None` if `host` is invalid.
+    pub(crate) fn toggle_host_excluded(&mut self, host: &str) -> Option<AppEnabled> {
+        let norm = normalize_browser_host(host)?;
+        let next = if self.excluded_browser_hosts.contains(&norm) {
+            AppEnabled::Enabled
+        } else {
+            AppEnabled::Disabled
+        };
+        let _changed = self.set_host_enabled(&norm, next);
+        Some(next)
+    }
+
     /// Returns the configured fix-panel trigger/dismissal mode.
     pub(crate) const fn fix_panel_trigger_mode(&self) -> FixPanelTriggerMode {
         self.fix_panel_trigger_mode
@@ -198,12 +252,10 @@ impl AppPrefs {
     }
 
     /// Re-reads persisted preferences from `NSUserDefaults`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into Settings sync in slacker-3gj")
-    )]
     pub(crate) fn reload(&mut self) {
         self.enabled = load_from_defaults(&self.defaults, ENABLED_APPS_KEY);
+        self.excluded_browser_hosts =
+            load_hosts_from_defaults(&self.defaults, EXCLUDED_BROWSER_HOSTS_KEY);
         self.fix_panel_trigger_mode = load_trigger_mode(&self.defaults, FIX_PANEL_TRIGGER_MODE_KEY);
         self.ai_backend = load_ai_backend(&self.defaults, AI_BACKEND_KEY);
     }
@@ -269,6 +321,21 @@ fn load_from_defaults(defaults: &NSUserDefaults, key: &str) -> BTreeSet<String> 
         return BTreeSet::new();
     };
     normalize_loaded_ids(array.iter().map(|entry| entry.to_string()))
+}
+
+fn load_hosts_from_defaults(defaults: &NSUserDefaults, key: &str) -> BTreeSet<String> {
+    let ns_key = NSString::from_str(key);
+    let Some(array) = defaults.stringArrayForKey(&ns_key) else {
+        return BTreeSet::new();
+    };
+    normalize_loaded_hosts(array.iter().map(|entry| entry.to_string()))
+}
+
+fn normalize_loaded_hosts(hosts: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    hosts
+        .into_iter()
+        .filter_map(|host| normalize_browser_host(&host))
+        .collect()
 }
 
 fn normalize_loaded_ids(ids: impl IntoIterator<Item = String>) -> BTreeSet<String> {
@@ -448,5 +515,47 @@ mod tests {
         assert!(reloaded.set_ai_backend(None));
         prefs.reload();
         assert_eq!(prefs.ai_backend(), None);
+    }
+
+    #[test]
+    fn normalizes_deduplicates_and_persists_excluded_browser_hosts() {
+        let loaded = super::normalize_loaded_hosts([
+            String::from("WWW.Docs.Example.COM."),
+            String::from("docs.example.com"),
+            String::from("   "),
+            String::from("github.com/invalid"),
+            String::from("GitHub.com"),
+        ]);
+        let expected: Vec<&str> = loaded.iter().map(String::as_str).collect();
+        assert_eq!(expected, vec!["docs.example.com", "github.com"]);
+
+        let suite = TestSuite::new();
+        let mut prefs = suite.open();
+        assert!(prefs.excluded_browser_hosts().is_empty());
+        assert!(!prefs.is_host_excluded("github.com"));
+
+        assert_eq!(
+            prefs.toggle_host_excluded("WWW.GitHub.com"),
+            Some(AppEnabled::Disabled)
+        );
+        assert!(prefs.is_host_excluded("github.com"));
+        assert!(prefs.is_host_excluded("www.github.com"));
+        assert!(!prefs.is_host_excluded("api.github.com"));
+        assert!(!prefs.set_host_enabled("github.com", AppEnabled::Disabled));
+        assert_eq!(prefs.toggle_host_excluded("   "), None);
+        assert!(!prefs.set_host_enabled("bad/host", AppEnabled::Disabled));
+
+        let mut reloaded = suite.open();
+        assert!(reloaded.is_host_excluded("github.com"));
+        assert_eq!(reloaded.excluded_browser_hosts().len(), 1);
+        assert_eq!(
+            reloaded.toggle_host_excluded("github.com"),
+            Some(AppEnabled::Enabled)
+        );
+        assert!(!reloaded.is_host_excluded("github.com"));
+
+        prefs.reload();
+        assert!(!prefs.is_host_excluded("github.com"));
+        assert!(prefs.excluded_browser_hosts().is_empty());
     }
 }

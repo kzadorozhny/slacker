@@ -13,18 +13,22 @@ use objc2_application_services::AXUIElement;
 use objc2_core_foundation::CFRetained;
 use objc2_foundation::{NSNotification, NSObjectProtocol};
 
+use slacker_ui::ActiveBrowserPage;
+
 use crate::{
     active_editor::engine::{ActiveEditorEngine, DraftKind, DraftSnapshot},
     ax::{
         ActivationState, AppActivation, AppInstance, AxEventSubscription, AxFieldEvent, Rect,
         SurfaceOrigin, app_element, discover_focused_field, enclosing_clip_elements, frontmost_app,
         has_text_area, has_web_area_ancestor, inspect_placeholder_signals,
-        is_placeholder_only_draft, is_trusted, is_web_or_electron_app, paragraphs_to_text,
-        read_ax_value, read_plain_paragraphs, split_paragraphs, visible_frame_cg, voice_over_state,
+        is_placeholder_only_draft, is_supported_browser_bundle, is_trusted, is_web_or_electron_app,
+        paragraphs_to_text, read_active_browser_page, read_ax_value, read_plain_paragraphs,
+        split_paragraphs, visible_frame_cg, voice_over_state,
     },
 };
 
 type OptInPredicate = Box<dyn Fn(&str) -> bool>;
+type HostExcludedPredicate = Box<dyn Fn(&str) -> bool>;
 type TextChangedCallback = Box<dyn Fn(u64, &str)>;
 type GeometryChangedCallback = Box<dyn Fn(u64)>;
 type FocusClearedCallback = Box<dyn Fn()>;
@@ -34,6 +38,7 @@ pub(crate) struct ActiveEditorObserver {
     activation: AppActivation,
     engine: ActiveEditorEngine,
     is_opted_in: OptInPredicate,
+    is_host_excluded: HostExcludedPredicate,
     last_field: Option<(AppInstance, CFRetained<AXUIElement>, u64)>,
     last_observed_text: Option<String>,
     last_field_frame: Option<Rect>,
@@ -58,15 +63,17 @@ impl std::fmt::Debug for ActiveEditorObserver {
 }
 
 impl ActiveEditorObserver {
-    /// Creates an observer wired to `engine` and an opt-in predicate checking bundle IDs.
+    /// Creates an observer wired to `engine` and opt-in / browser-host exclusion predicates.
     pub(crate) fn new(
         engine: ActiveEditorEngine,
         is_opted_in: impl Fn(&str) -> bool + 'static,
+        is_host_excluded: impl Fn(&str) -> bool + 'static,
     ) -> Self {
         Self {
             activation: AppActivation::new(),
             engine,
             is_opted_in: Box::new(is_opted_in),
+            is_host_excluded: Box::new(is_host_excluded),
             last_field: None,
             last_observed_text: None,
             last_field_frame: None,
@@ -163,6 +170,13 @@ impl ActiveEditorObserver {
             self.clear_focus();
             return;
         }
+        if is_supported_browser_bundle(&app.bundle_id)
+            && let ActiveBrowserPage::Host(host) = read_active_browser_page(app.pid, &app.bundle_id)
+            && (self.is_host_excluded)(&host)
+        {
+            self.clear_focus();
+            return;
+        }
 
         let instance = AppInstance::from(&app);
         let state = self.activation.prepare_app(&app);
@@ -242,6 +256,17 @@ impl ActiveEditorObserver {
             .last_field
             .as_ref()
             .is_some_and(|(app, _, _)| app.bundle_id == bundle_id)
+        {
+            self.clear_focus();
+        }
+    }
+
+    /// Clears active focus when a browser host is excluded so overlays disappear immediately.
+    pub(crate) fn clear_browser_focus(&mut self) {
+        if self
+            .last_field
+            .as_ref()
+            .is_some_and(|(app, _, _)| is_supported_browser_bundle(&app.bundle_id))
         {
             self.clear_focus();
         }

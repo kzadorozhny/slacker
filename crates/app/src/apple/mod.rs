@@ -74,13 +74,6 @@ impl fmt::Display for AppleIntelligenceError {
 impl std::error::Error for AppleIntelligenceError {}
 
 /// Returns `true` when Apple Intelligence is available for content transforms.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into Settings Apple Intelligence status in slacker-fgz"
-    )
-)]
 pub(crate) fn is_available() -> bool {
     SystemLanguageModel::with_use_case(
         UseCase::General,

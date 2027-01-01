@@ -84,7 +84,6 @@ thread_local! {
 /// Pure routing decision emitted for one [`ObserverEvent`] from [`ActiveEditorEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CoordinatorAction {
-    SetMenuState(AppState),
     ClearOverlays {
         menu_state: AppState,
     },
@@ -102,28 +101,32 @@ pub(crate) enum CoordinatorAction {
     IgnoreStale,
 }
 
-/// Routes an [`ObserverEvent`] against the live focused field ID and text.
+fn menu_state_for_error(ai_backend: Option<BackendKind>, error: &FixError) -> AppState {
+    match (ai_backend, error) {
+        (Some(BackendKind::Claude), FixError::NotConfigured(_)) => AppState::ClaudeNotConfigured,
+        (Some(BackendKind::AppleIntelligence), FixError::Unavailable(_)) => {
+            AppState::AppleIntelligenceUnavailable
+        }
+        _ => AppState::Ready,
+    }
+}
+
+/// Routes an [`ObserverEvent`] against the live focused field ID, text, and active AI backend.
 pub(crate) fn route_observer_event(
     event: ObserverEvent,
     live_field_id: Option<u64>,
     live_text: Option<&str>,
+    ai_backend: Option<BackendKind>,
 ) -> CoordinatorAction {
     match event {
-        ObserverEvent::Preparing(_) => CoordinatorAction::SetMenuState(AppState::Preparing),
+        ObserverEvent::Preparing(_) => CoordinatorAction::IgnoreStale,
         ObserverEvent::Cleared => CoordinatorAction::ClearOverlays {
             menu_state: AppState::Ready,
         },
-        ObserverEvent::CheckFailed { error, .. } => {
-            let menu_state = if matches!(error, FixError::NotConfigured(_)) {
-                AppState::ClaudeNotConfigured
-            } else {
-                AppState::Ready
-            };
-            CoordinatorAction::SetFailure {
-                label: error.label().to_owned(),
-                menu_state,
-            }
-        }
+        ObserverEvent::CheckFailed { error, .. } => CoordinatorAction::SetFailure {
+            label: error.label().to_owned(),
+            menu_state: menu_state_for_error(ai_backend, &error),
+        },
         ObserverEvent::Suggestions(snapshot) => {
             let is_fresh = live_field_id == Some(snapshot.field_id)
                 && live_text.is_some_and(|text| equal_utf16(text, &snapshot.checked_text));
@@ -397,9 +400,12 @@ impl ActiveEditorCoordinator {
             })?;
 
         let menu_for_opt_in = Rc::clone(&status_menu);
-        let observer = ActiveEditorObserver::new(engine, move |bundle_id| {
-            menu_for_opt_in.is_app_enabled(bundle_id)
-        });
+        let menu_for_host = Rc::clone(&status_menu);
+        let observer = ActiveEditorObserver::new(
+            engine,
+            move |bundle_id| menu_for_opt_in.is_app_enabled(bundle_id),
+            move |host| menu_for_host.is_host_excluded(host),
+        );
         let overlay = UnderlineOverlay::new(mtm);
         overlay.set_trigger_mode(trigger_mode);
 
@@ -663,6 +669,15 @@ impl ActiveEditorCoordinator {
     pub(crate) fn on_app_toggle(self: &Rc<Self>, bundle_id: &str, state: AppEnabled) {
         if state == AppEnabled::Disabled {
             self.observer.borrow_mut().on_app_disabled(bundle_id);
+            self.attached_field_id.set(None);
+        }
+        self.poll_and_attach();
+    }
+
+    /// Handles a browser-host exclusion toggle from the menu bar.
+    pub(crate) fn on_host_toggle(self: &Rc<Self>, _host: &str, state: AppEnabled) {
+        if state == AppEnabled::Disabled {
+            self.observer.borrow_mut().clear_browser_focus();
             self.attached_field_id.set(None);
         }
         self.poll_and_attach();
@@ -1087,11 +1102,7 @@ impl ActiveEditorCoordinator {
         let correction = match completion.outcome {
             Ok(corr) => corr,
             Err(error) => {
-                let menu_state = if matches!(error, FixError::NotConfigured(_)) {
-                    AppState::ClaudeNotConfigured
-                } else {
-                    AppState::Ready
-                };
+                let menu_state = menu_state_for_error(self.ai_backend.get(), &error);
                 self.status_menu
                     .set_last_failure(Some(error.label().to_owned()));
                 self.status_menu.set_state(menu_state);
@@ -1230,8 +1241,12 @@ impl ActiveEditorCoordinator {
                     crate::active_editor::writeback::LiveDraftState::Unreadable => None,
                 });
 
-        match route_observer_event(event, live_field_id, live_text.as_deref()) {
-            CoordinatorAction::SetMenuState(state) => self.status_menu.set_state(state),
+        match route_observer_event(
+            event,
+            live_field_id,
+            live_text.as_deref(),
+            self.ai_backend.get(),
+        ) {
             CoordinatorAction::ClearOverlays { menu_state } => {
                 self.exit_hotkey_mode();
                 self.overlay.borrow_mut().clear();
@@ -1299,7 +1314,6 @@ impl ActiveEditorCoordinator {
                 let _ = self.trigger_state.borrow_mut().on_show_fallback();
                 self.fix_panel
                     .show_with_appearance(anchor, content, appearance);
-                self.status_menu.flash(FlashStyle::Fallback);
             }
             CoordinatorAction::IgnoreStale => {}
         }
@@ -1645,7 +1659,6 @@ impl ActiveEditorCoordinator {
         let _ = self.trigger_state.borrow_mut().on_show_fallback();
         self.fix_panel
             .show_with_appearance(anchor, content, appearance);
-        self.status_menu.flash(FlashStyle::Fallback);
     }
 
     fn fallback_anchor(&self) -> PanelRect {
@@ -1794,13 +1807,23 @@ mod tests {
         };
 
         assert_eq!(
-            route_observer_event(ObserverEvent::Preparing(app.clone()), None, None),
-            CoordinatorAction::SetMenuState(AppState::Preparing),
-            "Preparing maps to menu Preparing state"
+            route_observer_event(
+                ObserverEvent::Preparing(app.clone()),
+                None,
+                None,
+                Some(BackendKind::Claude),
+            ),
+            CoordinatorAction::IgnoreStale,
+            "Preparing no longer overrides the menu bar state"
         );
 
         assert_eq!(
-            route_observer_event(ObserverEvent::Cleared, Some(1), Some("hi")),
+            route_observer_event(
+                ObserverEvent::Cleared,
+                Some(1),
+                Some("hi"),
+                Some(BackendKind::Claude),
+            ),
             CoordinatorAction::ClearOverlays {
                 menu_state: AppState::Ready,
             },
@@ -1815,12 +1838,47 @@ mod tests {
                 },
                 Some(1),
                 Some("hi"),
+                Some(BackendKind::Claude),
             ),
             CoordinatorAction::SetFailure {
                 label: String::from("Claude not configured"),
                 menu_state: AppState::ClaudeNotConfigured,
             },
-            "NotConfigured sets ClaudeNotConfigured state"
+            "NotConfigured sets ClaudeNotConfigured when Claude is selected"
+        );
+
+        assert_eq!(
+            route_observer_event(
+                ObserverEvent::CheckFailed {
+                    app: app.clone(),
+                    error: FixError::NotConfigured(String::from("missing key")),
+                },
+                Some(1),
+                Some("hi"),
+                None,
+            ),
+            CoordinatorAction::SetFailure {
+                label: String::from("Claude not configured"),
+                menu_state: AppState::Ready,
+            },
+            "AI None never switches to backend notice state (ADR 0016)"
+        );
+
+        assert_eq!(
+            route_observer_event(
+                ObserverEvent::CheckFailed {
+                    app: app.clone(),
+                    error: FixError::Unavailable(String::from("unsupported")),
+                },
+                Some(1),
+                Some("hi"),
+                Some(BackendKind::AppleIntelligence),
+            ),
+            CoordinatorAction::SetFailure {
+                label: String::from("Apple Intelligence unavailable"),
+                menu_state: AppState::AppleIntelligenceUnavailable,
+            },
+            "Unavailable sets AppleIntelligenceUnavailable when selected"
         );
 
         assert_eq!(
@@ -1831,6 +1889,7 @@ mod tests {
                 },
                 Some(1),
                 Some("hi"),
+                Some(BackendKind::Claude),
             ),
             CoordinatorAction::SetFailure {
                 label: String::from("Timed out"),
@@ -1848,6 +1907,7 @@ mod tests {
                 ObserverEvent::Suggestions(snap.clone()),
                 Some(8),
                 Some("teh cat"),
+                None,
             ),
             CoordinatorAction::IgnoreStale,
             "different field_id must be ignored"
@@ -1857,6 +1917,7 @@ mod tests {
                 ObserverEvent::Suggestions(snap.clone()),
                 Some(7),
                 Some("teh dog"),
+                None,
             ),
             CoordinatorAction::IgnoreStale,
             "changed live text must be ignored"
@@ -1866,6 +1927,7 @@ mod tests {
                 ObserverEvent::Suggestions(snap.clone()),
                 Some(7),
                 Some("teh cat"),
+                None,
             ),
             CoordinatorAction::ApplyUnderlines { snapshot: snap },
             "fresh snapshot applies underlines"
@@ -1874,7 +1936,12 @@ mod tests {
         let rewrite = "one two three four five six SEVEN EIGHT NINE TEN";
         let orig = "one two three four five six seven eight nine ten";
         let large_snap = snapshot(7, orig, Some(rewrite));
-        match route_observer_event(ObserverEvent::Suggestions(large_snap), Some(7), Some(orig)) {
+        match route_observer_event(
+            ObserverEvent::Suggestions(large_snap),
+            Some(7),
+            Some(orig),
+            None,
+        ) {
             CoordinatorAction::ShowLargeRewrite { content, .. } => {
                 assert_eq!(
                     content.reason,
@@ -1898,7 +1965,7 @@ mod tests {
         let rewritten = format!("{unchanged}\n{unchanged}\n{unchanged}\n{rewritten_para}");
 
         let snap = snapshot(7, &orig, Some(&rewritten));
-        match route_observer_event(ObserverEvent::Suggestions(snap), Some(7), Some(&orig)) {
+        match route_observer_event(ObserverEvent::Suggestions(snap), Some(7), Some(&orig), None) {
             CoordinatorAction::ShowLargeRewrite { content, .. } => {
                 assert_eq!(
                     content.reason,
@@ -1919,6 +1986,7 @@ mod tests {
             ObserverEvent::Suggestions(mismatch_snap),
             Some(7),
             Some(&orig_mismatch),
+            None,
         ) {
             CoordinatorAction::ShowLargeRewrite { content, .. } => {
                 assert_eq!(

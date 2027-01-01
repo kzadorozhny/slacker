@@ -758,11 +758,18 @@ fn storybook_menu_bar_fixtures_render_in_light_and_dark_with_contrast_and_a11y()
         HostChannel::new(),
     );
 
-    // Status icon strip renders every AppState and FlashStyle from slacker_ui::menu.
+    // Status icon strip renders all four custom caret+badge template icons.
     app.press("id:storybook-fixture-menu-bar-status-strip")
         .expect("select menu bar status strip fixture");
-    app.wait_for("App States (template icon)")
+    app.wait_for("App States (3 template icons)")
         .expect("expected status strip heading");
+    for state in AppState::ALL {
+        assert!(
+            app.shows(state.icon_appearance().symbol_name),
+            "expected AppState icon identifier {:?} in status strip",
+            state.icon_appearance().symbol_name
+        );
+    }
     for flash in FlashStyle::ALL {
         assert!(
             app.shows(flash.label()),
@@ -771,7 +778,7 @@ fn storybook_menu_bar_fixtures_render_in_light_and_dark_with_contrast_and_a11y()
         );
         assert!(
             app.shows(flash.appearance().symbol_name),
-            "expected FlashStyle symbol {:?} in status strip",
+            "expected FlashStyle icon identifier {:?} in status strip",
             flash.appearance().symbol_name
         );
     }
@@ -785,15 +792,23 @@ fn storybook_menu_bar_fixtures_render_in_light_and_dark_with_contrast_and_a11y()
         "Menu Bar Light strip label",
     );
 
-    // Ready dropdown uses shared MenuSnapshot labels in Light and Dark.
+    // Ready dropdown uses flat 4-group layout without Open Editor or Apps submenu.
     app.press("id:storybook-fixture-menu-bar-dropdown-ready")
         .expect("select ready dropdown fixture");
-    app.wait_for("Enable for Slack")
-        .expect("expected frontmost toggle label");
+    app.wait_for("Manage Apps…")
+        .expect("expected Manage Apps row");
     assert!(app.shows(AppState::Ready.label()));
-    assert!(app.shows("Open Editor"));
+    assert!(app.shows("Checking"));
+    assert!(app.shows("Slack"));
+    assert!(!app.shows("Open Editor"));
+    assert!(!app.shows("Enable for Slack"));
     assert!(app.shows("Settings…"));
     assert!(app.shows("Quit Slacker"));
+    assert!(has_layout_test_id(app.screen(), "menu-bar-checking-header"));
+    assert!(has_layout_test_id(app.screen(), "menu-bar-manage-apps"));
+    assert!(has_layout_test_id(app.screen(), "menu-bar-settings"));
+    assert!(has_layout_test_id(app.screen(), "menu-bar-quit"));
+    assert!(!has_layout_test_id(app.screen(), "menu-bar-apps-submenu"));
     assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
 
     let a11y = accessibility_tree(app.screen(), None).expect("accessibility root should exist");
@@ -843,7 +858,7 @@ fn storybook_menu_bar_fixtures_render_in_light_and_dark_with_contrast_and_a11y()
 }
 
 #[test]
-fn storybook_menu_bar_failure_and_submenu_states_render_cleanly() {
+fn storybook_menu_bar_failure_and_browser_host_states_render_cleanly() {
     let size = storybook_viewport();
     let mut app = start_core_text(
         Root::of::<StorybookView>(),
@@ -852,31 +867,106 @@ fn storybook_menu_bar_failure_and_submenu_states_render_cleanly() {
         HostChannel::new(),
     );
 
-    // Accessibility Needed dropdown surfaces trust override and last failure line.
+    // Browser enabled with readable website host.
+    app.press("id:storybook-fixture-menu-bar-dropdown-browser-enabled")
+        .expect("select browser enabled fixture");
+    app.wait_for("github.com")
+        .expect("expected active browser host row");
+    assert!(app.shows("Google Chrome"));
+    assert!(has_layout_test_id(app.screen(), "menu-bar-host-toggle"));
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // Browser enabled with excluded host.
+    app.press("id:storybook-fixture-menu-bar-dropdown-browser-host-excluded")
+        .expect("select browser host excluded fixture");
+    app.wait_for("docs.example.com")
+        .expect("expected excluded browser host row");
+    assert!(app.shows("Safari"));
+    assert!(has_layout_test_id(app.screen(), "menu-bar-host-toggle"));
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // Browser enabled on non-host page.
+    app.press("id:storybook-fixture-menu-bar-dropdown-browser-non-host")
+        .expect("select browser non-host fixture");
+    app.wait_for(slacker_ui::NON_HOST_PAGE_LABEL)
+        .expect("expected disabled non-host row");
+    assert!(has_layout_test_id(app.screen(), "menu-bar-host-toggle"));
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // Browser disabled hides host row.
+    app.press("id:storybook-fixture-menu-bar-dropdown-browser-disabled")
+        .expect("select browser disabled fixture");
+    app.wait_for("Google Chrome")
+        .expect("expected browser toggle");
+    assert!(!has_layout_test_id(app.screen(), "menu-bar-host-toggle"));
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // No external frontmost app shows disabled placeholder.
+    app.press("id:storybook-fixture-menu-bar-dropdown-no-active-app")
+        .expect("select no active app fixture");
+    app.wait_for(slacker_ui::NO_ACTIVE_APP_LABEL)
+        .expect("expected No active app placeholder");
+    assert!(!has_layout_test_id(app.screen(), "menu-bar-host-toggle"));
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // Highlights unavailable state.
+    app.press("id:storybook-fixture-menu-bar-dropdown-highlights-unavailable")
+        .expect("select highlights unavailable fixture");
+    app.wait_for(AppState::HighlightsUnavailable.label())
+        .expect("expected Highlights unavailable label");
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // Accessibility needed state with last failure line.
     app.press("id:storybook-fixture-menu-bar-dropdown-accessibility")
         .expect("select accessibility dropdown fixture");
     app.wait_for(AppState::AccessibilityNeeded.label())
         .expect("expected Accessibility needed label");
     assert!(app.shows("Last failure: permission revoked"));
-    assert!(app.shows("Enable for current app"));
+    assert!(app.shows(slacker_ui::NO_ACTIVE_APP_LABEL));
     assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
 
-    // Expanded Apps submenu (mixed running + non-running).
-    app.press("id:storybook-fixture-menu-bar-dropdown-apps-submenu")
-        .expect("select mixed Apps submenu fixture");
-    app.wait_for("com.apple.mail")
-        .expect("expected non-running enabled app in submenu");
-    assert!(app.shows("Notes"));
-    assert!(app.shows("TextEdit"));
-    assert!(app.shows("Not running"));
+    // Claude unconfigured state.
+    app.press("id:storybook-fixture-menu-bar-dropdown-claude-unconfigured")
+        .expect("select claude unconfigured fixture");
+    app.wait_for(AppState::ClaudeNotConfigured.label())
+        .expect("expected Claude not configured label");
+    assert!(app.shows("Last failure: missing API key"));
     assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
 
-    // Expanded Apps submenu (empty state).
-    app.press("id:storybook-fixture-menu-bar-dropdown-apps-empty")
-        .expect("select empty Apps submenu fixture");
-    app.wait_for("No apps")
-        .expect("expected empty Apps submenu placeholder");
-    assert!(app.shows(AppState::Waiting.label()));
+    // Apple Intelligence unavailable state.
+    app.press("id:storybook-fixture-menu-bar-dropdown-apple-intelligence-unavailable")
+        .expect("select apple intelligence unavailable fixture");
+    app.wait_for(AppState::AppleIntelligenceUnavailable.label())
+        .expect("expected Apple Intelligence unavailable label");
+    assert!(app.shows("Last failure: model unavailable"));
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    // Check font scaling across min (12pt) and max (24pt).
+    app.press("id:storybook-fixture-menu-bar-dropdown-ready")
+        .expect("return to ready dropdown fixture");
+    app.wait_for("Ready").expect("expected Ready state");
+    app.press("id:storybook-font-decrease")
+        .expect("step down font size");
+    app.press("id:storybook-font-decrease")
+        .expect("step down font size to 12pt");
+    let min_scale = slacker_ui::UiTypeScale::new(slacker_ui::MIN_UI_FONT_SIZE);
+    assert_font_pt(
+        span_font_size(app.screen(), "id:menu-bar-state-line >> text:Ready"),
+        min_scale.secondary(),
+        "menu bar state line at 12pt base",
+    );
+    assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+
+    for _ in 0..6 {
+        app.press("id:storybook-font-increase")
+            .expect("step up font size");
+    }
+    let max_scale = slacker_ui::UiTypeScale::new(slacker_ui::MAX_UI_FONT_SIZE);
+    assert_font_pt(
+        span_font_size(app.screen(), "id:menu-bar-state-line >> text:Ready"),
+        max_scale.secondary(),
+        "menu bar state line at 24pt base",
+    );
     assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
 }
 

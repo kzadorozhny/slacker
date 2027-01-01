@@ -38,7 +38,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SETTLE_DELAY: Duration = Duration::from_millis(350);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-const EXPECTED_MENU_ITEMS: &[&str] = &["Apps", "Open Editor", "Settings…", "Quit Slacker"];
+const EXPECTED_MENU_ITEMS: &[&str] = &["Manage Apps…", "Settings…", "Quit Slacker"];
 
 const SWIFT_PREFLIGHT: &str = r#"
 import ApplicationServices
@@ -1873,7 +1873,7 @@ mod tests {
         );
 
         let (count, items) = parse_menu_bar_probe(
-            r#"{"status_item_count":1,"menu_items":["Ready","Apps","Open Editor","Settings…","Quit Slacker"]}"#,
+            r#"{"status_item_count":1,"menu_items":["Ready","Checking","Slack","Manage Apps…","Settings…","Quit Slacker"]}"#,
         )
         .expect("menu probe JSON should parse");
         assert!(

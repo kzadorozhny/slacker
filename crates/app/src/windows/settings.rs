@@ -168,10 +168,6 @@ impl SettingsWindow {
     }
 
     /// Opens and focuses the Settings window with `section` selected.
-    #[expect(
-        dead_code,
-        reason = "wired into Settings panes and menu actions in slacker-mbu / slacker-3gj"
-    )]
     pub(crate) fn show_section(&self, section: SettingsSection) {
         *self.state.selected_section.borrow_mut() = section;
         let was_initialized = self.state.live.borrow().is_some();

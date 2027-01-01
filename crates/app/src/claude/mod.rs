@@ -16,7 +16,8 @@ use self::client::{HttpClient, PendingPost};
 pub(crate) use self::error::ClaudeError;
 use self::helper::{HELPER_TIMEOUT, run_helper, run_helper_with_home};
 pub(crate) use self::prompt::MAX_INPUT_CHARS;
-use self::settings::{CredentialSource, SettingsStore};
+use self::settings::CredentialSource;
+pub(crate) use self::settings::SettingsStore;
 use self::token::Token;
 use crate::backend::Correction;
 

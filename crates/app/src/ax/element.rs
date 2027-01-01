@@ -7,7 +7,7 @@ use objc2_application_services::{
     AXValueType, kAXTrustedCheckOptionPrompt,
 };
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRange, CFRetained, CFString, CFType,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -108,6 +108,17 @@ pub(crate) fn text_attr(element: &AXUIElement, name: &str) -> Option<String> {
         .downcast::<CFString>()
         .ok()
         .map(|s| s.to_string())
+}
+
+/// Reads a URL attribute if present, accepting either `CFURL` or `CFString`.
+pub(crate) fn url_attr(element: &AXUIElement, name: &str) -> Option<String> {
+    let value = copy_attr(element, name).ok()?;
+    if let Some(url) = value.downcast_ref::<CFURL>() {
+        return Some(url.string().to_string());
+    }
+    value
+        .downcast_ref::<CFString>()
+        .map(std::string::ToString::to_string)
 }
 
 /// Reads a boolean attribute if present and typed as `CFBoolean`.

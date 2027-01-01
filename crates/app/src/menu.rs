@@ -1,4 +1,5 @@
-//! macOS menu bar status item, opt-in menu, and Accessibility trust refresh.
+//! macOS menu bar status item, flat opt-in menu, AX-only browser-host exclusion,
+//! and live Accessibility / AI backend status refresh.
 
 use std::{cell::RefCell, collections::BTreeSet, fmt, rc::Rc};
 
@@ -9,34 +10,40 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSControlStateValue, NSControlStateValueOff,
-    NSControlStateValueOn, NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
+    NSApplication, NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn,
+    NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
 use slacker_ui::{
-    AppInfo, AppMenuEntry, AppRunning, DEFAULT_ICON, MenuSnapshot, SnapshotInput, TrustStatus,
+    ActiveBrowserPage, AppInfo, BrowserHostRow, MenuSnapshot, NO_ACTIVE_APP_LABEL,
+    STATUS_ITEM_RESTING_TOOLTIP, SettingsSection, SnapshotInput, StateLineAction, TrustStatus,
     build_snapshot, effective_state_with_highlights,
 };
 pub(crate) use slacker_ui::{AppState, HighlightsAvailability};
 
+use crate::apple;
+use crate::ax::{self, RunningApp};
+use crate::backend::BackendKind;
+use crate::claude::SettingsStore;
 use crate::pasteboard::{FlashStyle, StatusIconFlash};
 use crate::prefs::{AppEnabled, AppPrefs};
+use crate::status_icon;
 use crate::system;
 
-/// Callback invoked when the user toggles an application's opt-in state.
+/// Callback invoked when the user toggles an application or browser-host opt-in state.
 pub(crate) type ToggleCallback = Rc<dyn Fn(&str, AppEnabled)>;
 
 /// Callback invoked when Accessibility trust changes on menu open or refresh.
 pub(crate) type TrustChangeCallback = Rc<dyn Fn(TrustStatus)>;
 
-/// Callback invoked when the user chooses `Open Editor` from the menu.
-pub(crate) type OpenEditorCallback = Rc<dyn Fn()>;
-
 /// Callback invoked when the user chooses `Settings…` from the menu.
 pub(crate) type SettingsCallback = Rc<dyn Fn()>;
+
+/// Callback invoked when a menu item opens Settings directly to a specific pane.
+pub(crate) type SettingsSectionCallback = Rc<dyn Fn(SettingsSection)>;
 
 /// Callback invoked when the user clicks `"Accessibility permission needed"`.
 pub(crate) type OpenAccessibilitySettingsCallback = Rc<dyn Fn()>;
@@ -49,9 +56,10 @@ pub(crate) type OpenAccessibilitySettingsCallback = Rc<dyn Fn()>;
 )]
 pub(crate) struct MenuHooks {
     pub(crate) on_toggle: Option<ToggleCallback>,
+    pub(crate) on_toggle_host: Option<ToggleCallback>,
     pub(crate) on_trust_change: Option<TrustChangeCallback>,
-    pub(crate) on_open_editor: Option<OpenEditorCallback>,
     pub(crate) on_open_settings: Option<SettingsCallback>,
+    pub(crate) on_open_settings_section: Option<SettingsSectionCallback>,
     pub(crate) on_open_accessibility_settings: Option<OpenAccessibilitySettingsCallback>,
 }
 
@@ -59,9 +67,13 @@ impl fmt::Debug for MenuHooks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MenuHooks")
             .field("has_on_toggle", &self.on_toggle.is_some())
+            .field("has_on_toggle_host", &self.on_toggle_host.is_some())
             .field("has_on_trust_change", &self.on_trust_change.is_some())
-            .field("has_on_open_editor", &self.on_open_editor.is_some())
             .field("has_on_open_settings", &self.on_open_settings.is_some())
+            .field(
+                "has_on_open_settings_section",
+                &self.on_open_settings_section.is_some(),
+            )
             .field(
                 "has_on_open_accessibility_settings",
                 &self.on_open_accessibility_settings.is_some(),
@@ -87,6 +99,7 @@ struct MenuController {
     highlights: HighlightsAvailability,
     last_failure: Option<String>,
     prefs: AppPrefs,
+    claude_settings: Option<SettingsStore>,
     hooks: MenuHooks,
 }
 
@@ -98,6 +111,7 @@ impl fmt::Debug for MenuController {
             .field("highlights", &self.highlights)
             .field("last_failure", &self.last_failure)
             .field("prefs", &self.prefs)
+            .field("has_claude_settings", &self.claude_settings.is_some())
             .field("hooks", &self.hooks)
             .finish()
     }
@@ -111,6 +125,21 @@ impl MenuController {
         (next, changed)
     }
 
+    fn refresh_backend_state(&mut self) {
+        self.prefs.reload();
+        let claude_status = if self
+            .claude_settings
+            .as_mut()
+            .is_some_and(|store| store.load().is_ok())
+        {
+            ClaudeConfigStatus::Configured
+        } else {
+            ClaudeConfigStatus::NotConfigured
+        };
+        self.requested_state =
+            backend_requested_state(self.prefs.ai_backend(), claude_status, apple::is_available);
+    }
+
     fn effective_state(&self) -> AppState {
         effective_state_with_highlights(self.requested_state, self.trust, self.highlights)
     }
@@ -118,19 +147,48 @@ impl MenuController {
     fn snapshot(
         &self,
         frontmost: Option<&AppInfo>,
-        running: &[AppInfo],
+        browser_page: Option<&ActiveBrowserPage>,
         own: Option<&str>,
     ) -> MenuSnapshot {
-        let effective = self.effective_state();
         build_snapshot(&SnapshotInput {
-            requested_state: effective,
+            requested_state: self.requested_state,
             trust: self.trust,
+            highlights: self.highlights,
             last_failure: self.last_failure.as_deref(),
             frontmost,
-            running_apps: running,
+            browser_page,
             enabled_ids: self.prefs.enabled_ids(),
+            excluded_hosts: self.prefs.excluded_browser_hosts(),
             own_bundle_id: own,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeConfigStatus {
+    Configured,
+    NotConfigured,
+}
+
+/// Maps the persisted 3-state AI backend choice to the menu's requested state (ADR 0016).
+fn backend_requested_state(
+    backend: Option<BackendKind>,
+    claude_status: ClaudeConfigStatus,
+    apple_available: impl FnOnce() -> bool,
+) -> AppState {
+    match backend {
+        None => AppState::Ready,
+        Some(BackendKind::Claude) => match claude_status {
+            ClaudeConfigStatus::Configured => AppState::Ready,
+            ClaudeConfigStatus::NotConfigured => AppState::ClaudeNotConfigured,
+        },
+        Some(BackendKind::AppleIntelligence) => {
+            if apple_available() {
+                AppState::Ready
+            } else {
+                AppState::AppleIntelligenceUnavailable
+            }
+        }
     }
 }
 
@@ -159,6 +217,7 @@ define_class!(
             let (trust, callback) = {
                 let mut controller = ivars.controller.borrow_mut();
                 let (trust, changed) = controller.refresh_trust();
+                controller.refresh_backend_state();
                 let callback = changed
                     .then(|| controller.hooks.on_trust_change.as_ref().map(Rc::clone))
                     .flatten();
@@ -167,25 +226,33 @@ define_class!(
             if let Some(callback) = callback {
                 callback(trust);
             }
-            let frontmost = frontmost_app_info();
-            let running = running_app_infos();
             let own = system::current_bundle_id();
+            let frontmost_running = ax::frontmost_app();
+            let frontmost_info = frontmost_running.as_ref().map(app_info_from_running);
+            let browser_page = {
+                let controller = ivars.controller.borrow();
+                read_browser_page_for_frontmost(
+                    frontmost_running.as_ref(),
+                    own.as_deref(),
+                    &controller.prefs,
+                )
+            };
             let (effective, snapshot) = {
                 let controller = ivars.controller.borrow();
                 (
                     controller.effective_state(),
-                    controller.snapshot(frontmost.as_ref(), &running, own.as_deref()),
+                    controller.snapshot(frontmost_info.as_ref(), browser_page.as_ref(), own.as_deref()),
                 )
             };
             ivars.flash.set_default_icon(effective.icon_appearance());
-            populate_menu(ivars.mtm, menu, self, effective, &snapshot);
+            populate_menu(ivars.mtm, menu, self, &snapshot);
         }
     }
 
     impl MenuDelegate {
         #[unsafe(method(toggleApp:))]
         fn toggle_app(&self, sender: &NSMenuItem) {
-            let Some(bundle_id) = represented_bundle_id(sender) else {
+            let Some(bundle_id) = represented_string(sender) else {
                 return;
             };
             let ivars = self.ivars();
@@ -200,19 +267,31 @@ define_class!(
             }
         }
 
-        #[unsafe(method(openEditor:))]
-        fn open_editor(&self, _sender: &NSMenuItem) {
-            let callback = self
-                .ivars()
-                .controller
-                .borrow()
-                .hooks
-                .on_open_editor
-                .as_ref()
-                .map(Rc::clone);
-            if let Some(callback) = callback {
-                callback();
+        #[unsafe(method(toggleHost:))]
+        fn toggle_host(&self, sender: &NSMenuItem) {
+            let Some(host) = represented_string(sender) else {
+                return;
+            };
+            let ivars = self.ivars();
+            let result = {
+                let mut controller = ivars.controller.borrow_mut();
+                let new_state = controller.prefs.toggle_host_excluded(&host);
+                let callback = controller.hooks.on_toggle_host.as_ref().map(Rc::clone);
+                new_state.map(|state| (state, callback))
+            };
+            if let Some((new_state, Some(callback))) = result {
+                callback(&host, new_state);
             }
+        }
+
+        #[unsafe(method(openManageApps:))]
+        fn open_manage_apps(&self, _sender: &NSMenuItem) {
+            self.invoke_open_settings_section(SettingsSection::AppsAndPermissions);
+        }
+
+        #[unsafe(method(openModelBackendSettings:))]
+        fn open_model_backend_settings(&self, _sender: &NSMenuItem) {
+            self.invoke_open_settings_section(SettingsSection::ModelBackend);
         }
 
         #[unsafe(method(openSettings:))]
@@ -266,9 +345,28 @@ impl MenuDelegate {
         // SAFETY: `NSObject::init` is valid to call on a freshly allocated subclass instance.
         unsafe { objc2::msg_send![super(this), init] }
     }
+
+    fn invoke_open_settings_section(&self, section: SettingsSection) {
+        let (section_cb, fallback_cb) = {
+            let controller = self.ivars().controller.borrow();
+            (
+                controller
+                    .hooks
+                    .on_open_settings_section
+                    .as_ref()
+                    .map(Rc::clone),
+                controller.hooks.on_open_settings.as_ref().map(Rc::clone),
+            )
+        };
+        if let Some(callback) = section_cb {
+            callback(section);
+        } else if let Some(callback) = fallback_cb {
+            callback();
+        }
+    }
 }
 
-/// Owns Slacker's menu bar status item, its `NSMenu`, and its delegate.
+/// Owns Slacker's menu bar status item, its flat `NSMenu`, and its delegate.
 pub(crate) struct StatusMenu {
     // Declared before `status_item` so any active flash cancels before removal.
     flash: Rc<StatusIconFlash>,
@@ -300,18 +398,27 @@ impl StatusMenu {
     /// Installs the menu bar status item and attaches its dynamically rebuilt menu.
     pub(crate) fn new(mtm: MainThreadMarker, prefs: AppPrefs, hooks: MenuHooks) -> Self {
         let trust = check_accessibility_trust();
-        let controller = Rc::new(RefCell::new(MenuController {
+        let claude_settings = SettingsStore::default_path().map(SettingsStore::new);
+        let mut inner = MenuController {
             requested_state: AppState::Ready,
             trust,
             highlights: HighlightsAvailability::Available,
             last_failure: None,
             prefs,
+            claude_settings,
             hooks,
-        }));
+        };
+        inner.refresh_backend_state();
+        let initial_icon = inner.effective_state().icon_appearance();
+        let controller = Rc::new(RefCell::new(inner));
         let status_item =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-        configure_status_button(mtm, &status_item);
-        let flash = Rc::new(StatusIconFlash::new(mtm, status_item.clone()));
+        configure_status_button(mtm, &status_item, initial_icon);
+        let flash = Rc::new(StatusIconFlash::with_default_icon(
+            mtm,
+            status_item.clone(),
+            initial_icon,
+        ));
         let delegate = MenuDelegate::new(mtm, Rc::clone(&controller), Rc::clone(&flash));
 
         let menu = NSMenu::new(mtm);
@@ -376,7 +483,7 @@ impl StatusMenu {
     /// Re-checks Accessibility trust immediately and updates the menu.
     #[expect(
         dead_code,
-        reason = "kept for explicit trust refresh and Settings in slacker-fgz"
+        reason = "kept for explicit trust refresh and Settings sync"
     )]
     pub(crate) fn refresh_accessibility_trust(&self) -> TrustStatus {
         let (trust, callback) = {
@@ -401,48 +508,89 @@ impl StatusMenu {
         self.controller.borrow().prefs.is_enabled(bundle_id)
     }
 
+    /// Returns whether `host` is currently globally excluded across opted-in browsers.
+    pub(crate) fn is_host_excluded(&self, host: &str) -> bool {
+        self.controller.borrow().prefs.is_host_excluded(host)
+    }
+
     /// Returns a snapshot of all currently enabled bundle IDs.
-    #[expect(dead_code, reason = "kept for Settings sync in slacker-fgz")]
+    #[expect(dead_code, reason = "kept for Settings sync")]
     pub(crate) fn enabled_bundle_ids(&self) -> BTreeSet<String> {
         self.controller.borrow().prefs.enabled_ids().clone()
     }
 
-    /// Temporarily flashes the menu bar status icon to confirm Copy or signal fallback.
+    /// Temporarily flashes the menu bar status icon to confirm explicit Copy actions.
     pub(crate) fn flash(&self, style: FlashStyle) {
         self.flash.flash(style);
     }
 
     fn rebuild_now(&self) {
-        let frontmost = frontmost_app_info();
-        let running = running_app_infos();
         let own = system::current_bundle_id();
-        let (effective, snapshot) = {
+        let frontmost_running = ax::frontmost_app();
+        let frontmost_info = frontmost_running.as_ref().map(app_info_from_running);
+        let browser_page = {
             let controller = self.controller.borrow();
-            (
-                controller.effective_state(),
-                controller.snapshot(frontmost.as_ref(), &running, own.as_deref()),
+            read_browser_page_for_frontmost(
+                frontmost_running.as_ref(),
+                own.as_deref(),
+                &controller.prefs,
             )
         };
-        populate_menu(self.mtm, &self.menu, &self.delegate, effective, &snapshot);
+        let snapshot = self.controller.borrow().snapshot(
+            frontmost_info.as_ref(),
+            browser_page.as_ref(),
+            own.as_deref(),
+        );
+        populate_menu(self.mtm, &self.menu, &self.delegate, &snapshot);
     }
 }
 
-fn configure_status_button(mtm: MainThreadMarker, status_item: &NSStatusItem) {
+fn app_info_from_running(app: &RunningApp) -> AppInfo {
+    let name = app
+        .localized_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&app.bundle_id);
+    AppInfo {
+        bundle_id: app.bundle_id.clone(),
+        name: name.to_owned(),
+    }
+}
+
+fn read_browser_page_for_frontmost(
+    frontmost: Option<&RunningApp>,
+    own_bundle_id: Option<&str>,
+    prefs: &AppPrefs,
+) -> Option<ActiveBrowserPage> {
+    let app = frontmost?;
+    let bundle_id = app.bundle_id.trim();
+    if bundle_id.is_empty()
+        || own_bundle_id.is_some_and(|own| own.trim() == bundle_id)
+        || !prefs.is_enabled(bundle_id)
+        || !ax::is_supported_browser_bundle(bundle_id)
+    {
+        return None;
+    }
+    let page = ax::read_active_browser_page(app.pid, bundle_id);
+    (!matches!(page, ActiveBrowserPage::Unreadable)).then_some(page)
+}
+
+fn configure_status_button(
+    mtm: MainThreadMarker,
+    status_item: &NSStatusItem,
+    appearance: slacker_ui::IconAppearance,
+) {
     let Some(button) = status_item.button(mtm) else {
         return;
     };
-    let description = NSString::from_str(DEFAULT_ICON.accessibility_description);
-    button.setToolTip(Some(&description));
+    let tooltip = NSString::from_str(STATUS_ITEM_RESTING_TOOLTIP);
+    button.setToolTip(Some(&tooltip));
 
-    let symbol_name = NSString::from_str(DEFAULT_ICON.symbol_name);
-    if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &symbol_name,
-        Some(&description),
-    ) {
-        image.setTemplate(DEFAULT_ICON.is_template);
+    if let Some(image) = status_icon::status_bar_image(appearance) {
         button.setImage(Some(&image));
     } else {
-        button.setTitle(&NSString::from_str(DEFAULT_ICON.fallback_title));
+        button.setTitle(&NSString::from_str(appearance.fallback_title));
     }
 }
 
@@ -450,26 +598,41 @@ fn populate_menu(
     mtm: MainThreadMarker,
     menu: &NSMenu,
     delegate: &MenuDelegate,
-    effective: AppState,
     snapshot: &MenuSnapshot,
 ) {
     menu.removeAllItems();
     menu.setAutoenablesItems(false);
 
-    if state_item_opens_accessibility_settings(effective) {
-        let state_item = make_item(
-            mtm,
-            &snapshot.state_line,
-            Some(sel!(openAccessibilitySettings:)),
-            "",
-        );
-        set_item_target(&state_item, delegate);
-        state_item.setToolTip(Some(&NSString::from_str(
-            "Open macOS Privacy & Security → Accessibility settings",
-        )));
-        menu.addItem(&state_item);
-    } else {
-        menu.addItem(&disabled_item(mtm, &snapshot.state_line));
+    match snapshot.state_action {
+        Some(StateLineAction::OpenAccessibilitySettings) => {
+            let state_item = make_item(
+                mtm,
+                &snapshot.state_line,
+                Some(sel!(openAccessibilitySettings:)),
+                "",
+            );
+            set_item_target(&state_item, delegate);
+            state_item.setToolTip(Some(&NSString::from_str(
+                "Open macOS Privacy & Security → Accessibility settings",
+            )));
+            menu.addItem(&state_item);
+        }
+        Some(StateLineAction::OpenModelBackendSettings) => {
+            let state_item = make_item(
+                mtm,
+                &snapshot.state_line,
+                Some(sel!(openModelBackendSettings:)),
+                "",
+            );
+            set_item_target(&state_item, delegate);
+            state_item.setToolTip(Some(&NSString::from_str(
+                "Open Slacker Settings → Model / Backend",
+            )));
+            menu.addItem(&state_item);
+        }
+        None => {
+            menu.addItem(&disabled_item(mtm, &snapshot.state_line));
+        }
     }
     if let Some(failure_line) = snapshot.last_failure_line.as_deref() {
         menu.addItem(&disabled_item(mtm, failure_line));
@@ -477,29 +640,45 @@ fn populate_menu(
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+    let checking_header = NSMenuItem::sectionHeaderWithTitle(&NSString::from_str("Checking"), mtm);
+    menu.addItem(&checking_header);
+
     if let Some(frontmost) = snapshot.frontmost_toggle.as_ref() {
-        menu.addItem(&toggle_app_item(
+        menu.addItem(&toggle_item(
             mtm,
             delegate,
             &frontmost.title,
             &frontmost.bundle_id,
+            sel!(toggleApp:),
             frontmost.enabled,
-            None,
         ));
     } else {
-        menu.addItem(&disabled_item(mtm, "Enable for current app"));
+        menu.addItem(&disabled_item(mtm, NO_ACTIVE_APP_LABEL));
     }
 
-    let apps_item = make_item(mtm, "Apps", None, "");
-    let apps_submenu = build_apps_submenu(mtm, delegate, &snapshot.apps);
-    apps_item.setSubmenu(Some(&apps_submenu));
-    menu.addItem(&apps_item);
+    if let Some(host_row) = snapshot.browser_host.as_ref() {
+        match host_row {
+            BrowserHostRow::Toggle { host, enabled } => {
+                menu.addItem(&toggle_item(
+                    mtm,
+                    delegate,
+                    host,
+                    host,
+                    sel!(toggleHost:),
+                    *enabled,
+                ));
+            }
+            BrowserHostRow::NonHost { title } => {
+                menu.addItem(&disabled_item(mtm, title));
+            }
+        }
+    }
+
+    let manage_apps_item = make_item(mtm, "Manage Apps…", Some(sel!(openManageApps:)), "");
+    set_item_target(&manage_apps_item, delegate);
+    menu.addItem(&manage_apps_item);
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-    let open_editor_item = make_item(mtm, "Open Editor", Some(sel!(openEditor:)), "");
-    set_item_target(&open_editor_item, delegate);
-    menu.addItem(&open_editor_item);
 
     let settings_item = make_item(mtm, "Settings…", Some(sel!(openSettings:)), ",");
     settings_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
@@ -513,69 +692,26 @@ fn populate_menu(
     menu.addItem(&quit_item);
 }
 
-fn build_apps_submenu(
-    mtm: MainThreadMarker,
-    delegate: &MenuDelegate,
-    entries: &[AppMenuEntry],
-) -> Retained<NSMenu> {
-    let submenu = NSMenu::new(mtm);
-    submenu.setAutoenablesItems(false);
-
-    if entries.is_empty() {
-        submenu.addItem(&disabled_item(mtm, "No apps"));
-        return submenu;
-    }
-
-    let mut saw_running = false;
-    let mut added_offline_separator = false;
-    for entry in entries {
-        if entry.running == AppRunning::Running {
-            saw_running = true;
-        } else if saw_running && !added_offline_separator {
-            submenu.addItem(&NSMenuItem::separatorItem(mtm));
-            added_offline_separator = true;
-        }
-
-        let tooltip = match entry.running {
-            AppRunning::Running => None,
-            AppRunning::NotRunning => Some("Not currently running — click to disable"),
-        };
-        submenu.addItem(&toggle_app_item(
-            mtm,
-            delegate,
-            &entry.title,
-            &entry.bundle_id,
-            entry.enabled,
-            tooltip,
-        ));
-    }
-
-    submenu
-}
-
 fn disabled_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
     let item = make_item(mtm, title, None, "");
     item.setEnabled(false);
     item
 }
 
-fn toggle_app_item(
+fn toggle_item(
     mtm: MainThreadMarker,
     delegate: &MenuDelegate,
     title: &str,
-    bundle_id: &str,
+    represented: &str,
+    action: objc2::runtime::Sel,
     enabled: AppEnabled,
-    tooltip: Option<&str>,
 ) -> Retained<NSMenuItem> {
-    let item = make_item(mtm, title, Some(sel!(toggleApp:)), "");
+    let item = make_item(mtm, title, Some(action), "");
     set_item_target(&item, delegate);
     item.setState(control_state(enabled));
-    let represented = NSString::from_str(bundle_id);
-    // SAFETY: `represented` is a valid Objective-C object (`NSString`) retained by `NSMenuItem`.
-    unsafe { item.setRepresentedObject(Some(&represented)) };
-    if let Some(tip) = tooltip {
-        item.setToolTip(Some(&NSString::from_str(tip)));
-    }
+    let represented_str = NSString::from_str(represented);
+    // SAFETY: `represented_str` is a valid Objective-C object (`NSString`) retained by `NSMenuItem`.
+    unsafe { item.setRepresentedObject(Some(&represented_str)) };
     item
 }
 
@@ -605,7 +741,7 @@ fn set_item_target(item: &NSMenuItem, delegate: &MenuDelegate) {
     unsafe { item.setTarget(Some(target)) };
 }
 
-fn represented_bundle_id(item: &NSMenuItem) -> Option<String> {
+fn represented_string(item: &NSMenuItem) -> Option<String> {
     let obj = item.representedObject()?;
     let ns_string = obj.downcast_ref::<NSString>()?;
     Some(ns_string.to_string())
@@ -618,98 +754,106 @@ const fn control_state(enabled: AppEnabled) -> NSControlStateValue {
     }
 }
 
-const fn state_item_opens_accessibility_settings(state: AppState) -> bool {
-    matches!(state, AppState::AccessibilityNeeded)
-}
-
-fn frontmost_app_info() -> Option<AppInfo> {
-    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    let bundle_id = app.bundleIdentifier()?.to_string();
-    let name = app
-        .localizedName()
-        .map(|n| n.to_string())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| bundle_id.clone());
-    Some(AppInfo { bundle_id, name })
-}
-
-fn running_app_infos() -> Vec<AppInfo> {
-    NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .filter(|app| {
-            !app.isTerminated() && app.activationPolicy() == NSApplicationActivationPolicy::Regular
-        })
-        .filter_map(|app| {
-            let bundle_id = app.bundleIdentifier()?.to_string();
-            let name = app
-                .localizedName()
-                .map(|n| n.to_string())
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| bundle_id.clone());
-            Some(AppInfo { bundle_id, name })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::{
+        AppState, BackendKind, ClaudeConfigStatus, HighlightsAvailability, MenuController,
+        MenuHooks, TrustStatus, backend_requested_state,
+    };
+
     #[test]
-    fn menu_hooks_debug_tracks_editor_and_settings_callbacks() {
-        let empty = super::MenuHooks::default();
+    fn menu_hooks_debug_tracks_all_callbacks() {
+        let empty = MenuHooks::default();
         let empty_debug = format!("{empty:?}");
         assert!(
-            empty_debug.contains("has_on_open_editor: false")
+            empty_debug.contains("has_on_toggle: false")
+                && empty_debug.contains("has_on_toggle_host: false")
+                && empty_debug.contains("has_on_open_settings_section: false")
                 && empty_debug.contains("has_on_open_settings: false")
                 && empty_debug.contains("has_on_open_accessibility_settings: false"),
-            "expected default MenuHooks to report no editor/settings/accessibility callbacks: {empty_debug}"
+            "unexpected default MenuHooks debug: {empty_debug}"
         );
 
-        let wired = super::MenuHooks {
-            on_open_editor: Some(std::rc::Rc::new(|| {})),
+        let wired = MenuHooks {
+            on_toggle: Some(std::rc::Rc::new(|_, _| {})),
+            on_toggle_host: Some(std::rc::Rc::new(|_, _| {})),
             on_open_settings: Some(std::rc::Rc::new(|| {})),
+            on_open_settings_section: Some(std::rc::Rc::new(|_| {})),
             on_open_accessibility_settings: Some(std::rc::Rc::new(|| {})),
-            ..super::MenuHooks::default()
+            ..MenuHooks::default()
         };
         let wired_debug = format!("{wired:?}");
         assert!(
-            wired_debug.contains("has_on_open_editor: true")
+            wired_debug.contains("has_on_toggle: true")
+                && wired_debug.contains("has_on_toggle_host: true")
                 && wired_debug.contains("has_on_open_settings: true")
+                && wired_debug.contains("has_on_open_settings_section: true")
                 && wired_debug.contains("has_on_open_accessibility_settings: true"),
-            "expected wired MenuHooks to report editor/settings/accessibility callbacks: {wired_debug}"
+            "unexpected wired MenuHooks debug: {wired_debug}"
         );
     }
 
     #[test]
-    fn only_accessibility_needed_state_item_is_clickable() {
-        for state in super::AppState::ALL {
-            assert_eq!(
-                super::state_item_opens_accessibility_settings(state),
-                state == super::AppState::AccessibilityNeeded,
-                "unexpected clickability for {state:?}"
-            );
-        }
+    fn backend_requested_state_enforces_adr_0016() {
+        assert_eq!(
+            backend_requested_state(None, ClaudeConfigStatus::NotConfigured, || false),
+            AppState::Ready,
+            "AI None must stay local-only Ready even when providers are unavailable"
+        );
+        assert_eq!(
+            backend_requested_state(
+                Some(BackendKind::Claude),
+                ClaudeConfigStatus::NotConfigured,
+                || true,
+            ),
+            AppState::ClaudeNotConfigured
+        );
+        assert_eq!(
+            backend_requested_state(
+                Some(BackendKind::Claude),
+                ClaudeConfigStatus::Configured,
+                || false,
+            ),
+            AppState::Ready
+        );
+        assert_eq!(
+            backend_requested_state(
+                Some(BackendKind::AppleIntelligence),
+                ClaudeConfigStatus::NotConfigured,
+                || false,
+            ),
+            AppState::AppleIntelligenceUnavailable
+        );
+        assert_eq!(
+            backend_requested_state(
+                Some(BackendKind::AppleIntelligence),
+                ClaudeConfigStatus::NotConfigured,
+                || true,
+            ),
+            AppState::Ready
+        );
     }
 
     #[test]
-    fn controller_reports_highlights_unavailable_and_respects_trust() {
+    fn controller_enforces_state_precedence_and_icons() {
         let suite = format!("com.slacker.tests.menu.{}", std::process::id());
         let prefs = crate::prefs::AppPrefs::for_suite(&suite)
             .expect("suite NSUserDefaults should initialize");
-        let mut controller = super::MenuController {
-            requested_state: super::AppState::Ready,
-            trust: super::TrustStatus::Trusted,
-            highlights: super::HighlightsAvailability::Unavailable,
+        let mut controller = MenuController {
+            requested_state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Unavailable,
             last_failure: None,
             prefs,
-            hooks: super::MenuHooks::default(),
+            claude_settings: None,
+            hooks: MenuHooks::default(),
         };
         assert_eq!(
             controller.effective_state(),
-            super::AppState::HighlightsUnavailable
+            AppState::HighlightsUnavailable
         );
         assert_eq!(
-            controller.snapshot(None, &[], None).state_line,
+            controller.snapshot(None, None, None).state_line,
             "Highlights unavailable"
         );
         assert_eq!(
@@ -717,19 +861,24 @@ mod tests {
             slacker_ui::HIGHLIGHTS_UNAVAILABLE_ICON
         );
 
-        controller.trust = super::TrustStatus::Untrusted;
-        assert_eq!(
-            controller.effective_state(),
-            super::AppState::AccessibilityNeeded
-        );
+        controller.requested_state = AppState::ClaudeNotConfigured;
+        assert_eq!(controller.effective_state(), AppState::ClaudeNotConfigured);
         assert_eq!(
             controller.effective_state().icon_appearance(),
-            slacker_ui::DEFAULT_ICON
+            slacker_ui::NEEDS_ATTENTION_ICON
         );
 
-        controller.trust = super::TrustStatus::Trusted;
-        controller.highlights = super::HighlightsAvailability::Available;
-        assert_eq!(controller.effective_state(), super::AppState::Ready);
+        controller.trust = TrustStatus::Untrusted;
+        assert_eq!(controller.effective_state(), AppState::AccessibilityNeeded);
+        assert_eq!(
+            controller.effective_state().icon_appearance(),
+            slacker_ui::NEEDS_ATTENTION_ICON
+        );
+
+        controller.trust = TrustStatus::Trusted;
+        controller.requested_state = AppState::Ready;
+        controller.highlights = HighlightsAvailability::Available;
+        assert_eq!(controller.effective_state(), AppState::Ready);
         assert_eq!(
             controller.effective_state().icon_appearance(),
             slacker_ui::DEFAULT_ICON

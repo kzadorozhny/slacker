@@ -18,11 +18,11 @@ use std::{
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
-use objc2_app_kit::{NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusItem};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSStatusItem};
 use objc2_foundation::{NSArray, NSData, NSString};
 
 pub(crate) use slacker_ui::FlashStyle;
-use slacker_ui::{DEFAULT_ICON, IconAppearance};
+use slacker_ui::{DEFAULT_ICON, IconAppearance, STATUS_ITEM_RESTING_TOOLTIP};
 
 /// Standard macOS UTI for UTF-8 plain text on the pasteboard.
 pub(crate) const UTF8_PLAIN_TEXT_TYPE: &str = "public.utf8-plain-text";
@@ -523,17 +523,12 @@ impl Drop for StatusIconFlash {
         });
         let revert = self.inner.state.borrow_mut().cancel();
         if let Some(default_icon) = revert {
-            apply_icon(self.inner.mtm, &self.inner.status_item, default_icon);
+            apply_persistent_icon(self.inner.mtm, &self.inner.status_item, default_icon);
         }
     }
 }
 
 impl StatusIconFlash {
-    /// Creates a flash controller reverting to [`DEFAULT_ICON`].
-    pub(crate) fn new(mtm: MainThreadMarker, status_item: Retained<NSStatusItem>) -> Self {
-        Self::with_default_icon(mtm, status_item, DEFAULT_ICON)
-    }
-
     /// Creates a flash controller reverting to `default_icon`.
     pub(crate) fn with_default_icon(
         mtm: MainThreadMarker,
@@ -573,16 +568,20 @@ impl StatusIconFlash {
                 revert_after,
                 ..
             } => {
-                apply_icon(self.inner.mtm, &self.inner.status_item, appearance);
+                apply_flash_icon(self.inner.mtm, &self.inner.status_item, appearance);
                 if !schedule_revert_timer(self.inner.id, generation, revert_after) {
                     let revert = self.inner.state.borrow_mut().cancel();
                     if let Some(default_icon) = revert {
-                        apply_icon(self.inner.mtm, &self.inner.status_item, default_icon);
+                        apply_persistent_icon(
+                            self.inner.mtm,
+                            &self.inner.status_item,
+                            default_icon,
+                        );
                     }
                 }
             }
             FlashCommand::Revert(default_icon) => {
-                apply_icon(self.inner.mtm, &self.inner.status_item, default_icon);
+                apply_persistent_icon(self.inner.mtm, &self.inner.status_item, default_icon);
             }
         }
     }
@@ -591,7 +590,7 @@ impl StatusIconFlash {
     pub(crate) fn set_default_icon(&self, default_icon: IconAppearance) {
         let apply_now = self.inner.state.borrow_mut().set_default_icon(default_icon);
         if let Some(icon) = apply_now {
-            apply_icon(self.inner.mtm, &self.inner.status_item, icon);
+            apply_persistent_icon(self.inner.mtm, &self.inner.status_item, icon);
         }
     }
 
@@ -599,7 +598,7 @@ impl StatusIconFlash {
     pub(crate) fn reset(&self) {
         let revert = self.inner.state.borrow_mut().cancel();
         if let Some(default_icon) = revert {
-            apply_icon(self.inner.mtm, &self.inner.status_item, default_icon);
+            apply_persistent_icon(self.inner.mtm, &self.inner.status_item, default_icon);
         }
     }
 
@@ -639,28 +638,44 @@ fn on_timer_fired(id: u64, generation: u64) {
             if !schedule_revert_timer(id, generation, remaining) {
                 let revert = inner.state.borrow_mut().cancel();
                 if let Some(default_icon) = revert {
-                    apply_icon(inner.mtm, &inner.status_item, default_icon);
+                    apply_persistent_icon(inner.mtm, &inner.status_item, default_icon);
                 }
             }
         }
         TimerOutcome::Revert(default_icon) => {
-            apply_icon(inner.mtm, &inner.status_item, default_icon);
+            apply_persistent_icon(inner.mtm, &inner.status_item, default_icon);
         }
     }
 }
 
-fn apply_icon(mtm: MainThreadMarker, status_item: &NSStatusItem, appearance: IconAppearance) {
+fn apply_persistent_icon(
+    mtm: MainThreadMarker,
+    status_item: &NSStatusItem,
+    appearance: IconAppearance,
+) {
+    apply_icon(mtm, status_item, appearance, STATUS_ITEM_RESTING_TOOLTIP);
+}
+
+fn apply_flash_icon(mtm: MainThreadMarker, status_item: &NSStatusItem, appearance: IconAppearance) {
+    apply_icon(
+        mtm,
+        status_item,
+        appearance,
+        appearance.accessibility_description,
+    );
+}
+
+fn apply_icon(
+    mtm: MainThreadMarker,
+    status_item: &NSStatusItem,
+    appearance: IconAppearance,
+    tooltip: &str,
+) {
     let Some(button) = status_item.button(mtm) else {
         return;
     };
-    let symbol_name = NSString::from_str(appearance.symbol_name);
-    let description = NSString::from_str(appearance.accessibility_description);
-    button.setToolTip(Some(&description));
-    if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &symbol_name,
-        Some(&description),
-    ) {
-        image.setTemplate(appearance.is_template);
+    button.setToolTip(Some(&NSString::from_str(tooltip)));
+    if let Some(image) = crate::status_icon::status_bar_image(appearance) {
         button.setImage(Some(&image));
         button.setTitle(&NSString::from_str(""));
     } else {
@@ -971,20 +986,20 @@ mod tests {
             style,
             generation: gen2,
             ..
-        } = sm.trigger(FlashStyle::Fallback, Duration::from_millis(800), t1)
+        } = sm.trigger(FlashStyle::Copied, Duration::from_millis(800), t1)
         else {
             panic!("expected second Show command");
         };
         assert_ne!(gen1, gen2);
-        assert_eq!(style, FlashStyle::Fallback);
-        assert_eq!(sm.current_appearance(), FlashStyle::Fallback.appearance());
+        assert_eq!(style, FlashStyle::Copied);
+        assert_eq!(sm.current_appearance(), FlashStyle::Copied.appearance());
 
         // Old timer from gen1 must be ignored even after its original deadline passes.
         assert_eq!(
             sm.on_timer(gen1, t0 + Duration::from_millis(1000)),
             TimerOutcome::Ignored
         );
-        assert_eq!(sm.current_appearance(), FlashStyle::Fallback.appearance());
+        assert_eq!(sm.current_appearance(), FlashStyle::Copied.appearance());
 
         // New timer reverts back to default icon at gen2's deadline.
         assert_eq!(
@@ -1009,7 +1024,7 @@ mod tests {
 
         let FlashCommand::Show {
             generation: gen1, ..
-        } = sm.trigger(FlashStyle::Warning, Duration::from_millis(900), t0)
+        } = sm.trigger(FlashStyle::Copied, Duration::from_millis(900), t0)
         else {
             panic!("expected Show command");
         };
@@ -1027,7 +1042,7 @@ mod tests {
             panic!("expected Show command");
         };
         assert_eq!(
-            sm.trigger(FlashStyle::Fallback, Duration::ZERO, t0),
+            sm.trigger(FlashStyle::Copied, Duration::ZERO, t0),
             FlashCommand::Revert(custom_default)
         );
         assert_eq!(
@@ -1037,7 +1052,7 @@ mod tests {
 
         // Overflowing duration reverts immediately instead of sticking forever.
         assert_eq!(
-            sm.trigger(FlashStyle::Warning, Duration::MAX, t0),
+            sm.trigger(FlashStyle::Copied, Duration::MAX, t0),
             FlashCommand::Revert(custom_default)
         );
         assert_eq!(sm.phase(), FlashPhase::Idle);
@@ -1045,12 +1060,7 @@ mod tests {
 
     #[test]
     fn set_default_icon_applies_when_idle_and_defers_while_flashing() {
-        let alt_default = IconAppearance {
-            symbol_name: "text.badge.xmark",
-            fallback_title: "!",
-            accessibility_description: "Slacker — highlights unavailable",
-            is_template: true,
-        };
+        let alt_default = slacker_ui::HIGHLIGHTS_UNAVAILABLE_ICON;
         let mut sm = FlashStateMachine::new();
         assert_eq!(sm.set_default_icon(DEFAULT_ICON), None);
         assert_eq!(sm.set_default_icon(alt_default), Some(alt_default));

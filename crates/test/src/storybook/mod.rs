@@ -31,7 +31,7 @@ pub(crate) mod menu_bar;
 pub(crate) mod overlay;
 
 use crate::fixtures::{Fixture, FixtureContent, FixtureSurface, all_fixtures};
-use menu_bar::{MenuBarPreviewPayload, render_menu_bar_preview};
+use menu_bar::{MenuBarPreviewPayload, render_menu_bar_preview_with_font_size};
 use overlay::{OverlayPreviewState, overlay_fixture_specs, render_overlay_preview};
 
 /// Fixed sidebar width in points for the grouped fixture picker.
@@ -1479,7 +1479,8 @@ fn preview_stage(
                             )
                             .into_element(),
                             FixtureSurface::MenuBar => {
-                                render_menu_bar_preview(menu_bar_state).into_element()
+                                render_menu_bar_preview_with_font_size(menu_bar_state, ui_font_size)
+                                    .into_element()
                             }
                         })),
                 ),

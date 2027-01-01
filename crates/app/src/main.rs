@@ -12,6 +12,7 @@ mod logging;
 mod menu;
 mod pasteboard;
 mod prefs;
+mod status_icon;
 mod system;
 mod windows;
 

@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 
 use nsh_core::geometry::{Points, Size};
 use slacker_ui::{
-    AppInfo, AppState, DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
-    PanelPlacement, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT,
-    SETTINGS_MIN_WIDTH, SettingsSection, SnapshotInput, SuggestionBadge, SuggestionContent,
-    SuggestionVariantsContent, TrustStatus, build_snapshot, estimate_payload_size,
+    ActiveBrowserPage, AppInfo, AppState, DictionaryChoicesContent, FallbackReason,
+    FixPanelContent, FixPanelPayload, HighlightsAvailability, PanelPlacement,
+    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH,
+    SettingsSection, SnapshotInput, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
+    TrustStatus, build_snapshot, estimate_payload_size,
 };
 
 use crate::storybook::menu_bar::{MenuBarPreviewPayload, default_status_icon_previews};
@@ -641,21 +642,24 @@ struct DropdownFixtureSpec<'a> {
     viewport_height: u16,
     state: AppState,
     trust: TrustStatus,
+    highlights: HighlightsAvailability,
     last_failure: Option<&'static str>,
     frontmost: Option<&'a AppInfo>,
-    running_apps: &'a [AppInfo],
+    browser_page: Option<&'a ActiveBrowserPage>,
     enabled_ids: &'a BTreeSet<String>,
-    apps_submenu_open: bool,
+    excluded_hosts: &'a BTreeSet<String>,
 }
 
 fn dropdown_fixture(spec: &DropdownFixtureSpec<'_>) -> Fixture {
     let snapshot = build_snapshot(&SnapshotInput {
         requested_state: spec.state,
         trust: spec.trust,
+        highlights: spec.highlights,
         last_failure: spec.last_failure,
         frontmost: spec.frontmost,
-        running_apps: spec.running_apps,
+        browser_page: spec.browser_page,
         enabled_ids: spec.enabled_ids,
+        excluded_hosts: spec.excluded_hosts,
         own_bundle_id: Some("com.example.slacker"),
     });
     menu_bar_fixture(
@@ -665,32 +669,25 @@ fn dropdown_fixture(spec: &DropdownFixtureSpec<'_>) -> Fixture {
         spec.viewport_width,
         spec.viewport_height,
         MenuBarPreviewPayload::Dropdown {
-            state: spec.state,
+            state: snapshot.state,
             flash: None,
             snapshot,
-            apps_submenu_open: spec.apps_submenu_open,
         },
     )
 }
 
 fn menu_bar_fixtures() -> Vec<Fixture> {
     let slack = sample_app("com.tinyspeck.slackmacgap", "Slack");
-    let notes = sample_app("com.apple.Notes", "Notes");
-    let text_edit = sample_app("com.apple.TextEdit", "TextEdit");
-    let chrome = sample_app("com.google.Chrome", "Google Chrome");
-
-    let running_mixed = [slack.clone(), notes.clone(), text_edit];
-    let running_preparing = [chrome.clone(), notes.clone()];
     let enabled_slack = enabled_set(&["com.tinyspeck.slackmacgap"]);
-    let empty_enabled = BTreeSet::new();
+    let empty_set = BTreeSet::new();
 
     let mut fixtures = vec![
         menu_bar_fixture(
             "menu-bar-status-strip",
             "Status Icon States",
-            "All AppState template states and FlashStyle overrides",
+            "All 5 AppState variants (3 template icons) and FlashStyle::Copied",
             760,
-            412,
+            340,
             MenuBarPreviewPayload::StatusStrip {
                 icons: default_status_icon_previews(),
             },
@@ -698,116 +695,186 @@ fn menu_bar_fixtures() -> Vec<Fixture> {
         dropdown_fixture(&DropdownFixtureSpec {
             id: "menu-bar-dropdown-ready",
             label: "Dropdown: Ready",
-            subtitle: "Trusted, no failure, frontmost app enabled",
+            subtitle: "Trusted, Ready, frontmost non-browser app enabled",
             viewport_width: 420,
-            viewport_height: 336,
+            viewport_height: 340,
             state: AppState::Ready,
             trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Available,
             last_failure: None,
             frontmost: Some(&slack),
-            running_apps: &running_mixed,
+            browser_page: None,
             enabled_ids: &enabled_slack,
-            apps_submenu_open: false,
+            excluded_hosts: &empty_set,
         }),
+    ];
+    fixtures.extend(menu_bar_browser_fixtures());
+    fixtures.extend(menu_bar_status_fixtures(&slack, &enabled_slack, &empty_set));
+    fixtures
+}
+
+fn menu_bar_browser_fixtures() -> Vec<Fixture> {
+    let chrome = sample_app("com.google.Chrome", "Google Chrome");
+    let safari = sample_app("com.apple.Safari", "Safari");
+    let enabled_chrome = enabled_set(&["com.google.Chrome"]);
+    let enabled_safari = enabled_set(&["com.apple.Safari"]);
+    let empty_set = BTreeSet::new();
+    let excluded_docs = enabled_set(&["docs.example.com"]);
+    let github_page = ActiveBrowserPage::Host(String::from("github.com"));
+    let docs_page = ActiveBrowserPage::Host(String::from("docs.example.com"));
+    let non_host_page = ActiveBrowserPage::NonHost(String::from("chrome://settings"));
+
+    vec![
         dropdown_fixture(&DropdownFixtureSpec {
-            id: "menu-bar-dropdown-preparing",
-            label: "Dropdown: Preparing",
-            subtitle: "Preparing AX access, frontmost app disabled",
+            id: "menu-bar-dropdown-browser-enabled",
+            label: "Dropdown: Browser Enabled",
+            subtitle: "Opted-in Chrome with active checked host github.com",
             viewport_width: 420,
-            viewport_height: 336,
-            state: AppState::Preparing,
+            viewport_height: 340,
+            state: AppState::Ready,
             trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Available,
             last_failure: None,
             frontmost: Some(&chrome),
-            running_apps: &running_preparing,
-            enabled_ids: &empty_enabled,
-            apps_submenu_open: false,
+            browser_page: Some(&github_page),
+            enabled_ids: &enabled_chrome,
+            excluded_hosts: &empty_set,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-browser-host-excluded",
+            label: "Dropdown: Browser Host Excluded",
+            subtitle: "Opted-in Safari with unchecked excluded host docs.example.com",
+            viewport_width: 420,
+            viewport_height: 340,
+            state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Available,
+            last_failure: None,
+            frontmost: Some(&safari),
+            browser_page: Some(&docs_page),
+            enabled_ids: &enabled_safari,
+            excluded_hosts: &excluded_docs,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-browser-non-host",
+            label: "Dropdown: Browser Non-Host Page",
+            subtitle: "Opted-in Chrome on chrome://settings with disabled host row",
+            viewport_width: 420,
+            viewport_height: 340,
+            state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Available,
+            last_failure: None,
+            frontmost: Some(&chrome),
+            browser_page: Some(&non_host_page),
+            enabled_ids: &enabled_chrome,
+            excluded_hosts: &empty_set,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-browser-disabled",
+            label: "Dropdown: Browser Disabled",
+            subtitle: "Opted-out Chrome hides the browser host row",
+            viewport_width: 420,
+            viewport_height: 340,
+            state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Available,
+            last_failure: None,
+            frontmost: Some(&chrome),
+            browser_page: Some(&github_page),
+            enabled_ids: &empty_set,
+            excluded_hosts: &empty_set,
+        }),
+    ]
+}
+
+fn menu_bar_status_fixtures(
+    slack: &AppInfo,
+    enabled_slack: &BTreeSet<String>,
+    empty_set: &BTreeSet<String>,
+) -> Vec<Fixture> {
+    vec![
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-no-active-app",
+            label: "Dropdown: No Active App",
+            subtitle: "Disabled placeholder when no external app is frontmost",
+            viewport_width: 420,
+            viewport_height: 340,
+            state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Available,
+            last_failure: None,
+            frontmost: None,
+            browser_page: None,
+            enabled_ids: enabled_slack,
+            excluded_hosts: empty_set,
+        }),
+        dropdown_fixture(&DropdownFixtureSpec {
+            id: "menu-bar-dropdown-highlights-unavailable",
+            label: "Dropdown: Highlights Unavailable",
+            subtitle: "Missing character bounds with persistent highlights-unavailable icon",
+            viewport_width: 420,
+            viewport_height: 340,
+            state: AppState::Ready,
+            trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Unavailable,
+            last_failure: None,
+            frontmost: Some(slack),
+            browser_page: None,
+            enabled_ids: enabled_slack,
+            excluded_hosts: empty_set,
         }),
         dropdown_fixture(&DropdownFixtureSpec {
             id: "menu-bar-dropdown-accessibility",
             label: "Dropdown: Accessibility Needed",
-            subtitle: "Untrusted with last failure and no frontmost toggle",
+            subtitle: "Untrusted with clickable status line and last failure summary",
             viewport_width: 420,
-            viewport_height: 364,
+            viewport_height: 368,
             state: AppState::Ready,
             trust: TrustStatus::Untrusted,
+            highlights: HighlightsAvailability::Available,
             last_failure: Some("permission revoked"),
             frontmost: None,
-            running_apps: &running_mixed,
-            enabled_ids: &enabled_slack,
-            apps_submenu_open: false,
+            browser_page: None,
+            enabled_ids: enabled_slack,
+            excluded_hosts: empty_set,
         }),
         dropdown_fixture(&DropdownFixtureSpec {
             id: "menu-bar-dropdown-claude-unconfigured",
             label: "Dropdown: Claude Not Configured",
-            subtitle: "Missing backend setup with last failure and disabled frontmost app",
+            subtitle: "Claude selected, unconfigured, clickable to Model / Backend",
             viewport_width: 420,
-            viewport_height: 364,
+            viewport_height: 368,
             state: AppState::ClaudeNotConfigured,
             trust: TrustStatus::Trusted,
+            highlights: HighlightsAvailability::Available,
             last_failure: Some("missing API key"),
-            frontmost: Some(&notes),
-            running_apps: &running_mixed,
-            enabled_ids: &enabled_slack,
-            apps_submenu_open: false,
-        }),
-        dropdown_fixture(&DropdownFixtureSpec {
-            id: "menu-bar-dropdown-hotkey-unavailable",
-            label: "Dropdown: Hotkey Unavailable",
-            subtitle: "Global shortcut conflict with enabled frontmost app",
-            viewport_width: 420,
-            viewport_height: 336,
-            state: AppState::HotkeyUnavailable,
-            trust: TrustStatus::Trusted,
-            last_failure: None,
-            frontmost: Some(&slack),
-            running_apps: &running_mixed,
-            enabled_ids: &enabled_slack,
-            apps_submenu_open: false,
-        }),
-    ];
-    fixtures.extend(menu_bar_submenu_fixtures(&slack, &running_mixed));
-    fixtures
-}
-
-fn menu_bar_submenu_fixtures(slack: &AppInfo, running_mixed: &[AppInfo]) -> Vec<Fixture> {
-    let enabled_mixed = enabled_set(&["com.tinyspeck.slackmacgap", "com.apple.mail"]);
-    let empty_enabled = BTreeSet::new();
-    vec![
-        dropdown_fixture(&DropdownFixtureSpec {
-            id: "menu-bar-dropdown-apps-submenu",
-            label: "Apps Submenu (Mixed)",
-            subtitle: "Running enabled/disabled apps plus non-running enabled app",
-            viewport_width: 620,
-            viewport_height: 384,
-            state: AppState::Ready,
-            trust: TrustStatus::Trusted,
-            last_failure: None,
             frontmost: Some(slack),
-            running_apps: running_mixed,
-            enabled_ids: &enabled_mixed,
-            apps_submenu_open: true,
+            browser_page: None,
+            enabled_ids: enabled_slack,
+            excluded_hosts: empty_set,
         }),
         dropdown_fixture(&DropdownFixtureSpec {
-            id: "menu-bar-dropdown-apps-empty",
-            label: "Apps Submenu (Empty)",
-            subtitle: "Waiting state with empty Apps submenu",
-            viewport_width: 620,
-            viewport_height: 336,
-            state: AppState::Waiting,
+            id: "menu-bar-dropdown-apple-intelligence-unavailable",
+            label: "Dropdown: Apple Intelligence Unavailable",
+            subtitle: "Apple Intelligence selected, unavailable, clickable to Model / Backend",
+            viewport_width: 420,
+            viewport_height: 368,
+            state: AppState::AppleIntelligenceUnavailable,
             trust: TrustStatus::Trusted,
-            last_failure: None,
-            frontmost: None,
-            running_apps: &[],
-            enabled_ids: &empty_enabled,
-            apps_submenu_open: true,
+            highlights: HighlightsAvailability::Available,
+            last_failure: Some("model unavailable"),
+            frontmost: Some(slack),
+            browser_page: None,
+            enabled_ids: enabled_slack,
+            excluded_hosts: empty_set,
         }),
     ]
 }
 
 /// Builds the complete, deterministically ordered Slacker visual fixture catalog.
 pub fn all_fixtures() -> Vec<Fixture> {
-    let mut fixtures = Vec::with_capacity(44);
+    let mut fixtures = Vec::with_capacity(47);
     // Standalone Editor surface (commented out until implemented).
     // fixtures.push(Fixture {
     //     id: "editor-default",
@@ -834,7 +901,7 @@ mod tests {
     use std::collections::HashSet;
 
     use slacker_ui::{
-        AppEnabled, AppRunning, AppState, FlashStyle, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT,
+        AppEnabled, AppState, BrowserHostRow, FlashStyle, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT,
         MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement, SettingsSection,
     };
 
@@ -848,7 +915,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 44, "expected 44 fixtures in catalog");
+        assert_eq!(fixtures.len(), 47, "expected 47 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {
@@ -1069,9 +1136,9 @@ mod tests {
     }
 
     #[test]
-    fn menu_bar_fixtures_cover_states_flashes_and_submenu() {
+    fn menu_bar_fixtures_cover_all_eleven_spec_states() {
         let menu_fixtures = fixtures_for_surface(FixtureSurface::MenuBar);
-        assert_eq!(menu_fixtures.len(), 8);
+        assert_eq!(menu_fixtures.len(), 11);
 
         let strip = find_fixture(&menu_fixtures, "menu-bar-status-strip")
             .expect("menu bar status strip fixture");
@@ -1094,50 +1161,56 @@ mod tests {
             );
         }
 
-        let mixed = find_fixture(&menu_fixtures, "menu-bar-dropdown-apps-submenu")
-            .expect("mixed apps submenu fixture");
-        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown {
-            snapshot,
-            apps_submenu_open,
-            ..
-        }) = &mixed.content
+        let browser_enabled = find_fixture(&menu_fixtures, "menu-bar-dropdown-browser-enabled")
+            .expect("browser enabled fixture");
+        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown { snapshot, .. }) =
+            &browser_enabled.content
         else {
-            panic!("expected Dropdown payload for mixed submenu");
+            panic!("expected Dropdown payload");
         };
-        assert!(*apps_submenu_open);
-        assert!(
-            snapshot
-                .apps
-                .iter()
-                .any(|entry| entry.running == AppRunning::Running
-                    && entry.enabled == AppEnabled::Enabled)
-        );
-        assert!(
-            snapshot
-                .apps
-                .iter()
-                .any(|entry| entry.running == AppRunning::Running
-                    && entry.enabled == AppEnabled::Disabled)
-        );
-        assert!(
-            snapshot
-                .apps
-                .iter()
-                .any(|entry| entry.running == AppRunning::NotRunning
-                    && entry.enabled == AppEnabled::Enabled)
+        assert_eq!(
+            snapshot.browser_host,
+            Some(BrowserHostRow::Toggle {
+                host: String::from("github.com"),
+                enabled: AppEnabled::Enabled,
+            })
         );
 
-        let empty = find_fixture(&menu_fixtures, "menu-bar-dropdown-apps-empty")
-            .expect("empty apps submenu fixture");
-        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown {
-            snapshot,
-            apps_submenu_open,
-            ..
-        }) = &empty.content
+        let browser_excluded =
+            find_fixture(&menu_fixtures, "menu-bar-dropdown-browser-host-excluded")
+                .expect("browser host excluded fixture");
+        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown { snapshot, .. }) =
+            &browser_excluded.content
         else {
-            panic!("expected Dropdown payload for empty submenu");
+            panic!("expected Dropdown payload");
         };
-        assert!(*apps_submenu_open);
-        assert_eq!(snapshot.apps, []);
+        assert_eq!(
+            snapshot.browser_host,
+            Some(BrowserHostRow::Toggle {
+                host: String::from("docs.example.com"),
+                enabled: AppEnabled::Disabled,
+            })
+        );
+
+        let browser_non_host = find_fixture(&menu_fixtures, "menu-bar-dropdown-browser-non-host")
+            .expect("browser non-host fixture");
+        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown { snapshot, .. }) =
+            &browser_non_host.content
+        else {
+            panic!("expected Dropdown payload");
+        };
+        assert!(matches!(
+            snapshot.browser_host,
+            Some(BrowserHostRow::NonHost { .. })
+        ));
+
+        let browser_disabled = find_fixture(&menu_fixtures, "menu-bar-dropdown-browser-disabled")
+            .expect("browser disabled fixture");
+        let FixtureContent::MenuBar(MenuBarPreviewPayload::Dropdown { snapshot, .. }) =
+            &browser_disabled.content
+        else {
+            panic!("expected Dropdown payload");
+        };
+        assert_eq!(snapshot.browser_host, None);
     }
 }

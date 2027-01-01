@@ -16,10 +16,10 @@ use crate::{
     active_editor::ActiveEditorCoordinator,
     app_test_hook,
     hotkey::{GlobalHotkey, HotkeySpec},
-    menu::{AppState, MenuHooks, StatusMenu},
+    menu::{MenuHooks, StatusMenu},
     prefs::AppPrefs,
     system,
-    windows::{EditorWindow, FixPanel, SettingsWindow},
+    windows::{FixPanel, SettingsWindow},
 };
 
 /// Launches the `AppKit` event loop as an `LSUIElement` menu bar app.
@@ -31,21 +31,31 @@ pub(crate) fn run() {
 
     set_ui_sets(vec![nsh_base::registry()]);
 
-    let editor_window = Rc::new(EditorWindow::new(mtm));
     let settings_window = Rc::new(SettingsWindow::new(mtm));
     let fix_panel = Rc::new(FixPanel::new(mtm));
 
     let coordinator_slot: Rc<RefCell<Option<Weak<ActiveEditorCoordinator>>>> =
         Rc::new(RefCell::new(None));
     let coord_for_toggle = Rc::clone(&coordinator_slot);
+    let coord_for_host_toggle = Rc::clone(&coordinator_slot);
     let coord_for_trust = Rc::clone(&coordinator_slot);
-    let editor_for_menu = Rc::clone(&editor_window);
     let settings_for_menu = Rc::clone(&settings_window);
+    let settings_for_section = Rc::clone(&settings_window);
     let hooks = MenuHooks {
         on_toggle: Some(Rc::new(move |bundle_id, state| {
             log::info!("Toggled app opt-in: {bundle_id} -> {state:?}");
             if let Some(coord) = coord_for_toggle.borrow().as_ref().and_then(Weak::upgrade) {
                 coord.on_app_toggle(bundle_id, state);
+            }
+        })),
+        on_toggle_host: Some(Rc::new(move |host, state| {
+            log::info!("Toggled browser host: {host} -> {state:?}");
+            if let Some(coord) = coord_for_host_toggle
+                .borrow()
+                .as_ref()
+                .and_then(Weak::upgrade)
+            {
+                coord.on_host_toggle(host, state);
             }
         })),
         on_trust_change: Some(Rc::new(move |trust| {
@@ -54,8 +64,10 @@ pub(crate) fn run() {
                 coord.on_trust_change();
             }
         })),
-        on_open_editor: Some(Rc::new(move || editor_for_menu.open())),
         on_open_settings: Some(Rc::new(move || settings_for_menu.open())),
+        on_open_settings_section: Some(Rc::new(move |section| {
+            settings_for_section.show_section(section);
+        })),
         on_open_accessibility_settings: Some(Rc::new(|| {
             if let Err(err) = system::open_accessibility_settings() {
                 log::warn!("Failed to open Accessibility settings: {err}");
@@ -89,7 +101,7 @@ pub(crate) fn run() {
         }
         Err(err) => {
             log::warn!("Global hotkey unavailable: {err}");
-            status_menu.set_state(AppState::HotkeyUnavailable);
+            status_menu.set_last_failure(Some(String::from("Hotkey unavailable")));
             None
         }
     };

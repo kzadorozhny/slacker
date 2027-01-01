@@ -25,11 +25,13 @@ pub use fix_panel::{
 };
 pub use icon_button::{IconButton, IconButtonState};
 pub use menu::{
-    AppEnabled, AppInfo, AppMenuEntry, AppRunning, AppState, DEFAULT_ACCESSIBILITY_DESC,
+    ActiveBrowserPage, AppEnabled, AppInfo, AppState, BrowserHostRow, DEFAULT_ACCESSIBILITY_DESC,
     DEFAULT_FALLBACK_TITLE, DEFAULT_ICON, DEFAULT_SYMBOL_NAME, FlashStyle, FrontmostToggle,
     HIGHLIGHTS_UNAVAILABLE_ICON, HighlightsAvailability, IconAppearance, MenuSnapshot,
-    SnapshotInput, TrustStatus, build_app_menu_entries, build_frontmost_toggle, build_snapshot,
-    effective_state, effective_state_with_highlights, format_last_failure,
+    NEEDS_ATTENTION_ICON, NO_ACTIVE_APP_LABEL, NON_HOST_PAGE_LABEL, STATUS_ITEM_RESTING_TOOLTIP,
+    SnapshotInput, StateLineAction, StatusIconKind, TrustStatus, build_browser_host_row,
+    build_frontmost_toggle, build_snapshot, classify_browser_url, effective_state,
+    effective_state_with_highlights, format_last_failure, normalize_browser_host,
 };
 pub use overlay::{
     INSERTION_INDICATOR_WIDTH, OverlayRect, POPUP_ANCHOR_GAP, POPUP_SCREEN_MARGIN, PopupPlacement,

@@ -1,20 +1,29 @@
 //! Pure view-model types and snapshot builders for Slacker's menu bar status item
-//! and dropdown menu.
+//! and flat dropdown menu.
 //!
 //! Kept free of `AppKit` and Accessibility dependencies so both the macOS
 //! `NSStatusItem` host (`crates/app`) and Storybook visual previews (`crates/test`)
 //! render from a single source of truth.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-/// Default SF Symbol shown in Slacker's menu bar status item.
-pub const DEFAULT_SYMBOL_NAME: &str = "text.badge.checkmark";
+/// Default custom template icon identifier shown in Slacker's menu bar status item.
+pub const DEFAULT_SYMBOL_NAME: &str = "slacker.caret.badge.checkmark";
 
-/// Default fallback button title when the SF Symbol cannot be loaded.
+/// Default fallback button title when the status-bar icon cannot be rendered.
 pub const DEFAULT_FALLBACK_TITLE: &str = "S";
 
 /// Default accessibility description for Slacker's status-bar icon.
 pub const DEFAULT_ACCESSIBILITY_DESC: &str = "Slacker";
+
+/// Resting tooltip shown on Slacker's status-bar button across all persistent states.
+pub const STATUS_ITEM_RESTING_TOOLTIP: &str = "Slacker";
+
+/// Non-clickable placeholder shown in the `Checking` section when no external app is frontmost.
+pub const NO_ACTIVE_APP_LABEL: &str = "No active app";
+
+/// Disabled browser-host row label shown on known non-host pages (`about:`, `chrome://`, `file://`).
+pub const NON_HOST_PAGE_LABEL: &str = "No website on this page";
 
 /// Default template appearance of Slacker's status-bar button.
 pub const DEFAULT_ICON: IconAppearance = IconAppearance {
@@ -26,11 +35,43 @@ pub const DEFAULT_ICON: IconAppearance = IconAppearance {
 
 /// Template appearance shown when the focused opted-in field exposes no character bounds.
 pub const HIGHLIGHTS_UNAVAILABLE_ICON: IconAppearance = IconAppearance {
-    symbol_name: "text.badge.xmark",
+    symbol_name: "slacker.caret.badge.xmark",
     fallback_title: "!",
     accessibility_description: "Slacker — highlights unavailable",
     is_template: true,
 };
+
+/// Template appearance shown when user action is required (missing trust or active backend notice).
+pub const NEEDS_ATTENTION_ICON: IconAppearance = IconAppearance {
+    symbol_name: "slacker.caret.badge.warning",
+    fallback_title: "!",
+    accessibility_description: "Slacker — attention needed",
+    is_template: true,
+};
+
+/// Known non-host URL schemes for which browser host exclusion does not apply.
+const NON_HOST_SCHEMES: &[&str] = &[
+    "about:",
+    "chrome:",
+    "chrome-extension:",
+    "edge:",
+    "brave:",
+    "arc:",
+    "vivaldi:",
+    "opera:",
+    "helium:",
+    "file:",
+    "data:",
+    "blob:",
+    "javascript:",
+    "view-source:",
+    "safari-resource:",
+    "safari-extension:",
+    "favorites:",
+    "bookmarks:",
+    "history:",
+    "downloads:",
+];
 
 /// Whether the focused opted-in prose field currently exposes usable character screen bounds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -42,12 +83,25 @@ pub enum HighlightsAvailability {
     Unavailable,
 }
 
+/// Identifies Slacker's custom proofreader-caret+badge monochrome template icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatusIconKind {
+    /// Caret + round checkmark badge (`slacker.caret.badge.checkmark`).
+    Checkmark,
+    /// Caret + round xmark badge (`slacker.caret.badge.xmark`).
+    Xmark,
+    /// Caret + round exclamation badge (`slacker.caret.badge.warning`).
+    Warning,
+    /// Caret + round clipboard badge with confirmation flash rays (`slacker.caret.badge.clipboard`).
+    Clipboard,
+}
+
 /// Visual representation applied to the menu bar status item button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IconAppearance {
-    /// SF Symbol name requested from `AppKit`.
+    /// Custom template icon identifier (or SF Symbol fallback name).
     pub symbol_name: &'static str,
-    /// Short fallback title rendered when the SF Symbol is unavailable.
+    /// Short fallback title rendered when the icon cannot be loaded.
     pub fallback_title: &'static str,
     /// Accessibility label/description attached to the status button.
     pub accessibility_description: &'static str,
@@ -55,27 +109,34 @@ pub struct IconAppearance {
     pub is_template: bool,
 }
 
+impl IconAppearance {
+    /// Resolves this appearance's custom proofreader-caret icon variant, if recognized.
+    pub fn kind(self) -> Option<StatusIconKind> {
+        match self.symbol_name {
+            "slacker.caret.badge.checkmark" => Some(StatusIconKind::Checkmark),
+            "slacker.caret.badge.xmark" => Some(StatusIconKind::Xmark),
+            "slacker.caret.badge.warning" => Some(StatusIconKind::Warning),
+            "slacker.caret.badge.clipboard" => Some(StatusIconKind::Clipboard),
+            _ => None,
+        }
+    }
+}
+
 /// Visual style for a temporary status-bar icon flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FlashStyle {
     /// Confirms text was copied to the pasteboard.
     Copied,
-    /// Signals a fallback or review panel item is ready.
-    Fallback,
-    /// Signals an edit was skipped or encountered an error.
-    Warning,
 }
 
 impl FlashStyle {
     /// All flash styles in display order.
-    pub const ALL: [Self; 3] = [Self::Copied, Self::Fallback, Self::Warning];
+    pub const ALL: [Self; 1] = [Self::Copied];
 
     /// Short human-readable label for preview badges.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Copied => "Copied",
-            Self::Fallback => "Fallback",
-            Self::Warning => "Warning",
         }
     }
 
@@ -83,33 +144,21 @@ impl FlashStyle {
     pub const fn appearance(self) -> IconAppearance {
         match self {
             Self::Copied => IconAppearance {
-                symbol_name: "doc.on.clipboard.fill",
+                symbol_name: "slacker.caret.badge.clipboard",
                 fallback_title: "C",
                 accessibility_description: "Slacker — copied to clipboard",
-                is_template: true,
-            },
-            Self::Fallback => IconAppearance {
-                symbol_name: "text.bubble.fill",
-                fallback_title: "!",
-                accessibility_description: "Slacker — review available",
-                is_template: true,
-            },
-            Self::Warning => IconAppearance {
-                symbol_name: "exclamationmark.triangle",
-                fallback_title: "!",
-                accessibility_description: "Slacker — attention needed",
                 is_template: true,
             },
         }
     }
 }
 
-/// Whether an application is opted in for Slacker checks.
+/// Whether an application or browser host is opted in for Slacker checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppEnabled {
-    /// Application is opted in.
+    /// Target is opted in.
     Enabled,
-    /// Application is opted out.
+    /// Target is opted out / excluded.
     Disabled,
 }
 
@@ -123,66 +172,76 @@ impl AppEnabled {
         }
     }
 
-    /// Returns `true` when the application is opted in.
+    /// Returns `true` when the target is opted in.
     pub const fn is_enabled(self) -> bool {
         matches!(self, Self::Enabled)
     }
 }
 
+/// Navigation action performed when the user clicks an actionable status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StateLineAction {
+    /// Open macOS System Settings → Privacy & Security → Accessibility.
+    OpenAccessibilitySettings,
+    /// Open Slacker's Settings window directly to `Model / Backend`.
+    OpenModelBackendSettings,
+}
+
 /// High-level status shown as the first item in Slacker's menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppState {
-    /// Ready to check text in opted-in apps.
+    /// Ready to check text in opted-in apps (also used for local-only mode when AI is `None`).
     Ready,
-    /// Missing macOS Accessibility permission.
-    AccessibilityNeeded,
-    /// Claude backend is not configured.
-    ClaudeNotConfigured,
-    /// Enabling Accessibility for the target app.
-    Preparing,
-    /// Global hotkey could not be registered.
-    HotkeyUnavailable,
     /// Focused opted-in prose field does not expose character screen bounds.
     HighlightsUnavailable,
-    /// Idle wait state reserved for transitional status updates.
-    Waiting,
+    /// Missing macOS Accessibility permission.
+    AccessibilityNeeded,
+    /// `Claude` is actively selected and not configured.
+    ClaudeNotConfigured,
+    /// `Apple Intelligence` is actively selected and unavailable on this Mac.
+    AppleIntelligenceUnavailable,
 }
 
 impl AppState {
     /// All application menu states in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 5] = [
         Self::Ready,
-        Self::Preparing,
+        Self::HighlightsUnavailable,
         Self::AccessibilityNeeded,
         Self::ClaudeNotConfigured,
-        Self::HotkeyUnavailable,
-        Self::HighlightsUnavailable,
-        Self::Waiting,
+        Self::AppleIntelligenceUnavailable,
     ];
 
     /// Human-readable menu label for this state.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ready => "Ready",
+            Self::HighlightsUnavailable => "Highlights unavailable",
             Self::AccessibilityNeeded => "Accessibility permission needed",
             Self::ClaudeNotConfigured => "Claude not configured",
-            Self::Preparing => "Preparing",
-            Self::HotkeyUnavailable => "Hotkey unavailable",
-            Self::HighlightsUnavailable => "Highlights unavailable",
-            Self::Waiting => "Waiting",
+            Self::AppleIntelligenceUnavailable => "Apple Intelligence unavailable",
         }
     }
 
     /// Persistent status-bar template icon appearance for this state.
     pub const fn icon_appearance(self) -> IconAppearance {
         match self {
+            Self::Ready => DEFAULT_ICON,
             Self::HighlightsUnavailable => HIGHLIGHTS_UNAVAILABLE_ICON,
-            Self::Ready
-            | Self::AccessibilityNeeded
+            Self::AccessibilityNeeded
             | Self::ClaudeNotConfigured
-            | Self::Preparing
-            | Self::HotkeyUnavailable
-            | Self::Waiting => DEFAULT_ICON,
+            | Self::AppleIntelligenceUnavailable => NEEDS_ATTENTION_ICON,
+        }
+    }
+
+    /// Action triggered when clicking the top status line, if actionable.
+    pub const fn action(self) -> Option<StateLineAction> {
+        match self {
+            Self::Ready | Self::HighlightsUnavailable => None,
+            Self::AccessibilityNeeded => Some(StateLineAction::OpenAccessibilitySettings),
+            Self::ClaudeNotConfigured | Self::AppleIntelligenceUnavailable => {
+                Some(StateLineAction::OpenModelBackendSettings)
+            }
         }
     }
 }
@@ -196,15 +255,6 @@ pub enum TrustStatus {
     Untrusted,
 }
 
-/// Whether an app shown in the Apps submenu is currently running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AppRunning {
-    /// Application is currently running.
-    Running,
-    /// Application is opted in but not currently running.
-    NotRunning,
-}
-
 /// Minimal identity information for an application.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AppInfo {
@@ -214,63 +264,89 @@ pub struct AppInfo {
     pub name: String,
 }
 
-/// One row in the Apps submenu.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct AppMenuEntry {
-    /// Reverse-DNS bundle identifier represented by the row.
-    pub bundle_id: String,
-    /// Visible menu item title.
-    pub title: String,
-    /// Current opt-in toggle state.
-    pub enabled: AppEnabled,
-    /// Whether the application is currently running.
-    pub running: AppRunning,
-}
-
-/// Frontmost-app toggle item shown above the Apps submenu.
+/// Frontmost-app toggle item shown in the `Checking` section.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FrontmostToggle {
     /// Reverse-DNS bundle identifier of the frontmost application.
     pub bundle_id: String,
-    /// Visible menu item title (`Enable for <app>`).
+    /// Bare application display name shown beside the native checkmark.
     pub title: String,
     /// Current opt-in toggle state.
     pub enabled: AppEnabled,
 }
 
-/// Pure representation of the menu contents at the moment it opens.
+/// Classification of the active tab URL read from a supported browser via Accessibility.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ActiveBrowserPage {
+    /// Readable website host normalized via [`normalize_browser_host`].
+    Host(String),
+    /// Known non-host internal page (e.g. `about:blank`, `chrome://settings`, `file:///...`).
+    NonHost(String),
+    /// URL could not be read or parsed into a website host.
+    Unreadable,
+}
+
+/// Optional browser-host row shown directly beneath the frontmost browser toggle.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BrowserHostRow {
+    /// Bare checkmarked exact-hostname toggle (`Enabled` = active, `Disabled` = excluded).
+    Toggle {
+        /// Normalized exact hostname displayed as the menu row title.
+        host: String,
+        /// Current checking state for this host across all opted-in browsers.
+        enabled: AppEnabled,
+    },
+    /// Disabled placeholder row for known non-host browser pages.
+    NonHost {
+        /// Disabled display text shown beneath the frontmost browser row.
+        title: String,
+    },
+}
+
+/// Pure representation of the flat dropdown menu contents at the moment it opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuSnapshot {
-    /// Disabled status line at the top of the menu.
+    /// Resolved effective state reflected by the status icon and first line.
+    pub state: AppState,
+    /// Status line label at the top of the menu.
     pub state_line: String,
+    /// Click action for the top status line, if actionable.
+    pub state_action: Option<StateLineAction>,
     /// Optional disabled last-failure summary beneath the state line.
     pub last_failure_line: Option<String>,
-    /// Frontmost-app toggle item, or `None` when Slacker or no app is frontmost.
+    /// Bare frontmost-app toggle item, or `None` when Slacker or no external app is frontmost.
     pub frontmost_toggle: Option<FrontmostToggle>,
-    /// Apps submenu entries, ordered running first then enabled non-running.
-    pub apps: Vec<AppMenuEntry>,
+    /// Optional browser-host row directly beneath an opted-in supported browser.
+    pub browser_host: Option<BrowserHostRow>,
 }
 
 /// Inputs used to build a [`MenuSnapshot`].
 #[derive(Debug)]
 pub struct SnapshotInput<'a> {
-    /// Requested high-level state prior to applying Accessibility trust.
+    /// Requested high-level state prior to applying Accessibility trust and bounds availability.
     pub requested_state: AppState,
     /// Current Accessibility permission state.
     pub trust: TrustStatus,
+    /// Whether the focused opted-in prose field currently exposes character screen bounds.
+    pub highlights: HighlightsAvailability,
     /// Optional raw failure label to format beneath the status line.
     pub last_failure: Option<&'a str>,
     /// Currently frontmost application, if known.
     pub frontmost: Option<&'a AppInfo>,
-    /// Currently running regular applications.
-    pub running_apps: &'a [AppInfo],
+    /// Active browser page read via Accessibility for supported browsers.
+    pub browser_page: Option<&'a ActiveBrowserPage>,
     /// Set of opted-in application bundle identifiers.
     pub enabled_ids: &'a BTreeSet<String>,
-    /// Slacker's own bundle identifier, excluded from toggles and the submenu.
+    /// Set of globally excluded normalized browser hostnames.
+    pub excluded_hosts: &'a BTreeSet<String>,
+    /// Slacker's own bundle identifier, excluded from the frontmost toggle.
     pub own_bundle_id: Option<&'a str>,
 }
 
 /// Computes the displayed state after applying Accessibility trust and bounds availability.
+///
+/// Precedence: `AccessibilityNeeded` > selected backend notice
+/// (`ClaudeNotConfigured` / `AppleIntelligenceUnavailable`) > `HighlightsUnavailable` > `Ready`.
 pub const fn effective_state_with_highlights(
     requested: AppState,
     trust: TrustStatus,
@@ -278,8 +354,10 @@ pub const fn effective_state_with_highlights(
 ) -> AppState {
     match (requested, trust, highlights) {
         (_, TrustStatus::Untrusted, _) => AppState::AccessibilityNeeded,
-        (AppState::Preparing, TrustStatus::Trusted, _) => AppState::Preparing,
         (AppState::ClaudeNotConfigured, TrustStatus::Trusted, _) => AppState::ClaudeNotConfigured,
+        (AppState::AppleIntelligenceUnavailable, TrustStatus::Trusted, _) => {
+            AppState::AppleIntelligenceUnavailable
+        }
         (_, TrustStatus::Trusted, HighlightsAvailability::Unavailable) => {
             AppState::HighlightsUnavailable
         }
@@ -307,7 +385,117 @@ pub fn format_last_failure(last_failure: Option<&str>) -> Option<String> {
     }
 }
 
-/// Builds the frontmost-app toggle entry, excluding Slacker itself and blank IDs.
+/// Normalizes an exact browser hostname (lowercased, trailing dot and optional leading `www.` stripped).
+///
+/// Returns `None` if the input is empty or contains non-host characters.
+pub fn normalize_browser_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let normalized = trimmed
+        .strip_prefix("www.")
+        .unwrap_or(&trimmed)
+        .trim_end_matches('.');
+    if normalized.is_empty() {
+        return None;
+    }
+    let has_invalid = normalized
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '@' | ':'));
+    if has_invalid {
+        return None;
+    }
+    Some(normalized.to_owned())
+}
+
+/// Classifies an Accessibility-read browser URL string into a website host, non-host page, or unreadable.
+pub fn classify_browser_url(raw_url: &str) -> ActiveBrowserPage {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return ActiveBrowserPage::Unreadable;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if NON_HOST_SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        return ActiveBrowserPage::NonHost(trimmed.to_owned());
+    }
+
+    let rest = if let Some(after_scheme) = strip_http_scheme(trimmed) {
+        after_scheme
+    } else if looks_like_scheme_prefixed(&lower) {
+        return ActiveBrowserPage::Unreadable;
+    } else {
+        let authority = extract_authority(trimmed);
+        let bare = strip_port_from_authority(authority);
+        if bare.contains('.') || bare.eq_ignore_ascii_case("localhost") {
+            trimmed
+        } else {
+            return ActiveBrowserPage::Unreadable;
+        }
+    };
+
+    let authority = extract_authority(rest);
+    let without_userinfo = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host_part = if let Some(bracketed) = without_userinfo.strip_prefix('[') {
+        let Some((ipv6, _)) = bracketed.split_once(']') else {
+            return ActiveBrowserPage::Unreadable;
+        };
+        let cleaned = ipv6.trim().to_ascii_lowercase();
+        return if cleaned.is_empty() {
+            ActiveBrowserPage::Unreadable
+        } else {
+            ActiveBrowserPage::Host(cleaned)
+        };
+    } else {
+        strip_port_from_authority(without_userinfo)
+    };
+
+    normalize_browser_host(host_part).map_or(ActiveBrowserPage::Unreadable, ActiveBrowserPage::Host)
+}
+
+fn strip_http_scheme(url: &str) -> Option<&str> {
+    if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        url.get(8..)
+    } else if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        url.get(7..)
+    } else {
+        None
+    }
+}
+
+fn looks_like_scheme_prefixed(lower: &str) -> bool {
+    let Some((prefix, rest)) = lower.split_once(':') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'+' | b'-' | b'.'))
+        && rest.starts_with("//")
+}
+
+fn extract_authority(after_scheme: &str) -> &str {
+    after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme)
+}
+
+fn strip_port_from_authority(authority: &str) -> &str {
+    authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host)
+}
+
+/// Builds the bare frontmost-app toggle entry, excluding Slacker itself and blank IDs.
 pub fn build_frontmost_toggle(
     frontmost: Option<&AppInfo>,
     enabled_ids: &BTreeSet<String>,
@@ -327,92 +515,56 @@ pub fn build_frontmost_toggle(
     };
     Some(FrontmostToggle {
         bundle_id: bundle_id.to_owned(),
-        title: format!("Enable for {display_name}"),
+        title: display_name.to_owned(),
         enabled,
     })
 }
 
-/// Builds the Apps submenu entries: running apps first, then enabled non-running apps.
-pub fn build_app_menu_entries(
-    running_apps: &[AppInfo],
-    enabled_ids: &BTreeSet<String>,
-    own_bundle_id: Option<&str>,
-) -> Vec<AppMenuEntry> {
-    let own = own_bundle_id.map(str::trim).filter(|id| !id.is_empty());
-
-    let mut running_by_id: BTreeMap<&str, &str> = BTreeMap::new();
-    for app in running_apps {
-        let bundle_id = app.bundle_id.trim();
-        if bundle_id.is_empty() || own == Some(bundle_id) {
-            continue;
-        }
-        let name = app.name.trim();
-        let display_name = if name.is_empty() { bundle_id } else { name };
-        running_by_id
-            .entry(bundle_id)
-            .and_modify(|existing| {
-                if *existing == bundle_id && display_name != bundle_id {
-                    *existing = display_name;
-                }
-            })
-            .or_insert(display_name);
+/// Builds the optional browser-host row shown directly beneath an opted-in supported browser.
+pub fn build_browser_host_row(
+    frontmost_toggle: Option<&FrontmostToggle>,
+    browser_page: Option<&ActiveBrowserPage>,
+    excluded_hosts: &BTreeSet<String>,
+) -> Option<BrowserHostRow> {
+    let toggle = frontmost_toggle?;
+    if !toggle.enabled.is_enabled() {
+        return None;
     }
-
-    let mut running_entries: Vec<AppMenuEntry> = running_by_id
-        .iter()
-        .map(|(&bundle_id, &title)| AppMenuEntry {
-            bundle_id: bundle_id.to_owned(),
-            title: title.to_owned(),
-            enabled: if enabled_ids.contains(bundle_id) {
-                AppEnabled::Enabled
-            } else {
+    match browser_page? {
+        ActiveBrowserPage::Host(raw_host) => {
+            let host = normalize_browser_host(raw_host)?;
+            let enabled = if excluded_hosts.contains(&host) {
                 AppEnabled::Disabled
-            },
-            running: AppRunning::Running,
-        })
-        .collect();
-    running_entries.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.bundle_id.cmp(&b.bundle_id))
-    });
-
-    let mut offline_entries: Vec<AppMenuEntry> = enabled_ids
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && own != Some(*id) && !running_by_id.contains_key(id))
-        .map(|bundle_id| AppMenuEntry {
-            bundle_id: bundle_id.to_owned(),
-            title: bundle_id.to_owned(),
-            enabled: AppEnabled::Enabled,
-            running: AppRunning::NotRunning,
-        })
-        .collect();
-    offline_entries.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.bundle_id.cmp(&b.bundle_id))
-    });
-
-    running_entries.extend(offline_entries);
-    running_entries
+            } else {
+                AppEnabled::Enabled
+            };
+            Some(BrowserHostRow::Toggle { host, enabled })
+        }
+        ActiveBrowserPage::NonHost(_) => Some(BrowserHostRow::NonHost {
+            title: String::from(NON_HOST_PAGE_LABEL),
+        }),
+        ActiveBrowserPage::Unreadable => None,
+    }
 }
 
-/// Builds a [`MenuSnapshot`] from the current state, trust, and app lists.
+/// Builds a [`MenuSnapshot`] from the current state, trust, bounds availability, and frontmost context.
 pub fn build_snapshot(input: &SnapshotInput<'_>) -> MenuSnapshot {
-    let state = effective_state(input.requested_state, input.trust);
+    let state =
+        effective_state_with_highlights(input.requested_state, input.trust, input.highlights);
+    let frontmost_toggle =
+        build_frontmost_toggle(input.frontmost, input.enabled_ids, input.own_bundle_id);
+    let browser_host = build_browser_host_row(
+        frontmost_toggle.as_ref(),
+        input.browser_page,
+        input.excluded_hosts,
+    );
     MenuSnapshot {
+        state,
         state_line: state.label().to_owned(),
+        state_action: state.action(),
         last_failure_line: format_last_failure(input.last_failure),
-        frontmost_toggle: build_frontmost_toggle(
-            input.frontmost,
-            input.enabled_ids,
-            input.own_bundle_id,
-        ),
-        apps: build_app_menu_entries(input.running_apps, input.enabled_ids, input.own_bundle_id),
+        frontmost_toggle,
+        browser_host,
     }
 }
 
@@ -421,14 +573,16 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        AppEnabled, AppInfo, AppMenuEntry, AppRunning, AppState, DEFAULT_ICON, FlashStyle,
-        HIGHLIGHTS_UNAVAILABLE_ICON, HighlightsAvailability, SnapshotInput, TrustStatus,
-        build_app_menu_entries, build_frontmost_toggle, build_snapshot, effective_state,
-        effective_state_with_highlights, format_last_failure,
+        ActiveBrowserPage, AppEnabled, AppInfo, AppState, BrowserHostRow, DEFAULT_ICON, FlashStyle,
+        HIGHLIGHTS_UNAVAILABLE_ICON, HighlightsAvailability, NEEDS_ATTENTION_ICON,
+        NON_HOST_PAGE_LABEL, STATUS_ITEM_RESTING_TOOLTIP, SnapshotInput, StateLineAction,
+        TrustStatus, build_browser_host_row, build_frontmost_toggle, build_snapshot,
+        classify_browser_url, effective_state, effective_state_with_highlights,
+        format_last_failure, normalize_browser_host,
     };
 
-    fn enabled(ids: &[&str]) -> BTreeSet<String> {
-        ids.iter().map(|id| (*id).to_owned()).collect()
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
     }
 
     fn app(bundle_id: &str, name: &str) -> AppInfo {
@@ -439,75 +593,106 @@ mod tests {
     }
 
     #[test]
-    fn app_state_labels_match_design() {
+    fn app_state_labels_icons_and_actions_match_spec() {
+        assert_eq!(AppState::ALL.len(), 5);
+        assert_eq!(STATUS_ITEM_RESTING_TOOLTIP, "Slacker");
+        const { assert!(DEFAULT_ICON.is_template) };
+        const { assert!(HIGHLIGHTS_UNAVAILABLE_ICON.is_template) };
+        const { assert!(NEEDS_ATTENTION_ICON.is_template) };
+        assert_eq!(DEFAULT_ICON.symbol_name, "slacker.caret.badge.checkmark");
+        assert_eq!(DEFAULT_ICON.kind(), Some(super::StatusIconKind::Checkmark));
+        assert_eq!(
+            HIGHLIGHTS_UNAVAILABLE_ICON.symbol_name,
+            "slacker.caret.badge.xmark"
+        );
+        assert_eq!(
+            HIGHLIGHTS_UNAVAILABLE_ICON.kind(),
+            Some(super::StatusIconKind::Xmark)
+        );
+        assert_eq!(
+            NEEDS_ATTENTION_ICON.symbol_name,
+            "slacker.caret.badge.warning"
+        );
+        assert_eq!(
+            NEEDS_ATTENTION_ICON.kind(),
+            Some(super::StatusIconKind::Warning)
+        );
+        assert_eq!(
+            NEEDS_ATTENTION_ICON.accessibility_description,
+            "Slacker — attention needed"
+        );
+
         assert_eq!(AppState::Ready.label(), "Ready");
+        assert_eq!(AppState::Ready.icon_appearance(), DEFAULT_ICON);
+        assert_eq!(AppState::Ready.action(), None);
+
+        assert_eq!(
+            AppState::HighlightsUnavailable.label(),
+            "Highlights unavailable"
+        );
+        assert_eq!(
+            AppState::HighlightsUnavailable.icon_appearance(),
+            HIGHLIGHTS_UNAVAILABLE_ICON
+        );
+        assert_eq!(AppState::HighlightsUnavailable.action(), None);
+
         assert_eq!(
             AppState::AccessibilityNeeded.label(),
             "Accessibility permission needed"
         );
         assert_eq!(
+            AppState::AccessibilityNeeded.icon_appearance(),
+            NEEDS_ATTENTION_ICON
+        );
+        assert_eq!(
+            AppState::AccessibilityNeeded.action(),
+            Some(StateLineAction::OpenAccessibilitySettings)
+        );
+
+        assert_eq!(
             AppState::ClaudeNotConfigured.label(),
             "Claude not configured"
         );
-        assert_eq!(AppState::Preparing.label(), "Preparing");
-        assert_eq!(AppState::HotkeyUnavailable.label(), "Hotkey unavailable");
         assert_eq!(
-            AppState::HighlightsUnavailable.label(),
-            "Highlights unavailable"
+            AppState::ClaudeNotConfigured.icon_appearance(),
+            NEEDS_ATTENTION_ICON
         );
-        assert_eq!(AppState::Waiting.label(), "Waiting");
+        assert_eq!(
+            AppState::ClaudeNotConfigured.action(),
+            Some(StateLineAction::OpenModelBackendSettings)
+        );
+
+        assert_eq!(
+            AppState::AppleIntelligenceUnavailable.label(),
+            "Apple Intelligence unavailable"
+        );
+        assert_eq!(
+            AppState::AppleIntelligenceUnavailable.icon_appearance(),
+            NEEDS_ATTENTION_ICON
+        );
+        assert_eq!(
+            AppState::AppleIntelligenceUnavailable.action(),
+            Some(StateLineAction::OpenModelBackendSettings)
+        );
     }
 
     #[test]
-    fn highlights_unavailable_state_precedence_and_icon() {
-        const { assert!(HIGHLIGHTS_UNAVAILABLE_ICON.is_template) };
-        assert_eq!(
-            AppState::HighlightsUnavailable.icon_appearance(),
-            HIGHLIGHTS_UNAVAILABLE_ICON
-        );
-        assert_eq!(AppState::Ready.icon_appearance(), DEFAULT_ICON);
-
+    fn effective_state_precedence_matches_spec_and_adr_0016() {
         assert_eq!(
             effective_state_with_highlights(
                 AppState::Ready,
-                TrustStatus::Trusted,
-                HighlightsAvailability::Unavailable,
-            ),
-            AppState::HighlightsUnavailable
-        );
-        assert_eq!(
-            effective_state_with_highlights(
-                AppState::HotkeyUnavailable,
-                TrustStatus::Trusted,
-                HighlightsAvailability::Unavailable,
-            ),
-            AppState::HighlightsUnavailable
-        );
-        assert_eq!(
-            effective_state_with_highlights(
-                AppState::HotkeyUnavailable,
                 TrustStatus::Trusted,
                 HighlightsAvailability::Available,
             ),
-            AppState::HotkeyUnavailable
+            AppState::Ready
         );
         assert_eq!(
             effective_state_with_highlights(
                 AppState::Ready,
-                TrustStatus::Untrusted,
-                HighlightsAvailability::Unavailable,
-            ),
-            AppState::AccessibilityNeeded,
-            "missing Accessibility trust takes priority over missing bounds"
-        );
-        assert_eq!(
-            effective_state_with_highlights(
-                AppState::Preparing,
                 TrustStatus::Trusted,
                 HighlightsAvailability::Unavailable,
             ),
-            AppState::Preparing,
-            "Preparing takes priority over missing bounds"
+            AppState::HighlightsUnavailable
         );
         assert_eq!(
             effective_state_with_highlights(
@@ -515,22 +700,51 @@ mod tests {
                 TrustStatus::Trusted,
                 HighlightsAvailability::Unavailable,
             ),
-            AppState::ClaudeNotConfigured,
-            "ClaudeNotConfigured takes priority over missing bounds"
+            AppState::ClaudeNotConfigured
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::AppleIntelligenceUnavailable,
+                TrustStatus::Trusted,
+                HighlightsAvailability::Unavailable,
+            ),
+            AppState::AppleIntelligenceUnavailable
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::ClaudeNotConfigured,
+                TrustStatus::Untrusted,
+                HighlightsAvailability::Unavailable,
+            ),
+            AppState::AccessibilityNeeded
+        );
+        assert_eq!(
+            effective_state_with_highlights(
+                AppState::AppleIntelligenceUnavailable,
+                TrustStatus::Untrusted,
+                HighlightsAvailability::Available,
+            ),
+            AppState::AccessibilityNeeded
+        );
+        assert_eq!(
+            effective_state(AppState::AccessibilityNeeded, TrustStatus::Trusted),
+            AppState::Ready
         );
     }
 
     #[test]
-    fn flash_styles_expose_template_appearances() {
-        const { assert!(DEFAULT_ICON.is_template) };
-        for style in FlashStyle::ALL {
-            let appearance = style.appearance();
-            assert!(appearance.is_template);
-            assert_ne!(appearance.symbol_name, "");
-            assert_ne!(appearance.fallback_title, "");
-            assert_ne!(appearance.accessibility_description, "");
-            assert_ne!(style.label(), "");
-        }
+    fn flash_style_contains_only_copied_template_appearance() {
+        assert_eq!(FlashStyle::ALL, [FlashStyle::Copied]);
+        let appearance = FlashStyle::Copied.appearance();
+        assert!(appearance.is_template);
+        assert_eq!(appearance.symbol_name, "slacker.caret.badge.clipboard");
+        assert_eq!(appearance.kind(), Some(super::StatusIconKind::Clipboard));
+        assert_eq!(appearance.fallback_title, "C");
+        assert_eq!(
+            appearance.accessibility_description,
+            "Slacker — copied to clipboard"
+        );
+        assert_eq!(FlashStyle::Copied.label(), "Copied");
     }
 
     #[test]
@@ -539,38 +753,6 @@ mod tests {
         assert!(!AppEnabled::Disabled.is_enabled());
         assert_eq!(AppEnabled::Enabled.toggled(), AppEnabled::Disabled);
         assert_eq!(AppEnabled::Disabled.toggled(), AppEnabled::Enabled);
-    }
-
-    #[test]
-    fn effective_state_tracks_accessibility_trust() {
-        assert_eq!(
-            effective_state(AppState::Ready, TrustStatus::Trusted),
-            AppState::Ready
-        );
-        assert_eq!(
-            effective_state(AppState::Ready, TrustStatus::Untrusted),
-            AppState::AccessibilityNeeded
-        );
-        assert_eq!(
-            effective_state(AppState::ClaudeNotConfigured, TrustStatus::Untrusted),
-            AppState::AccessibilityNeeded
-        );
-        assert_eq!(
-            effective_state(AppState::AccessibilityNeeded, TrustStatus::Trusted),
-            AppState::Ready
-        );
-        assert_eq!(
-            effective_state(AppState::Preparing, TrustStatus::Trusted),
-            AppState::Preparing
-        );
-        assert_eq!(
-            effective_state(AppState::HotkeyUnavailable, TrustStatus::Trusted),
-            AppState::HotkeyUnavailable
-        );
-        assert_eq!(
-            effective_state(AppState::Waiting, TrustStatus::Trusted),
-            AppState::Waiting
-        );
     }
 
     #[test]
@@ -585,15 +767,76 @@ mod tests {
     }
 
     #[test]
-    fn frontmost_toggle_excludes_own_bundle_and_reflects_enabled_state() {
+    fn normalize_browser_host_lowercases_and_strips_www() {
+        assert_eq!(
+            normalize_browser_host("  WWW.GitHub.COM. "),
+            Some(String::from("github.com"))
+        );
+        assert_eq!(
+            normalize_browser_host("docs.example.com"),
+            Some(String::from("docs.example.com"))
+        );
+        assert_eq!(normalize_browser_host("www."), None);
+        assert_eq!(normalize_browser_host("   "), None);
+        assert_eq!(normalize_browser_host("github.com/path"), None);
+        assert_eq!(normalize_browser_host("github.com:443"), None);
+    }
+
+    #[test]
+    fn classify_browser_url_distinguishes_hosts_non_hosts_and_unreadable() {
+        assert_eq!(
+            classify_browser_url("https://www.github.com/openai/codex?tab=1"),
+            ActiveBrowserPage::Host(String::from("github.com"))
+        );
+        assert_eq!(
+            classify_browser_url("http://user:pass@Docs.Example.com:8080/guide#top"),
+            ActiveBrowserPage::Host(String::from("docs.example.com"))
+        );
+        assert_eq!(
+            classify_browser_url("github.com/settings"),
+            ActiveBrowserPage::Host(String::from("github.com"))
+        );
+        assert_eq!(
+            classify_browser_url("chrome://settings"),
+            ActiveBrowserPage::NonHost(String::from("chrome://settings"))
+        );
+        assert_eq!(
+            classify_browser_url("about:blank"),
+            ActiveBrowserPage::NonHost(String::from("about:blank"))
+        );
+        assert_eq!(
+            classify_browser_url("file:///Users/test/doc.html"),
+            ActiveBrowserPage::NonHost(String::from("file:///Users/test/doc.html"))
+        );
+        assert_eq!(classify_browser_url("   "), ActiveBrowserPage::Unreadable);
+        assert_eq!(
+            classify_browser_url("not a url"),
+            ActiveBrowserPage::Unreadable
+        );
+        assert_eq!(
+            classify_browser_url("ftp://example.com/file"),
+            ActiveBrowserPage::Unreadable
+        );
+        assert_eq!(
+            classify_browser_url("日本語.example.com/page"),
+            ActiveBrowserPage::Host(String::from("日本語.example.com"))
+        );
+        assert_eq!(
+            classify_browser_url("héllo🎉"),
+            ActiveBrowserPage::Unreadable
+        );
+    }
+
+    #[test]
+    fn frontmost_toggle_is_bare_name_and_excludes_own_bundle() {
         let slack = app("com.tinyspeck.slackmacgap", "Slack");
         let self_app = app("com.example.slacker", "Slacker");
-        let enabled_set = enabled(&["com.tinyspeck.slackmacgap"]);
+        let enabled_set = set(&["com.tinyspeck.slackmacgap"]);
 
         let toggle =
             build_frontmost_toggle(Some(&slack), &enabled_set, Some("com.example.slacker"))
                 .expect("Slack should produce a frontmost toggle");
-        assert_eq!(toggle.title, "Enable for Slack");
+        assert_eq!(toggle.title, "Slack");
         assert_eq!(toggle.bundle_id, "com.tinyspeck.slackmacgap");
         assert_eq!(toggle.enabled, AppEnabled::Enabled);
 
@@ -608,66 +851,101 @@ mod tests {
     }
 
     #[test]
-    fn app_menu_entries_combine_running_and_enabled_non_running_apps() {
-        let running = vec![
-            app("com.tinyspeck.slackmacgap", "Slack"),
-            app("com.apple.Notes", "Notes"),
-            app("com.example.slacker", "Slacker"),
-            app("com.tinyspeck.slackmacgap", ""), // duplicate with empty name
-            app("   ", "Blank"),
-        ];
-        let enabled_set = enabled(&[
-            "com.tinyspeck.slackmacgap",
-            "com.apple.mail",
-            "com.example.slacker",
-        ]);
+    fn browser_host_row_covers_enabled_excluded_non_host_and_hidden() {
+        let chrome = app("com.google.Chrome", "Google Chrome");
+        let enabled_chrome = set(&["com.google.Chrome"]);
+        let empty = set(&[]);
+        let excluded_docs = set(&["docs.example.com"]);
 
-        let entries = build_app_menu_entries(&running, &enabled_set, Some("com.example.slacker"));
+        let chrome_on =
+            build_frontmost_toggle(Some(&chrome), &enabled_chrome, Some("com.example.slacker"));
+        let chrome_off = build_frontmost_toggle(Some(&chrome), &empty, Some("com.example.slacker"));
+
+        let github = ActiveBrowserPage::Host(String::from("github.com"));
+        let docs = ActiveBrowserPage::Host(String::from("docs.example.com"));
+        let settings = ActiveBrowserPage::NonHost(String::from("chrome://settings"));
+
         assert_eq!(
-            entries,
-            vec![
-                AppMenuEntry {
-                    bundle_id: String::from("com.apple.Notes"),
-                    title: String::from("Notes"),
-                    enabled: AppEnabled::Disabled,
-                    running: AppRunning::Running,
-                },
-                AppMenuEntry {
-                    bundle_id: String::from("com.tinyspeck.slackmacgap"),
-                    title: String::from("Slack"),
-                    enabled: AppEnabled::Enabled,
-                    running: AppRunning::Running,
-                },
-                AppMenuEntry {
-                    bundle_id: String::from("com.apple.mail"),
-                    title: String::from("com.apple.mail"),
-                    enabled: AppEnabled::Enabled,
-                    running: AppRunning::NotRunning,
-                },
-            ]
+            build_browser_host_row(chrome_on.as_ref(), Some(&github), &excluded_docs),
+            Some(BrowserHostRow::Toggle {
+                host: String::from("github.com"),
+                enabled: AppEnabled::Enabled,
+            })
+        );
+        assert_eq!(
+            build_browser_host_row(chrome_on.as_ref(), Some(&docs), &excluded_docs),
+            Some(BrowserHostRow::Toggle {
+                host: String::from("docs.example.com"),
+                enabled: AppEnabled::Disabled,
+            })
+        );
+        assert_eq!(
+            build_browser_host_row(chrome_on.as_ref(), Some(&settings), &excluded_docs),
+            Some(BrowserHostRow::NonHost {
+                title: String::from(NON_HOST_PAGE_LABEL),
+            })
+        );
+        assert_eq!(
+            build_browser_host_row(
+                chrome_on.as_ref(),
+                Some(&ActiveBrowserPage::Unreadable),
+                &excluded_docs
+            ),
+            None
+        );
+        assert_eq!(
+            build_browser_host_row(chrome_on.as_ref(), None, &excluded_docs),
+            None
+        );
+        assert_eq!(
+            build_browser_host_row(chrome_off.as_ref(), Some(&github), &excluded_docs),
+            None
+        );
+        assert_eq!(
+            build_browser_host_row(None, Some(&github), &excluded_docs),
+            None
         );
     }
 
     #[test]
-    fn snapshot_reflects_untrusted_state_and_failure_label() {
-        let running = vec![app("com.apple.TextEdit", "TextEdit")];
-        let enabled_set = enabled(&["com.apple.TextEdit"]);
+    fn snapshot_reflects_untrusted_state_failure_and_browser_host() {
+        let chrome = app("com.google.Chrome", "Google Chrome");
+        let enabled_set = set(&["com.google.Chrome"]);
+        let excluded_hosts = set(&["docs.example.com"]);
+        let page = ActiveBrowserPage::Host(String::from("docs.example.com"));
+
         let snapshot = build_snapshot(&SnapshotInput {
             requested_state: AppState::ClaudeNotConfigured,
             trust: TrustStatus::Untrusted,
+            highlights: HighlightsAvailability::Unavailable,
             last_failure: Some("helper failed"),
-            frontmost: Some(&running[0]),
-            running_apps: &running,
+            frontmost: Some(&chrome),
+            browser_page: Some(&page),
             enabled_ids: &enabled_set,
+            excluded_hosts: &excluded_hosts,
             own_bundle_id: Some("com.example.slacker"),
         });
 
+        assert_eq!(snapshot.state, AppState::AccessibilityNeeded);
         assert_eq!(snapshot.state_line, "Accessibility permission needed");
+        assert_eq!(
+            snapshot.state_action,
+            Some(StateLineAction::OpenAccessibilitySettings)
+        );
         assert_eq!(
             snapshot.last_failure_line.as_deref(),
             Some("Last failure: helper failed")
         );
-        assert!(snapshot.frontmost_toggle.is_some());
-        assert_eq!(snapshot.apps.len(), 1);
+        assert_eq!(
+            snapshot.frontmost_toggle.as_ref().map(|t| t.title.as_str()),
+            Some("Google Chrome")
+        );
+        assert_eq!(
+            snapshot.browser_host,
+            Some(BrowserHostRow::Toggle {
+                host: String::from("docs.example.com"),
+                enabled: AppEnabled::Disabled,
+            })
+        );
     }
 }

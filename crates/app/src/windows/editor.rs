@@ -12,19 +12,35 @@ use nsh_platform_macos::{
 };
 use slacker_ui::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView};
 
+#[expect(
+    dead_code,
+    reason = "standalone editor window kept until its launch path is wired"
+)]
 const EDITOR_TITLE: &str = "Slacker";
 
+#[expect(
+    dead_code,
+    reason = "standalone editor window kept until its launch path is wired"
+)]
 struct LiveEditor {
     window: Retained<NSWindow>,
     app_view: Rc<AppView>,
 }
 
 /// Lazy single-instance standalone editor window hosting [`EditorView`].
+#[expect(
+    dead_code,
+    reason = "standalone editor window kept until its launch path is wired"
+)]
 pub(crate) struct EditorWindow {
     mtm: MainThreadMarker,
     live: RefCell<Option<LiveEditor>>,
 }
 
+#[expect(
+    dead_code,
+    reason = "standalone editor window kept until its launch path is wired"
+)]
 impl EditorWindow {
     /// Creates a lazy single-instance editor window controller on the main thread.
     pub(crate) const fn new(mtm: MainThreadMarker) -> Self {
