@@ -105,6 +105,7 @@ Every row has a matching kebab-case fixture in `crates/test/src/fixtures.rs` (re
 ## Related
 
 - [design.md](../../design.md)
+- [settings.md](settings.md)
 - [0002: Use Carbon RegisterEventHotKey for the global hotkey](../../decisions/0002-carbon-hotkey.md)
 - [0004: Stay with Rust, and prefer NSH when more UI is needed](../../decisions/0004-rust-and-nsh-for-further-ui.md)
 - [0006: Edit rich drafts with AX caret-keys, and show fallbacks in an NSH floating panel](../../decisions/0006-rich-draft-caret-keys-and-fix-panel.md)

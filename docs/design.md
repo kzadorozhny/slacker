@@ -22,7 +22,7 @@ UI surfaces stay decoupled from Accessibility and model-backend internals, inter
 - **Menu bar:** Background menu bar presence ([menu-bar.md](specs/ui/menu-bar.md)) showing current state, unavailable-highlights/failure notices, frontmost-app and active browser-host toggles, live Accessibility trust status, and direct access to `Apps & Permissions`, settings, and quit.
 - **Editor window:** Standalone writing and review window opened from the menu bar ([0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md)).
 - **Active-editor overlays:** Transparent click-through underlines ([active-editor-overlay.md](specs/ui/active-editor-overlay.md)) over issues in opted-in external fields, paired with non-activating suggestion popups ([fix-panel.md](specs/ui/fix-panel.md)) driven by pointer or global-hotkey keyboard navigation — explicitly no floating field button or badge ([0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md)).
-- **Settings window:** Single-instance preferences window for general behavior, model backend selection, per-app opt-in, excluded browser hosts, and permission status ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
+- **Settings window:** Single-instance preferences window ([settings.md](specs/ui/settings.md)) for general behavior, model backend selection, per-app opt-in, excluded browser hosts, and permission status ([0004](decisions/0004-rust-and-nsh-for-further-ui.md)).
 
 ### Active-Editor Flow
 
@@ -76,4 +76,5 @@ Pure UI components are isolated from macOS host, Accessibility, and model-backen
 - [active-editor-overlay.md](specs/ui/active-editor-overlay.md)
 - [fix-panel.md](specs/ui/fix-panel.md)
 - [menu-bar.md](specs/ui/menu-bar.md)
+- [settings.md](specs/ui/settings.md)
 - [slack-composer.md](findings/slack-composer.md)

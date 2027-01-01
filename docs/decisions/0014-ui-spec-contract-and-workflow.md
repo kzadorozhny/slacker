@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-27
 - **Depends on:** [0004](0004-rust-and-nsh-for-further-ui.md), [0010](0010-three-tier-visual-testing-and-ui-crate.md), [0013](0013-storybook-and-tier3-app-test-hook.md)
-- **Related:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0011](0011-workspace-crate-naming.md), [design.md](../design.md), [fix-panel.md](../specs/ui/fix-panel.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md), [menu-bar.md](../specs/ui/menu-bar.md)
+- **Related:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0011](0011-workspace-crate-naming.md), [design.md](../design.md), [fix-panel.md](../specs/ui/fix-panel.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
 
 ## Context
 
