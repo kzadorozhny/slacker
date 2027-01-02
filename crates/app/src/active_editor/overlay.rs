@@ -110,6 +110,147 @@ pub(crate) struct OverlayState {
     active: Option<ActiveOverlay>,
 }
 
+/// Result of incrementally updating active overlay state after a text change.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TextChangeOutcome {
+    pub(crate) action: OverlayAction,
+    pub(crate) needs_reposition: bool,
+}
+
+/// Result of shifting existing suggestion spans across a single contiguous UTF-16 edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdjustedSuggestions {
+    pub(crate) suggestions: Vec<SuggestionSpan>,
+    pub(crate) index_map: Vec<Option<usize>>,
+    pub(crate) shifted_any: bool,
+}
+
+const fn is_high_surrogate(unit: u16) -> bool {
+    matches!(unit, 0xD800..=0xDBFF)
+}
+
+const fn is_low_surrogate(unit: u16) -> bool {
+    matches!(unit, 0xDC00..=0xDFFF)
+}
+
+const fn is_utf16_whitespace(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x0020 | 0x0009 | 0x000A | 0x000D | 0x00A0 | 0x2028 | 0x2029
+    )
+}
+
+fn minimal_utf16_edit(old_units: &[u16], new_units: &[u16]) -> Option<(usize, usize, usize)> {
+    let mut prefix = 0;
+    while let (Some(&old_u), Some(&new_u)) = (old_units.get(prefix), new_units.get(prefix))
+        && old_u == new_u
+    {
+        prefix += 1;
+    }
+    if prefix > 0
+        && old_units
+            .get(prefix - 1)
+            .copied()
+            .is_some_and(is_high_surrogate)
+    {
+        prefix -= 1;
+    }
+    if prefix == old_units.len() && prefix == new_units.len() {
+        return None;
+    }
+
+    let max_suffix = old_units.len().min(new_units.len()).saturating_sub(prefix);
+    let mut suffix = 0;
+    while suffix < max_suffix {
+        let old_idx = old_units.len() - 1 - suffix;
+        let new_idx = new_units.len() - 1 - suffix;
+        if old_units.get(old_idx) == new_units.get(new_idx) {
+            suffix += 1;
+        } else {
+            break;
+        }
+    }
+    if suffix > 0
+        && old_units
+            .get(old_units.len() - suffix)
+            .copied()
+            .is_some_and(is_low_surrogate)
+    {
+        suffix -= 1;
+    }
+
+    Some((prefix, old_units.len() - suffix, new_units.len() - suffix))
+}
+
+/// Keeps untouched suggestions before and after a single contiguous UTF-16 edit,
+/// shifting trailing offsets and paragraph indices while dropping touched spans.
+///
+/// Returns `None` when `old_text` and `live_text` are identical in UTF-16.
+pub(crate) fn adjust_suggestions_for_text_edit(
+    suggestions: &[SuggestionSpan],
+    old_text: &str,
+    live_text: &str,
+) -> Option<AdjustedSuggestions> {
+    let old_units: Vec<u16> = old_text.encode_utf16().collect();
+    let new_units: Vec<u16> = live_text.encode_utf16().collect();
+    let (edit_start, old_edit_end, new_edit_end) = minimal_utf16_edit(&old_units, &new_units)?;
+
+    let old_slice = old_units.get(edit_start..old_edit_end).unwrap_or_default();
+    let new_slice = new_units.get(edit_start..new_edit_end).unwrap_or_default();
+    let inserted_starts_ws = new_slice.first().copied().is_some_and(is_utf16_whitespace);
+    let edit_ends_ws = new_slice.last().copied().is_some_and(is_utf16_whitespace)
+        || (new_slice.is_empty() && old_slice.last().copied().is_some_and(is_utf16_whitespace));
+    let old_newlines = old_slice.iter().filter(|&&unit| unit == 0x000A).count();
+    let new_newlines = new_slice.iter().filter(|&&unit| unit == 0x000A).count();
+
+    let mut adjusted = Vec::with_capacity(suggestions.len());
+    let mut index_map = Vec::with_capacity(suggestions.len());
+    let mut shifted_any = false;
+
+    for span in suggestions {
+        let strictly_before = span.end_utf16 < edit_start
+            || (span.end_utf16 == edit_start && old_edit_end == edit_start && inserted_starts_ws);
+        let strictly_after =
+            span.start_utf16 > old_edit_end || (span.start_utf16 == old_edit_end && edit_ends_ws);
+
+        if strictly_before {
+            index_map.push(Some(adjusted.len()));
+            adjusted.push(span.clone());
+        } else if strictly_after {
+            let shifted_start = span
+                .start_utf16
+                .checked_sub(old_edit_end)
+                .and_then(|v| v.checked_add(new_edit_end));
+            let shifted_end = span
+                .end_utf16
+                .checked_sub(old_edit_end)
+                .and_then(|v| v.checked_add(new_edit_end));
+            if let (Some(start_utf16), Some(end_utf16)) = (shifted_start, shifted_end) {
+                let mut shifted = span.clone();
+                shifted.start_utf16 = start_utf16;
+                shifted.end_utf16 = end_utf16;
+                shifted.paragraph_index = span
+                    .paragraph_index
+                    .saturating_sub(old_newlines)
+                    .saturating_add(new_newlines);
+                index_map.push(Some(adjusted.len()));
+                adjusted.push(shifted);
+                shifted_any = true;
+            } else {
+                index_map.push(None);
+            }
+        } else {
+            index_map.push(None);
+        }
+    }
+
+    Some(AdjustedSuggestions {
+        suggestions: adjusted,
+        index_map,
+        shifted_any,
+    })
+}
+
 impl OverlayState {
     pub(crate) fn new() -> Self {
         Self { active: None }
@@ -248,15 +389,91 @@ impl OverlayState {
         }
     }
 
-    /// Clears underlines immediately when the active field's text changes.
-    pub(crate) fn on_text_changed(&mut self, field_id: u64, live_text: &str) -> OverlayAction {
-        let should_clear = self.active.as_ref().is_some_and(|overlay| {
-            overlay.field_id == field_id && overlay.checked_text != live_text
-        });
-        if should_clear {
-            self.clear()
-        } else {
-            OverlayAction::NoChange
+    /// Drops underlines touched by a text change while preserving untouched spans before
+    /// the edit and shifting offsets for untouched spans after the edit.
+    pub(crate) fn on_text_changed(&mut self, field_id: u64, live_text: &str) -> TextChangeOutcome {
+        let Some(overlay) = self.active.as_mut() else {
+            return TextChangeOutcome {
+                action: OverlayAction::NoChange,
+                needs_reposition: false,
+            };
+        };
+        if overlay.field_id != field_id {
+            return TextChangeOutcome {
+                action: OverlayAction::NoChange,
+                needs_reposition: false,
+            };
+        }
+        let Some(adjusted) = adjust_suggestions_for_text_edit(
+            &overlay.suggestions,
+            &overlay.checked_text,
+            live_text,
+        ) else {
+            return TextChangeOutcome {
+                action: OverlayAction::NoChange,
+                needs_reposition: false,
+            };
+        };
+        if adjusted.suggestions.is_empty() {
+            return TextChangeOutcome {
+                action: self.clear(),
+                needs_reposition: false,
+            };
+        }
+
+        let was_visible = !overlay.segments.is_empty();
+        let mut kept_segments = Vec::with_capacity(overlay.segments.len());
+        for segment in &overlay.segments {
+            if let Some(Some(new_idx)) = adjusted.index_map.get(segment.span_index).copied() {
+                let mut remapped = segment.clone();
+                remapped.span_index = new_idx;
+                kept_segments.push(remapped);
+            }
+        }
+
+        live_text.clone_into(&mut overlay.checked_text);
+        overlay.suggestions = adjusted.suggestions;
+        let new_frame = compute_overlay_frame(overlay.visible_frame, &kept_segments);
+
+        if adjusted.shifted_any {
+            overlay.segments = kept_segments;
+            overlay.overlay_frame = new_frame;
+            let action = if overlay.segments.is_empty() && was_visible {
+                OverlayAction::Hide
+            } else {
+                OverlayAction::NoChange
+            };
+            return TextChangeOutcome {
+                action,
+                needs_reposition: true,
+            };
+        }
+
+        if kept_segments.is_empty() {
+            return TextChangeOutcome {
+                action: self.clear(),
+                needs_reposition: false,
+            };
+        }
+        if overlay.segments == kept_segments && overlay.overlay_frame == new_frame {
+            return TextChangeOutcome {
+                action: OverlayAction::NoChange,
+                needs_reposition: false,
+            };
+        }
+
+        overlay.segments = kept_segments;
+        overlay.overlay_frame = new_frame;
+        let action = match new_frame {
+            Some(frame) => OverlayAction::Show {
+                frame,
+                segments: overlay.segments.clone(),
+            },
+            None => OverlayAction::Hide,
+        };
+        TextChangeOutcome {
+            action,
+            needs_reposition: false,
         }
     }
 
@@ -914,10 +1131,12 @@ impl UnderlineOverlay {
         Some(availability)
     }
 
-    /// Clears underlines immediately when the active field's text diverges from what was checked.
-    pub(crate) fn on_text_changed(&mut self, field_id: u64, live_text: &str) {
-        let action = self.state.on_text_changed(field_id, live_text);
-        self.apply_action(action);
+    /// Updates active underlines after a text change and returns `true` when any
+    /// surviving trailing spans shifted offsets and need a bounds reposition.
+    pub(crate) fn on_text_changed(&mut self, field_id: u64, live_text: &str) -> bool {
+        let outcome = self.state.on_text_changed(field_id, live_text);
+        self.apply_action(outcome.action);
+        outcome.needs_reposition
     }
 
     /// Clears underlines immediately on app switch.
@@ -1345,8 +1564,20 @@ mod tests {
         assert_eq!(state.active_segments()[0].screen_rect.x, 150.0);
 
         // Text change clears immediately.
-        assert_eq!(state.on_text_changed(7, "teh cat"), OverlayAction::NoChange);
-        assert_eq!(state.on_text_changed(7, "the cat"), OverlayAction::Hide);
+        assert_eq!(
+            state.on_text_changed(7, "teh cat"),
+            TextChangeOutcome {
+                action: OverlayAction::NoChange,
+                needs_reposition: false,
+            }
+        );
+        assert_eq!(
+            state.on_text_changed(7, "the cat"),
+            TextChangeOutcome {
+                action: OverlayAction::Hide,
+                needs_reposition: false,
+            }
+        );
         assert!(!state.is_visible());
 
         // App switch clears immediately.
@@ -1519,5 +1750,133 @@ mod tests {
                 UnderlineCategory::Clarity,
             ]
         );
+    }
+
+    #[test]
+    fn on_text_changed_preserves_prefix_and_handles_whitespace_boundary() {
+        let mut state = OverlayState::new();
+        let visible = rect(100.0, 200.0, 300.0, 80.0);
+
+        // Typing after an underline keeps it visible with no redraw or reposition.
+        let single = snapshot(7, "teh cat");
+        let _ = state.apply_suggestions(
+            &single,
+            &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]),
+        );
+        assert_eq!(
+            state.on_text_changed(7, "teh cat ran"),
+            TextChangeOutcome {
+                action: OverlayAction::NoChange,
+                needs_reposition: false,
+            }
+        );
+        assert!(state.is_visible());
+        assert_eq!(state.active_segments().len(), 1);
+        assert!(state.hit_test(115.0, 221.0).is_some());
+
+        // Pressing Space after an underlined word keeps it; appending word chars clears it.
+        let word = snapshot(7, "teh");
+        let _ = state.apply_suggestions(
+            &word,
+            &resolved(visible, vec![rect(110.0, 220.0, 28.0, 16.0)]),
+        );
+        assert_eq!(
+            state.on_text_changed(7, "teh "),
+            TextChangeOutcome {
+                action: OverlayAction::NoChange,
+                needs_reposition: false,
+            }
+        );
+        assert!(state.is_visible());
+        assert_eq!(
+            state.on_text_changed(7, "tehs"),
+            TextChangeOutcome {
+                action: OverlayAction::Hide,
+                needs_reposition: false,
+            }
+        );
+        assert!(!state.is_visible());
+    }
+
+    #[test]
+    fn on_text_changed_shifts_trailing_spans_across_middle_newline_and_overlap_edits() {
+        let mut state = OverlayState::new();
+        let visible = rect(100.0, 200.0, 300.0, 80.0);
+
+        // Typing a new word in the middle keeps spans before and shifts spans after.
+        let long = SuggestionSnapshot {
+            app: app(42, "com.apple.Notes"),
+            field_id: 7,
+            checked_text: String::from("The quik brown fox jumps over teh lazy dog"),
+            kind: DraftKind::Plain,
+            suggestions: vec![
+                SuggestionSpan {
+                    paragraph_index: 0,
+                    start_utf16: 4,
+                    end_utf16: 8,
+                    original: String::from("quik"),
+                    replacement: String::from("quick"),
+                    alternatives: Vec::new(),
+                    category: UnderlineCategory::Spelling,
+                },
+                SuggestionSpan {
+                    paragraph_index: 0,
+                    start_utf16: 30,
+                    end_utf16: 33,
+                    original: String::from("teh"),
+                    replacement: String::from("the"),
+                    alternatives: Vec::new(),
+                    category: UnderlineCategory::Spelling,
+                },
+            ],
+            large_rewrite: None,
+        };
+        let long_bounds = SpanBoundsResult::Resolved {
+            visible_frame: visible,
+            spans: vec![
+                ResolvedSpanBounds {
+                    span_index: 0,
+                    rects: vec![rect(110.0, 220.0, 28.0, 16.0)],
+                    kind: SpanKind::Range,
+                    source: BoundsSource::Range,
+                },
+                ResolvedSpanBounds {
+                    span_index: 1,
+                    rects: vec![rect(210.0, 220.0, 24.0, 16.0)],
+                    kind: SpanKind::Range,
+                    source: BoundsSource::Range,
+                },
+            ],
+            source: BoundsSource::Range,
+        };
+        let _ = state.apply_suggestions(&long, &long_bounds);
+        let middle_outcome =
+            state.on_text_changed(7, "The quik brown very fox jumps over teh lazy dog");
+        assert!(middle_outcome.needs_reposition);
+        assert_eq!(middle_outcome.action, OverlayAction::NoChange);
+        assert_eq!(state.active_suggestions().len(), 2);
+        assert_eq!(state.active_suggestions()[0].start_utf16, 4);
+        assert_eq!(state.active_suggestions()[0].end_utf16, 8);
+        assert_eq!(state.active_suggestions()[1].start_utf16, 35);
+        assert_eq!(state.active_suggestions()[1].end_utf16, 38);
+        assert_eq!(state.active_suggestions()[1].paragraph_index, 0);
+
+        // Pressing Enter before a trailing span increments its paragraph_index.
+        let newline_outcome =
+            state.on_text_changed(7, "The quik brown very\nfox jumps over teh lazy dog");
+        assert!(newline_outcome.needs_reposition);
+        assert_eq!(state.active_suggestions()[0].paragraph_index, 0);
+        assert_eq!(state.active_suggestions()[1].paragraph_index, 1);
+
+        // Editing directly inside the first span drops it while keeping and shifting the second.
+        let edit_first =
+            state.on_text_changed(7, "The quick brown very\nfox jumps over teh lazy dog");
+        assert!(edit_first.needs_reposition);
+        assert_eq!(state.active_suggestions().len(), 1);
+        assert_eq!(state.active_suggestions()[0].original, "teh");
+        assert_eq!(state.active_suggestions()[0].start_utf16, 36);
+        assert_eq!(state.active_suggestions()[0].end_utf16, 39);
+        assert_eq!(state.active_segments().len(), 1);
+        assert_eq!(state.active_segments()[0].span_index, 0);
     }
 }

@@ -41,7 +41,10 @@ use crate::{
             select_field_rewrite_scope,
         },
         observer::ActiveEditorObserver,
-        overlay::{OverlayWindowInfo, UnderlineOverlay, offset_mode_for_snapshot},
+        overlay::{
+            OverlayWindowInfo, UnderlineOverlay, adjust_suggestions_for_text_edit,
+            offset_mode_for_snapshot,
+        },
         soft_ignore::SoftIgnoreTracker,
         writeback::{
             RewriteGuard, WritebackRequest, WritebackResult, apply_utf16_replacement,
@@ -323,6 +326,12 @@ pub(crate) fn remove_ignored_span(
 enum ApplyOrigin {
     Pointer,
     Hotkey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostApplyMode {
+    Pointer,
+    HotkeyUnderlines,
 }
 
 #[derive(Debug, Clone)]
@@ -1176,18 +1185,31 @@ impl ActiveEditorCoordinator {
 
     fn handle_text_changed(&self, field_id: u64, live_text: &str) {
         self.exit_hotkey_mode();
-        self.overlay
+        let needs_reposition = self
+            .overlay
             .borrow_mut()
             .on_text_changed(field_id, live_text);
+        if needs_reposition {
+            self.pending_reposition.set(true);
+        }
         self.fix_panel.on_target_text_changed(field_id, live_text);
         let mut active = self.active_snapshot.borrow_mut();
-        if active
-            .as_ref()
-            .is_some_and(|s| s.field_id == field_id && !equal_utf16(&s.checked_text, live_text))
+        if let Some(snapshot) = active.as_mut()
+            && snapshot.field_id == field_id
+            && let Some(adjusted) = adjust_suggestions_for_text_edit(
+                &snapshot.suggestions,
+                &snapshot.checked_text,
+                live_text,
+            )
         {
-            *active = None;
-            self.status_menu
-                .set_highlights_availability(HighlightsAvailability::Available);
+            if adjusted.suggestions.is_empty() {
+                *active = None;
+                self.status_menu
+                    .set_highlights_availability(HighlightsAvailability::Available);
+            } else {
+                snapshot.suggestions = adjusted.suggestions;
+                live_text.clone_into(&mut snapshot.checked_text);
+            }
         }
     }
 
@@ -1557,8 +1579,12 @@ impl ActiveEditorCoordinator {
 
     fn handle_apply(self: &Rc<Self>, suggestion: &SuggestionContent) {
         let rewrite_ctx = self.active_rewrite_context.borrow_mut().take();
-        let was_underlines =
-            rewrite_ctx.is_none() && self.hotkey_session.borrow().is_underlines_mode();
+        let post_apply_mode =
+            if rewrite_ctx.is_none() && self.hotkey_session.borrow().is_underlines_mode() {
+                PostApplyMode::HotkeyUnderlines
+            } else {
+                PostApplyMode::Pointer
+            };
         let origin = if self.hotkey_session.borrow().is_active() {
             ApplyOrigin::Hotkey
         } else {
@@ -1627,7 +1653,7 @@ impl ActiveEditorCoordinator {
         };
 
         let request = WritebackRequest {
-            app: target_app.clone(),
+            app: target_app,
             field_id,
             kind: target_kind,
             checked_text,
@@ -1638,14 +1664,13 @@ impl ActiveEditorCoordinator {
         self.set_hotkey_tap_mode(InterceptMode::Paused);
         match execute_writeback(&field, &request) {
             WritebackResult::Applied | WritebackResult::Unchanged => {
-                if was_underlines && let Some(snapshot) = maybe_snapshot {
-                    self.advance_hotkey_underlines_after_apply(
+                if let Some(snapshot) = maybe_snapshot {
+                    self.advance_underlines_after_apply(
                         &field,
-                        &target_app,
-                        field_id,
                         &snapshot,
                         suggestion,
                         corrected_text,
+                        post_apply_mode,
                     );
                 } else {
                     self.finish_applied_write(field_id, corrected_text);
@@ -1688,15 +1713,15 @@ impl ActiveEditorCoordinator {
         self.show_fallback(anchor, content);
     }
 
-    fn advance_hotkey_underlines_after_apply(
-        &self,
+    fn advance_underlines_after_apply(
+        self: &Rc<Self>,
         field: &AXUIElement,
-        target_app: &AppInstance,
-        field_id: u64,
         snapshot: &SuggestionSnapshot,
         suggestion: &SuggestionContent,
         corrected_text: String,
+        mode: PostApplyMode,
     ) {
+        let field_id = snapshot.field_id;
         self.observer
             .borrow_mut()
             .record_applied_text(field_id, corrected_text.clone());
@@ -1713,15 +1738,23 @@ impl ActiveEditorCoordinator {
                 .set_highlights_availability(HighlightsAvailability::Available);
             *self.active_snapshot.borrow_mut() = Some(updated);
             self.exit_hotkey_mode();
+            if mode == PostApplyMode::Pointer {
+                self.poll_and_attach();
+            }
             return;
         }
-        let strategy = strategy_for_instance(target_app);
+        let strategy = strategy_for_instance(&snapshot.app);
         let availability = self
             .overlay
             .borrow_mut()
             .apply_suggestions(field, &updated, strategy);
         self.status_menu.set_highlights_availability(availability);
         *self.active_snapshot.borrow_mut() = Some(updated);
+        if mode == PostApplyMode::Pointer {
+            self.exit_hotkey_mode();
+            self.poll_and_attach();
+            return;
+        }
         let nav = {
             let overlay = self.overlay.borrow();
             build_navigable_underlines(

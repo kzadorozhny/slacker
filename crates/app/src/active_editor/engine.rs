@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// Default pause after an edit before sending changed paragraphs to the backend.
-pub(crate) const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(750);
+pub(crate) const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 /// Default upper bound on cached paragraph corrections.
 const DEFAULT_CACHE_CAPACITY: usize = 256;
 

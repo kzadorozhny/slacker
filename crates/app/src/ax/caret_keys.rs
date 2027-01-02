@@ -33,6 +33,8 @@ use crate::ax::workspace::is_frontmost_bundle;
 
 /// Virtual key code for Backspace/Delete (`kVK_Delete`).
 const KEY_BACKSPACE: CGKeyCode = 0x33;
+/// Virtual key code for Forward Delete (`kVK_ForwardDelete`).
+const KEY_FORWARD_DELETE: CGKeyCode = 0x75;
 /// UTF-16 code unit for Chromium's embedded-object placeholder (`U+FFFC`).
 const PLACEHOLDER_UNIT: u16 = 0xFFFC;
 /// UTF-16 code unit for zero-width no-break space / BOM (`U+FEFF`).
@@ -143,6 +145,11 @@ pub(crate) struct AlignedText {
     content_end: usize,
     /// Whether `source_text` omitted `U+FFFC` placeholders present in `marker_text`.
     pub(crate) omitted_placeholders: bool,
+    /// Whether `marker_text` omitted structural line breaks present in `source_text`.
+    pub(crate) omitted_line_breaks: bool,
+    /// Sorted, deduplicated raw UTF-16 offsets in `marker_text` where one or more
+    /// structural line breaks from `source_text` were skipped.
+    omitted_break_marker_offsets: Vec<usize>,
 }
 
 impl AlignedText {
@@ -184,6 +191,18 @@ impl AlignedText {
             return Ok((first, first));
         }
         if start >= self.unit_to_marker.len() {
+            if self.omitted_line_breaks
+                && self
+                    .omitted_break_marker_offsets
+                    .contains(&self.content_end)
+            {
+                return Err(RichFallbackReason::StructureGuard {
+                    detail: format!(
+                        "pure insertion after trailing omitted line break at marker offset {}",
+                        self.content_end
+                    ),
+                });
+            }
             return Ok((self.content_end, self.content_end));
         }
         let prev_end = self.unit_to_marker[start - 1] + 1;
@@ -192,6 +211,13 @@ impl AlignedText {
             if marker_units.get(next_start) == Some(&PLACEHOLDER_UNIT) {
                 return Err(RichFallbackReason::EmbeddedObject {
                     range: Some((next_start, next_start + 1)),
+                });
+            }
+            if self.omitted_line_breaks && self.omitted_break_marker_offsets.contains(&next_start) {
+                return Err(RichFallbackReason::StructureGuard {
+                    detail: format!(
+                        "pure insertion at paragraph start (marker offset {next_start}) is ambiguous when line breaks are omitted"
+                    ),
                 });
             }
             return Ok((next_start, next_start));
@@ -206,6 +232,15 @@ impl AlignedText {
     }
 }
 
+/// Which side of a hunk the caret is placed on and which delete key is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteDirection {
+    /// Place caret at `hunk.end` and send Backspace (`kVK_Delete`, `0x33`).
+    Backward,
+    /// Place caret at `hunk.start` and send Forward Delete (`kVK_ForwardDelete`, `0x75`).
+    Forward,
+}
+
 /// One minimal localized edit hunk in raw UTF-16 offsets of `marker_text`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CaretKeysHunk {
@@ -213,10 +248,12 @@ pub(crate) struct CaretKeysHunk {
     pub(crate) start: usize,
     /// End UTF-16 offset in `marker_text`.
     pub(crate) end: usize,
-    /// Number of Backspace presses needed to delete `marker_text[start..end]`.
+    /// Number of delete presses needed to remove `marker_text[start..end]`.
     pub(crate) delete_chars: usize,
-    /// Minimal replacement text typed after the backspaces.
+    /// Minimal replacement text typed after deleting.
     pub(crate) replacement: String,
+    /// Caret anchor side and delete key direction for this hunk.
+    pub(crate) delete_direction: DeleteDirection,
 }
 
 /// Result of verifying `AXValue`/tree text against `marker_text` during a live write.
@@ -267,10 +304,34 @@ pub(crate) fn align_text_to_marker(
         }
     }
 
+    let source_breaks = source_units
+        .iter()
+        .filter(|&&unit| is_structural_unit(unit))
+        .count();
+    let marker_breaks = marker_units
+        .iter()
+        .filter(|&&unit| is_structural_unit(unit))
+        .count();
+    if source_breaks > marker_breaks
+        && let Some(aligned) = try_align(
+            &source_units,
+            &marker_units,
+            PlaceholderMode::AllowOmittedLineBreaks,
+        )
+    {
+        return Ok(aligned);
+    }
+
     let diff = first_utf16_diff(&source_units, &marker_units);
+    let src_unit = diff
+        .and_then(|idx| source_units.get(idx))
+        .map(|u| format!("0x{u:04X}"));
+    let mrk_unit = diff
+        .and_then(|idx| marker_units.get(idx))
+        .map(|u| format!("0x{u:04X}"));
     Err(RichFallbackReason::MarkerOrFocusFailed {
         detail: format!(
-            "source text ({} units) does not align to marker string ({} units, first diff: {diff:?})",
+            "source text ({} units) does not align to marker string ({} units, first diff: {diff:?}, src: {src_unit:?}, mrk: {mrk_unit:?})",
             source_units.len(),
             marker_units.len()
         ),
@@ -282,6 +343,7 @@ enum PlaceholderMode {
     Match,
     AllowOmitted,
     AllowLineBreakSubstituted,
+    AllowOmittedLineBreaks,
 }
 
 fn count_leading_structural(units: &[u16], start: usize) -> usize {
@@ -303,6 +365,8 @@ fn try_align(
     let mut mi = 0;
     let mut content_end = 0;
     let mut skipped_placeholder = false;
+    let mut omitted_line_breaks = false;
+    let mut omitted_break_marker_offsets: Vec<usize> = Vec::new();
 
     loop {
         while source_units.get(si) == Some(&BOM_UNIT) {
@@ -317,6 +381,27 @@ fn try_align(
             while marker_units.get(mi) == Some(&PLACEHOLDER_UNIT) {
                 skipped_placeholder = true;
                 mi += 1;
+            }
+        } else if mode == PlaceholderMode::AllowOmittedLineBreaks {
+            if marker_units.get(mi) == Some(&PLACEHOLDER_UNIT) {
+                skipped_placeholder = true;
+                mi += 1;
+                continue;
+            }
+            if source_units
+                .get(si)
+                .is_some_and(|&unit| is_structural_unit(unit))
+                && !marker_units
+                    .get(mi)
+                    .is_some_and(|&unit| is_structural_unit(unit))
+            {
+                omitted_line_breaks = true;
+                if omitted_break_marker_offsets.last() != Some(&mi) {
+                    omitted_break_marker_offsets.push(mi);
+                }
+                unit_to_marker.push(mi);
+                si += 1;
+                continue;
             }
         } else if mode == PlaceholderMode::AllowLineBreakSubstituted
             && marker_units.get(mi) == Some(&PLACEHOLDER_UNIT)
@@ -351,6 +436,8 @@ fn try_align(
                     unit_to_marker,
                     content_end,
                     omitted_placeholders: skipped_placeholder,
+                    omitted_line_breaks,
+                    omitted_break_marker_offsets,
                 });
             }
             _ => return None,
@@ -435,6 +522,7 @@ pub(crate) fn trim_hunk(orig_units: &[u16], edit: &TextEdit) -> Option<CaretKeys
         end,
         delete_chars,
         replacement,
+        delete_direction: DeleteDirection::Backward,
     })
 }
 
@@ -502,9 +590,36 @@ pub(crate) fn plan_caret_keys_hunks(
         };
         let (start, end) =
             aligned.map_span(trimmed_source.start, trimmed_source.end, &marker_units)?;
+        if aligned.omitted_line_breaks
+            && source_units
+                .get(trimmed_source.start..trimmed_source.end)
+                .is_some_and(|slice| slice.iter().any(|&unit| is_structural_unit(unit)))
+        {
+            return Err(RichFallbackReason::StructureGuard {
+                detail: format!("hunk {start}..{end} crosses an omitted line break"),
+            });
+        }
+        let (start, end, replacement, delete_direction) =
+            if aligned.omitted_line_breaks && aligned.omitted_break_marker_offsets.contains(&end) {
+                adjust_hunk_for_omitted_breaks(
+                    &aligned,
+                    &source_units,
+                    &marker_units,
+                    &trimmed_source,
+                    start,
+                    end,
+                )?
+            } else {
+                (
+                    start,
+                    end,
+                    trimmed_source.replacement,
+                    DeleteDirection::Backward,
+                )
+            };
         let deleted = utf16_slice(&marker_units, start, end);
-        // Never send a backspace solely to strip an invisible U+FEFF BOM.
-        if trimmed_source.replacement.is_empty()
+        // Never send a delete solely to strip an invisible U+FEFF BOM.
+        if replacement.is_empty()
             && !deleted.is_empty()
             && deleted.encode_utf16().all(|unit| unit == BOM_UNIT)
         {
@@ -514,7 +629,8 @@ pub(crate) fn plan_caret_keys_hunks(
             start,
             end,
             delete_chars: deleted.chars().count(),
-            replacement: trimmed_source.replacement,
+            replacement,
+            delete_direction,
         };
         if hunk.start == hunk.end && hunk.replacement.is_empty() {
             continue;
@@ -529,6 +645,62 @@ pub(crate) fn plan_caret_keys_hunks(
     }
 
     Ok(hunks)
+}
+
+/// Avoids placing a collapsed caret on an omitted-break marker offset where Chromium
+/// anchors to the next paragraph's start (`<p2>, offset 0`).
+fn adjust_hunk_for_omitted_breaks(
+    aligned: &AlignedText,
+    source_units: &[u16],
+    marker_units: &[u16],
+    trimmed_source: &CaretKeysHunk,
+    mut start: usize,
+    end: usize,
+) -> Result<(usize, usize, String, DeleteDirection), RichFallbackReason> {
+    let mut replacement = trimmed_source.replacement.clone();
+    if start == end {
+        // Pure insertion right before an omitted break: widen 1 scalar left and use
+        // Forward Delete from strictly inside this paragraph.
+        let mut prev_start = trimmed_source.start.saturating_sub(1);
+        if prev_start < trimmed_source.start
+            && prev_start > 0
+            && source_units
+                .get(prev_start)
+                .copied()
+                .is_some_and(is_low_surrogate)
+            && source_units
+                .get(prev_start - 1)
+                .copied()
+                .is_some_and(is_high_surrogate)
+        {
+            prev_start -= 1;
+        }
+        let can_widen = prev_start < trimmed_source.start
+            && source_units
+                .get(prev_start..trimmed_source.start)
+                .is_some_and(|slice| {
+                    !slice.is_empty() && !slice.iter().any(|&unit| is_structural_unit(unit))
+                });
+        if !can_widen {
+            return Err(RichFallbackReason::StructureGuard {
+                detail: format!(
+                    "pure insertion before omitted line break at marker offset {end} cannot widen left"
+                ),
+            });
+        }
+        let (widened_start, _) = aligned.map_span(prev_start, trimmed_source.end, marker_units)?;
+        let prefix_text = utf16_slice(source_units, prev_start, trimmed_source.start);
+        start = widened_start;
+        replacement.insert_str(0, &prefix_text);
+    }
+    if aligned.omitted_break_marker_offsets.contains(&start) {
+        return Err(RichFallbackReason::StructureGuard {
+            detail: format!(
+                "hunk {start}..{end} spans an entire paragraph between omitted line breaks"
+            ),
+        });
+    }
+    Ok((start, end, replacement, DeleteDirection::Forward))
 }
 
 fn check_hunk_guards(
@@ -840,29 +1012,35 @@ fn apply_single_hunk(
         return Err(RichFallbackReason::StaleText);
     }
 
+    let caret_offset = match hunk.delete_direction {
+        DeleteDirection::Backward => hunk.end,
+        DeleteDirection::Forward => hunk.start,
+    };
+
     // Reuse the pre-mutation table for the first hunk; walk fresh markers after
     // each DOM edit so Chromium opaque node IDs never go stale.
     let marker_pair = match table_hint {
         Some(table) => doc_start_from_table(table)
-            .and_then(|start| table_marker(table, hunk.end).map(|end| (start, end))),
-        None => walk_marker_to_offset(composer, hunk.end, expected_units.len()),
+            .and_then(|start| table_marker(table, caret_offset).map(|end| (start, end))),
+        None => walk_marker_to_offset(composer, caret_offset, expected_units.len()),
     };
-    let (doc_start, end_marker) =
+    let (doc_start, caret_marker) =
         marker_pair.map_err(|detail| RichFallbackReason::MarkerOrFocusFailed { detail })?;
 
     set_collapsed_caret(
         composer,
         &doc_start,
-        &end_marker,
-        hunk.end,
+        &caret_marker,
+        caret_offset,
         config.settle_timeout,
         config.poll_interval,
     )
     .map_err(|detail| RichFallbackReason::MarkerOrFocusFailed { detail })?;
 
-    post_backspaces_and_unicode(
+    post_deletes_and_unicode(
         &snapshot.bundle_id,
         hunk.delete_chars,
+        hunk.delete_direction,
         &hunk.replacement,
         config,
     )
@@ -1155,9 +1333,10 @@ fn wait_for_modifiers_released(timeout: Duration, poll_interval: Duration) -> Re
     }
 }
 
-fn post_backspaces_and_unicode(
+fn post_deletes_and_unicode(
     bundle_id: &str,
     delete_chars: usize,
+    delete_direction: DeleteDirection,
     replacement: &str,
     config: CaretKeysConfig,
 ) -> Result<(), String> {
@@ -1165,11 +1344,15 @@ fn post_backspaces_and_unicode(
     if !is_frontmost_bundle(bundle_id) {
         return Err(format!("{bundle_id} is no longer frontmost; not typing"));
     }
+    let (delete_key, key_label) = match delete_direction {
+        DeleteDirection::Backward => (KEY_BACKSPACE, "Backspace"),
+        DeleteDirection::Forward => (KEY_FORWARD_DELETE, "Forward Delete"),
+    };
     let source = CGEventSource::new(CGEventSourceStateID::Private);
     for _ in 0..delete_chars {
         for key_down in [true, false] {
-            let event = CGEvent::new_keyboard_event(source.as_deref(), KEY_BACKSPACE, key_down)
-                .ok_or_else(|| "CGEventCreateKeyboardEvent failed for Backspace".to_owned())?;
+            let event = CGEvent::new_keyboard_event(source.as_deref(), delete_key, key_down)
+                .ok_or_else(|| format!("CGEventCreateKeyboardEvent failed for {key_label}"))?;
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
             CGEvent::set_integer_value_field(
                 Some(&event),
@@ -1423,6 +1606,7 @@ mod tests {
                     end: 3,
                     delete_chars: 0,
                     replacement: "l".to_owned(),
+                    delete_direction: DeleteDirection::Backward,
                 },
                 // "wrold" -> "world" trims "w" and "ld" -> replace "ro" at 6..8 with "or".
                 CaretKeysHunk {
@@ -1430,6 +1614,7 @@ mod tests {
                     end: 8,
                     delete_chars: 2,
                     replacement: "or".to_owned(),
+                    delete_direction: DeleteDirection::Backward,
                 },
                 // "teh" -> "the" trims "t" -> replace "eh" at 12..14 with "he".
                 CaretKeysHunk {
@@ -1437,6 +1622,7 @@ mod tests {
                     end: 14,
                     delete_chars: 2,
                     replacement: "he".to_owned(),
+                    delete_direction: DeleteDirection::Backward,
                 },
             ]
         );
@@ -1573,12 +1759,14 @@ mod tests {
                 end: 3,
                 delete_chars: 0,
                 replacement: "l".to_owned(),
+                delete_direction: DeleteDirection::Backward,
             },
             CaretKeysHunk {
                 start: 6,
                 end: 8,
                 delete_chars: 2,
                 replacement: "or!".to_owned(),
+                delete_direction: DeleteDirection::Backward,
             },
         ];
         // Before first hunk stays unchanged; after both shifts by +1 +1 = +2.
@@ -1764,6 +1952,147 @@ mod tests {
         assert!(
             matches!(stray, RichFallbackReason::MarkerOrFocusFailed { .. }),
             "unexpected error: {stray:?}"
+        );
+    }
+
+    #[test]
+    fn aligns_and_plans_edits_when_marker_string_omits_paragraph_line_breaks() {
+        let source = concat!(
+            "What spell checker activation hotkey will most likele nto conflict wiht exsitign\n",
+            "Requirement:\n",
+            "- must include `Comand`+<soemthig>\n",
+            "- apps, Slack, Zed, Brave, Discord, Signal",
+        );
+        let marker = source.replace('\n', "");
+        let aligned =
+            align_text_to_marker(source, &marker).expect("omitted paragraph breaks should align");
+        assert!(aligned.omitted_line_breaks);
+        assert!(!aligned.omitted_placeholders);
+        assert_eq!(source.find('\n'), Some(80));
+        assert_eq!(utf16_len(source), utf16_len(&marker) + 3);
+        assert_eq!(utf16_len(source), 171);
+        assert_eq!(utf16_len(&marker), 168);
+
+        let snap = RichDraftSnapshot {
+            bundle_id: "com.brave.Browser".to_owned(),
+            source_text: source.to_owned(),
+            marker_text: marker.clone(),
+            ax_value: Some(source.to_owned()),
+            mention_ranges: Vec::new(),
+            placeholder_ranges: collect_placeholder_ranges(&marker),
+            structural_boundaries: collect_structural_boundaries(&marker),
+        };
+
+        let line1_hunks = plan_caret_keys_hunks(&snap, &source.replace("exsitign", "existing"))
+            .expect("edit at end of line 1 should succeed");
+        assert_eq!(line1_hunks.len(), 1);
+        assert_eq!(line1_hunks[0].start, 74);
+        assert_eq!(line1_hunks[0].end, 80);
+        assert_eq!(line1_hunks[0].replacement, "isting");
+        assert_eq!(line1_hunks[0].delete_direction, DeleteDirection::Forward);
+
+        let comand_src_start = source.find("Comand").expect("Comand present");
+        let comand_mrk_start = marker.find("Comand").expect("Comand present in marker");
+        assert_eq!(comand_mrk_start, comand_src_start - 2);
+        let comand_hunks = plan_caret_keys_hunks(&snap, &source.replace("Comand", "Command"))
+            .expect("edit on line 3 should shift past two omitted breaks");
+        assert_eq!(comand_hunks.len(), 1);
+        assert_eq!(comand_hunks[0].start, comand_mrk_start + 3);
+        assert_eq!(comand_hunks[0].end, comand_mrk_start + 3);
+        assert_eq!(comand_hunks[0].delete_chars, 0);
+        assert_eq!(comand_hunks[0].replacement, "m");
+        assert_eq!(comand_hunks[0].delete_direction, DeleteDirection::Backward);
+
+        let soemthig_mrk_start = marker.find("soemthig").expect("soemthig present in marker");
+        let soemthig_hunks = plan_caret_keys_hunks(&snap, &source.replace("soemthig", "something"))
+            .expect("second edit on line 3 should map accurately");
+        assert_eq!(soemthig_hunks.len(), 1);
+        assert_eq!(soemthig_hunks[0].start, soemthig_mrk_start + 2);
+        assert_eq!(soemthig_hunks[0].end, soemthig_mrk_start + 7);
+        assert_eq!(soemthig_hunks[0].replacement, "methin");
+        assert_eq!(
+            soemthig_hunks[0].delete_direction,
+            DeleteDirection::Backward
+        );
+    }
+
+    #[test]
+    fn guards_pure_insertion_at_paragraph_start_and_cross_break_edits_when_line_breaks_omitted() {
+        let source = "hello\nworld";
+        let marker = "helloworld";
+        let marker_units: Vec<u16> = marker.encode_utf16().collect();
+        let aligned = align_text_to_marker(source, marker).expect("omitted break aligns");
+        assert!(aligned.omitted_line_breaks);
+
+        assert_eq!(
+            aligned.map_span(5, 5, &marker_units),
+            Ok((5, 5)),
+            "pure insertion at end of line 1 (before omitted break) succeeds"
+        );
+        let para_start = aligned
+            .map_span(6, 6, &marker_units)
+            .expect_err("pure insertion at start of line 2 must be refused");
+        assert!(
+            matches!(para_start, RichFallbackReason::StructureGuard { .. }),
+            "unexpected error: {para_start:?}"
+        );
+
+        let trailing_source = "hello\n";
+        let trailing_marker = "hello";
+        let trailing_units: Vec<u16> = trailing_marker.encode_utf16().collect();
+        let trailing_aligned = align_text_to_marker(trailing_source, trailing_marker)
+            .expect("trailing omitted break aligns");
+        let trailing_insert = trailing_aligned
+            .map_span(6, 6, &trailing_units)
+            .expect_err("pure insertion after trailing omitted break must be refused");
+        assert!(
+            matches!(trailing_insert, RichFallbackReason::StructureGuard { .. }),
+            "unexpected error: {trailing_insert:?}"
+        );
+
+        let snap = RichDraftSnapshot {
+            bundle_id: "com.brave.Browser".to_owned(),
+            source_text: source.to_owned(),
+            marker_text: marker.to_owned(),
+            ax_value: Some(source.to_owned()),
+            mention_ranges: Vec::new(),
+            placeholder_ranges: Vec::new(),
+            structural_boundaries: Vec::new(),
+        };
+        let cross_break = plan_caret_keys_hunks(&snap, "alpha\nbeta gamma")
+            .expect_err("hunk crossing omitted line break must be refused");
+        assert!(
+            matches!(cross_break, RichFallbackReason::StructureGuard { .. }),
+            "unexpected error: {cross_break:?}"
+        );
+
+        let widened_insert = plan_caret_keys_hunks(&snap, "hellos\nworld")
+            .expect("pure insertion at end of line 1 widens left with forward delete");
+        assert_eq!(
+            widened_insert,
+            vec![CaretKeysHunk {
+                start: 4,
+                end: 5,
+                delete_chars: 1,
+                replacement: "os".to_owned(),
+                delete_direction: DeleteDirection::Forward,
+            }]
+        );
+
+        let middle_snap = RichDraftSnapshot {
+            bundle_id: "com.brave.Browser".to_owned(),
+            source_text: "a\nbad\nc".to_owned(),
+            marker_text: "abadc".to_owned(),
+            ax_value: Some("a\nbad\nc".to_owned()),
+            mention_ranges: Vec::new(),
+            placeholder_ranges: Vec::new(),
+            structural_boundaries: Vec::new(),
+        };
+        let whole_para = plan_caret_keys_hunks(&middle_snap, "a\nxyz\nc")
+            .expect_err("replacing an entire paragraph between omitted breaks must be refused");
+        assert!(
+            matches!(whole_para, RichFallbackReason::StructureGuard { .. }),
+            "unexpected error: {whole_para:?}"
         );
     }
 }
