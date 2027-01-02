@@ -12,7 +12,8 @@ use harper_core::{Dialect, Document};
 use slacker_ui::{MAX_DICTIONARY_CHOICES, UnderlineCategory};
 
 use crate::active_editor::{
-    CachedParagraph, CheckFuture, CheckParagraphFuture, ParagraphSpan, TextChecker,
+    CachedParagraph, CheckFuture, CheckParagraphFuture, ParagraphSpan, SuggestionSource,
+    TextChecker,
 };
 use crate::backend::Correction;
 
@@ -201,6 +202,7 @@ fn convert_lint(
         replacement,
         alternatives,
         category: map_lint_kind(lint_kind),
+        source: SuggestionSource::Harper,
     })
 }
 

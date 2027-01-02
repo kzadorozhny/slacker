@@ -11,11 +11,11 @@ use slacker_ui::{
     AccessibilitySettingsState, ActiveBrowserPage, AiBackendChoice, AppInfo, AppState,
     AppleIntelligenceStatusState, ClaudeStatusState, DEFAULT_HOTKEY_SHORTCUT,
     DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
-    HighlightsAvailability, HotkeyStatusState, LaunchAtLoginState, OfflineAppEntry, PanelPlacement,
-    RunningAppEntry, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT,
-    SETTINGS_MIN_WIDTH, SettingsSection, SettingsSyncState, SnapshotInput, SuggestionBadge,
-    SuggestionContent, SuggestionVariantsContent, TriggerModeChoice, TrustStatus, UpdateCheckKind,
-    UpdateStatusState, build_snapshot, estimate_payload_size,
+    HighlightsAvailability, HotkeyStatusState, LaunchAtLoginState, LoadingContent, OfflineAppEntry,
+    PanelPlacement, RunningAppEntry, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SettingsSection, SettingsSyncState, SnapshotInput,
+    SuggestionBadge, SuggestionContent, SuggestionVariantsContent, TriggerModeChoice, TrustStatus,
+    UpdateCheckKind, UpdateStatusState, build_snapshot, estimate_payload_size,
 };
 
 use crate::storybook::menu_bar::{MenuBarPreviewPayload, default_status_icon_previews};
@@ -434,6 +434,12 @@ fn rewrite_fixtures() -> Vec<Fixture> {
         ],
     };
     vec![
+        fix_panel_fixture(
+            "fix-panel-ai-loading",
+            "Loading: Generating AI rewrite",
+            "Non-clickable generating state while explicit selection rewrite runs",
+            FixPanelPayload::Loading(LoadingContent::default()),
+        ),
         fix_panel_fixture(
             "fix-panel-ai-rewrite",
             "Suggestion: AI Rewrite",
@@ -1120,7 +1126,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 50, "expected 50 fixtures in catalog");
+        assert_eq!(fixtures.len(), 51, "expected 51 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {

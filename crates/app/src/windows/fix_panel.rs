@@ -857,7 +857,7 @@ pub(crate) fn extract_active_suggestion(
         FixPanelPayload::SuggestionVariants(group) => {
             group.variant_at(group.clamped_initial_index()).cloned()
         }
-        FixPanelPayload::Fallback(_) => None,
+        FixPanelPayload::Loading(_) | FixPanelPayload::Fallback(_) => None,
     }
 }
 
@@ -1073,7 +1073,7 @@ impl PanelState {
             Some(FixPanelPayload::SuggestionVariants(g)) => g
                 .variant_at(g.clamped_initial_index())
                 .map(|s| s.replacement.clone()),
-            None => None,
+            Some(FixPanelPayload::Loading(_)) | None => None,
         });
         let Some(text) = text else {
             self.hide();

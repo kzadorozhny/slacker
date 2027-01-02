@@ -18,8 +18,8 @@ use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
 use slacker_ui::{
     DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
-    HighlightsAvailability, MAX_DICTIONARY_CHOICES, SuggestionBadge, SuggestionContent,
-    SuggestionVariantsContent, UnderlineCategory,
+    HighlightsAvailability, LoadingContent, MAX_DICTIONARY_CHOICES, SuggestionBadge,
+    SuggestionContent, SuggestionVariantsContent, UnderlineCategory,
 };
 use tokio::{
     runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle},
@@ -31,14 +31,13 @@ use crate::{
     active_editor::{
         engine::{
             ActiveEditorEngine, DEFAULT_DEBOUNCE, DraftKind, ObserverEvent, SuggestionSnapshot,
-            SuggestionSpan, TextChecker,
+            SuggestionSource, SuggestionSpan, TextChecker,
         },
         hit_test::UnderlineHit,
         hotkey_mode::{
             HotkeyCommand, HotkeyKeyTap, HotkeyNavKey, HotkeySession, InterceptMode,
             NavigableUnderline, UnderlinesRefreshOutcome, advance_snapshot_after_apply,
             build_navigable_underlines, next_underline_index_after_removal, resolve_selection_span,
-            select_field_rewrite_scope,
         },
         observer::ActiveEditorObserver,
         overlay::{
@@ -53,9 +52,8 @@ use crate::{
     },
     ax::{
         AppInstance, AxFieldEvent, BoundsStrategy, RangeSpan, Rect as AxRect, SpanBoundsResult,
-        equal_utf16, frontmost_app, joined_offset, locate_editor_offset, paragraph_lengths,
-        paragraphs_to_text, resolve_span_bounds, selected_range, strategy_for_app, text_attr,
-        utf16_len, visible_frame_appkit,
+        equal_utf16, frontmost_app, paragraphs_to_text, resolve_span_bounds, selected_range,
+        strategy_for_app, text_attr, utf16_len, visible_frame_appkit,
     },
     backend::{BackendKind, FixBackend, FixError},
     menu::{AppState, StatusMenu},
@@ -215,7 +213,9 @@ pub(crate) fn build_panel_payload_for_span(
     }
     let primary = build_suggestion_content(span_index, span);
     if let Some(backend) = ai_backend
-        && (!extra_ai_variants.is_empty() || is_sentence_or_selection_rewrite(span))
+        && (span.source == SuggestionSource::AiRewrite
+            || !extra_ai_variants.is_empty()
+            || is_sentence_or_selection_rewrite(span))
     {
         let mut variants = Vec::with_capacity(1 + extra_ai_variants.len());
         let mut first = primary;
@@ -419,8 +419,13 @@ impl ActiveEditorCoordinator {
         let runtime_handle = runtime.handle().clone();
         let live_checker: Arc<dyn TextChecker> = Arc::new(crate::harper::HarperChecker::new());
         let ai_rewriter = activate_ai_backend(ai_backend);
-        let (engine, mut event_rx) =
-            ActiveEditorEngine::new(Some(live_checker), DEFAULT_DEBOUNCE, runtime.handle());
+        let ai_checker = ai_rewriter.as_ref().map(as_text_checker);
+        let (engine, mut event_rx) = ActiveEditorEngine::with_ai_checker(
+            Some(live_checker),
+            ai_checker,
+            DEFAULT_DEBOUNCE,
+            runtime.handle(),
+        );
 
         let id = NEXT_COORDINATOR_ID.fetch_add(1, Ordering::Relaxed);
         let forwarder_task = runtime.handle().spawn(async move {
@@ -488,23 +493,18 @@ impl ActiveEditorCoordinator {
     }
 
     /// Switches the optional AI rewrite backend (`None`, `Claude`, or `AppleIntelligence`)
-    /// without disrupting live offline Harper checking (ADR 0012, ADR 0017).
+    /// without disrupting live offline Harper checking (ADR 0012, ADR 0017, ADR 0019).
     pub(crate) fn set_ai_backend(&self, backend: Option<BackendKind>) {
         if self.ai_backend.replace(backend) == backend {
             return;
         }
-        *self.ai_rewriter.borrow_mut() = activate_ai_backend(backend);
-        if backend.is_none()
-            && (self.ai_rewrite_task.borrow().is_some()
-                || self.active_rewrite_context.borrow().is_some())
+        let rewriter = activate_ai_backend(backend);
+        let ai_checker = rewriter.as_ref().map(as_text_checker);
+        *self.ai_rewriter.borrow_mut() = rewriter;
+        self.observer.borrow().set_ai_checker(ai_checker);
+        if self.ai_rewrite_task.borrow().is_some() || self.active_rewrite_context.borrow().is_some()
         {
-            self.exit_hotkey_mode();
-            self.fix_panel.hide();
-            let _ = self
-                .trigger_state
-                .borrow_mut()
-                .on_dismiss(DismissCause::CloseButton);
-            self.cancel_hover_dismiss();
+            self.dismiss_loading_panel();
         }
     }
 
@@ -775,13 +775,13 @@ impl ActiveEditorCoordinator {
         self.overlay.borrow_mut().force_hide();
     }
 
-    /// Handles the global hotkey (ADR 0015): active only inside eligible opted-in fields.
+    /// Handles the global hotkey (ADR 0015, ADR 0019): active only inside eligible opted-in fields.
     ///
     /// Priority order:
-    /// 1. Non-empty selection -> inline AI rewrite in floating `FixPanel` (if AI enabled).
-    /// 2. Active visible underlines -> keyboard-driven mode on the first underline.
-    /// 3. No selection and no active underlines -> inline AI rewrite of entire field or
-    ///    cursor-bounded last paragraph up to the active backend's limit (if AI enabled).
+    /// 1. Non-empty selection -> immediately open `FixPanel` in Loading mode and request
+    ///    an inline AI rewrite (if AI enabled).
+    /// 2. Active visible underlines (Harper + merged AI) -> keyboard-driven mode on the first underline.
+    /// 3. No selection and no active underlines -> no-op.
     pub(crate) fn on_global_hotkey(self: &Rc<Self>) {
         self.exit_hotkey_mode();
         self.poll_and_attach();
@@ -809,10 +809,7 @@ impl ActiveEditorCoordinator {
         ) {
             return;
         }
-        if self.try_hotkey_underlines(field_id, &live_text) {
-            return;
-        }
-        self.try_hotkey_field_rewrite(&field, &app, field_id, kind, &live_text, raw_selection);
+        let _ = self.try_hotkey_underlines(field_id, &live_text);
     }
 
     fn try_hotkey_selection_rewrite(
@@ -891,65 +888,6 @@ impl ActiveEditorCoordinator {
         self.ensure_hotkey_tap(InterceptMode::AllSevenKeys);
         self.show_hotkey_underline(&first);
         true
-    }
-
-    fn try_hotkey_field_rewrite(
-        self: &Rc<Self>,
-        field: &AXUIElement,
-        app: &AppInstance,
-        field_id: u64,
-        kind: DraftKind,
-        live_text: &str,
-        raw_selection: Option<(usize, usize)>,
-    ) {
-        let Some(backend) = self.ai_backend.get() else {
-            return;
-        };
-        let cursor_utf16 = raw_selection
-            .and_then(|(loc, len)| {
-                let raw_end = loc.saturating_add(len);
-                if kind == DraftKind::Plain && app.bundle_id == "com.tinyspeck.slackmacgap" {
-                    let paragraphs: Vec<String> =
-                        live_text.split('\n').map(str::to_owned).collect();
-                    let lengths = paragraph_lengths(&paragraphs);
-                    locate_editor_offset(&lengths, raw_end)
-                        .map(|(p, w)| joined_offset(&lengths, p, w))
-                } else {
-                    Some(raw_end)
-                }
-            })
-            .unwrap_or_else(|| utf16_len(live_text));
-        let Some(scope) =
-            select_field_rewrite_scope(live_text, cursor_utf16, backend.max_input_chars())
-        else {
-            return;
-        };
-        let anchor = if scope.is_whole_field {
-            visible_frame_appkit(field, self.mtm)
-                .map_or_else(|| self.fallback_anchor(), panel_rect_from_ns)
-        } else {
-            resolve_span_anchor(
-                field,
-                app,
-                kind,
-                live_text,
-                scope.start_utf16,
-                scope.end_utf16,
-                self.mtm,
-            )
-            .unwrap_or_else(|| self.fallback_anchor())
-        };
-        self.start_inline_ai_rewrite(InlineRewriteRequest {
-            app: app.clone(),
-            field_id,
-            kind,
-            checked_text: live_text.to_owned(),
-            paragraph_index: scope.paragraph_index,
-            start_utf16: scope.start_utf16,
-            end_utf16: scope.end_utf16,
-            text: scope.text,
-            anchor,
-        });
     }
 
     /// Releases Chromium AX activation flags and hides active overlays before exit.
@@ -1088,6 +1026,25 @@ impl ActiveEditorCoordinator {
             .start_pending_ai_rewrite(generation, request.field_id);
         self.ensure_hotkey_tap(InterceptMode::EscapeOnly);
 
+        let appearance = self.observer.borrow().focused_field().map_or(
+            EditorAppearance::System,
+            |(app, _, field)| {
+                detect_editor_appearance(Some(&field), Some(&app.bundle_id), request.start_utf16)
+            },
+        );
+        *self.last_anchor.borrow_mut() = Some(request.anchor);
+        self.cancel_hover_dismiss();
+        let _ = self.trigger_state.borrow_mut().on_show_hotkey();
+        self.fix_panel.show_payload_for_target(
+            request.anchor,
+            FixPanelPayload::Loading(LoadingContent::default()),
+            PopupTarget {
+                field_id: request.field_id,
+                checked_text: request.checked_text.clone(),
+            },
+            appearance,
+        );
+
         let coord_id = self.id;
         let task = self.runtime_handle.spawn(async move {
             let outcome = rewriter.fix(&request.text).await;
@@ -1106,6 +1063,16 @@ impl ActiveEditorCoordinator {
         *self.ai_rewrite_task.borrow_mut() = Some(task);
     }
 
+    fn dismiss_loading_panel(&self) {
+        self.exit_hotkey_mode();
+        self.cancel_hover_dismiss();
+        let _ = self
+            .trigger_state
+            .borrow_mut()
+            .on_dismiss(DismissCause::CloseButton);
+        self.fix_panel.hide();
+    }
+
     fn handle_ai_rewrite_completion(&self, completion: InlineRewriteCompletion) {
         if completion.generation != self.rewrite_gen.get() {
             return;
@@ -1117,7 +1084,7 @@ impl ActiveEditorCoordinator {
         }
         let focused = self.observer.borrow().focused_field();
         let Some((app, field_id, field)) = focused else {
-            self.exit_hotkey_mode();
+            self.dismiss_loading_panel();
             return;
         };
         let live_text = match read_live_draft_state(&field) {
@@ -1126,12 +1093,12 @@ impl ActiveEditorCoordinator {
             }
             crate::active_editor::writeback::LiveDraftState::Rich(text) => text,
             crate::active_editor::writeback::LiveDraftState::Unreadable => {
-                self.exit_hotkey_mode();
+                self.dismiss_loading_panel();
                 return;
             }
         };
         if field_id != request.field_id || !equal_utf16(&live_text, &request.checked_text) {
-            self.exit_hotkey_mode();
+            self.dismiss_loading_panel();
             return;
         }
 
@@ -1142,7 +1109,7 @@ impl ActiveEditorCoordinator {
                 self.status_menu
                     .set_last_failure(Some(error.label().to_owned()));
                 self.status_menu.set_state(menu_state);
-                self.exit_hotkey_mode();
+                self.dismiss_loading_panel();
                 return;
             }
         };
@@ -1155,7 +1122,7 @@ impl ActiveEditorCoordinator {
             &[correction.text],
             Some(completion.backend),
         ) else {
-            self.exit_hotkey_mode();
+            self.dismiss_loading_panel();
             return;
         };
 
@@ -1869,6 +1836,11 @@ fn activate_ai_backend(backend: Option<BackendKind>) -> Option<Arc<FixBackend>> 
     backend.map(|kind| Arc::new(FixBackend::activate(kind)))
 }
 
+fn as_text_checker(backend: &Arc<FixBackend>) -> Arc<dyn TextChecker> {
+    let concrete: Arc<FixBackend> = Arc::clone(backend);
+    concrete
+}
+
 fn is_single_word(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(char::is_whitespace)
 }
@@ -1928,6 +1900,7 @@ mod tests {
                 replacement: String::from("the"),
                 alternatives: Vec::new(),
                 category: UnderlineCategory::Spelling,
+                source: SuggestionSource::Harper,
             }],
             large_rewrite: large_rewrite.map(str::to_owned),
         }
@@ -2145,6 +2118,7 @@ mod tests {
             replacement: String::from("the"),
             alternatives: Vec::new(),
             category: UnderlineCategory::Spelling,
+            source: SuggestionSource::Harper,
         };
         let content = build_suggestion_content(3, &span);
         assert_eq!(content.paragraph_index, 1, "paragraph index preserved");
@@ -2169,6 +2143,7 @@ mod tests {
             replacement: String::from("the"),
             alternatives: Vec::new(),
             category: UnderlineCategory::Spelling,
+            source: SuggestionSource::Harper,
         };
         let sentence = SuggestionSpan {
             paragraph_index: 0,
@@ -2178,6 +2153,7 @@ mod tests {
             replacement: String::from("this sentence is fixed"),
             alternatives: Vec::new(),
             category: UnderlineCategory::Clarity,
+            source: SuggestionSource::Harper,
         };
 
         // Disabled AI backend never emits AI Rewrite payloads.
@@ -2345,6 +2321,7 @@ mod tests {
             replacement: String::from("the"),
             alternatives: vec![String::from("ten"), String::from("tea")],
             category: UnderlineCategory::Spelling,
+            source: SuggestionSource::Harper,
         };
         match build_panel_payload_for_span(0, &multi, None, &[]) {
             FixPanelPayload::DictionaryChoices(dict) => {
@@ -2384,6 +2361,40 @@ mod tests {
                 FixPanelPayload::Suggestion(_)
             ),
             "non-spelling multi-option span stays Suggestion"
+        );
+    }
+
+    #[test]
+    fn tags_short_live_ai_rewrite_spans_with_ai_rewrite_badge() {
+        let short_ai = SuggestionSpan {
+            paragraph_index: 0,
+            start_utf16: 0,
+            end_utf16: 7,
+            original: String::from("utilize"),
+            replacement: String::from("use"),
+            alternatives: Vec::new(),
+            category: UnderlineCategory::Clarity,
+            source: SuggestionSource::AiRewrite,
+        };
+        match build_panel_payload_for_span(0, &short_ai, Some(BackendKind::AppleIntelligence), &[])
+        {
+            FixPanelPayload::SuggestionVariants(group) => {
+                assert_eq!(group.badge, SuggestionBadge::AiRewrite);
+                assert_eq!(group.variants.len(), 1);
+                assert_eq!(group.variants[0].replacement, "use");
+                assert_eq!(
+                    group.variants[0].detail.as_deref(),
+                    Some("Via Apple Intelligence (On-Device)")
+                );
+            }
+            other => panic!("expected AiRewrite SuggestionVariants, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                build_panel_payload_for_span(0, &short_ai, None, &[]),
+                FixPanelPayload::Suggestion(_)
+            ),
+            "disabled AI backend never emits AI Rewrite badge even for stale AI span"
         );
     }
 }

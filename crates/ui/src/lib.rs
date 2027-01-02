@@ -17,11 +17,12 @@ pub use fix_panel::{
     FIX_PANEL_EVENT_STEP_VARIANT, FIX_PANEL_EVENT_TRIGGER_ACTION, FIX_PANEL_POST_APPLY,
     FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE, FallbackReason,
     FixPanelContent, FixPanelKeyAction, FixPanelPayload, FixPanelSelection, FixPanelView,
-    MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MAX_PREVIEW_LINES, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH,
-    PANEL_WIDTH, PanelPlacement, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
-    estimate_panel_height, estimate_payload_height, estimate_payload_size, estimate_payload_width,
-    fix_panel_capabilities, render_fix_panel, render_fix_panel_with_font_size,
-    render_fix_panel_with_placement, render_fix_panel_with_selection,
+    LoadingContent, MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MAX_PREVIEW_LINES, MIN_PANEL_HEIGHT,
+    MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement, SuggestionBadge, SuggestionContent,
+    SuggestionVariantsContent, estimate_panel_height, estimate_payload_height,
+    estimate_payload_size, estimate_payload_width, fix_panel_capabilities, render_fix_panel,
+    render_fix_panel_with_font_size, render_fix_panel_with_placement,
+    render_fix_panel_with_selection,
 };
 pub use icon_button::{IconButton, IconButtonState};
 pub use menu::{

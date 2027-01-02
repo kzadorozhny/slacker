@@ -178,6 +178,7 @@ mod tests {
             replacement: replacement.to_owned(),
             alternatives: Vec::new(),
             category: slacker_ui::UnderlineCategory::Spelling,
+            source: crate::active_editor::SuggestionSource::Harper,
         }
     }
 

@@ -43,6 +43,16 @@ pub(crate) struct DraftSnapshot {
     pub(crate) kind: DraftKind,
 }
 
+/// Origin of a localized active-editor suggestion span (ADR 0019).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SuggestionSource {
+    /// Deterministic local lint from `harper-core` (wins overlaps).
+    #[default]
+    Harper,
+    /// Asynchronous live rewrite span from the enabled AI backend.
+    AiRewrite,
+}
+
 /// Localized edit suggestion anchored in full-draft UTF-16 offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuggestionSpan {
@@ -53,6 +63,7 @@ pub(crate) struct SuggestionSpan {
     pub(crate) replacement: String,
     pub(crate) alternatives: Vec<String>,
     pub(crate) category: UnderlineCategory,
+    pub(crate) source: SuggestionSource,
 }
 
 /// Localized edit suggestion anchored in paragraph-local UTF-16 offsets.
@@ -64,6 +75,7 @@ pub(crate) struct ParagraphSpan {
     pub(crate) replacement: String,
     pub(crate) alternatives: Vec<String>,
     pub(crate) category: UnderlineCategory,
+    pub(crate) source: SuggestionSource,
 }
 
 const GRAMMAR_WORD_SWAPS: &[(&str, &str)] = &[
@@ -236,6 +248,7 @@ impl CachedParagraph {
                         replacement: edit.replacement,
                         alternatives: Vec::new(),
                         category,
+                        source: SuggestionSource::Harper,
                     })
                 })
                 .collect()
@@ -307,6 +320,59 @@ impl ParagraphCache {
     }
 }
 
+fn spans_overlap(a: &SuggestionSpan, b: &SuggestionSpan) -> bool {
+    let a_empty = a.start_utf16 == a.end_utf16;
+    let b_empty = b.start_utf16 == b.end_utf16;
+    match (a_empty, b_empty) {
+        (true, true) => a.start_utf16 == b.start_utf16,
+        (true, false) => a.start_utf16 >= b.start_utf16 && a.start_utf16 <= b.end_utf16,
+        (false, true) => b.start_utf16 >= a.start_utf16 && b.start_utf16 <= a.end_utf16,
+        (false, false) => a.start_utf16 < b.end_utf16 && b.start_utf16 < a.end_utf16,
+    }
+}
+
+/// Merges always-on Harper spans with asynchronous AI rewrite spans (ADR 0019).
+///
+/// Harper spans win any overlap; non-overlapping AI rewrite spans are appended
+/// and the combined slice is returned sorted in document order.
+pub(crate) fn merge_harper_and_ai_spans(
+    harper: Vec<SuggestionSpan>,
+    ai: Vec<SuggestionSpan>,
+) -> Vec<SuggestionSpan> {
+    let mut merged = harper;
+    for candidate in ai {
+        if merged
+            .iter()
+            .any(|existing| spans_overlap(existing, &candidate))
+        {
+            continue;
+        }
+        merged.push(candidate);
+    }
+    merged.sort_by_key(|span| (span.start_utf16, span.end_utf16));
+    merged
+}
+
+/// Normalizes a background AI paragraph result per ADR 0019.
+///
+/// Drops `LargeRewrite` (>30%) results silently so typing is never interrupted by
+/// an unsolicited Fallback panel, and tags surviving spans as green
+/// [`UnderlineCategory::Clarity`] / [`SuggestionSource::AiRewrite`].
+fn normalize_background_ai_paragraph(mut cached: CachedParagraph) -> CachedParagraph {
+    if cached.large_rewrite.is_some() {
+        return CachedParagraph {
+            spans: Vec::new(),
+            large_rewrite: None,
+        };
+    }
+    for span in &mut cached.spans {
+        span.category = UnderlineCategory::Clarity;
+        span.alternatives.clear();
+        span.source = SuggestionSource::AiRewrite;
+    }
+    cached
+}
+
 /// Maps per-paragraph original/corrected pairs into localized UTF-16 [`SuggestionSpan`]s
 /// anchored against `paragraphs.join("\n")`.
 #[cfg(test)]
@@ -339,22 +405,31 @@ pub(crate) fn diff_paragraph_suggestions(
                 replacement: edit.replacement,
                 alternatives: Vec::new(),
                 category,
+                source: SuggestionSource::Harper,
             });
         }
     }
     spans
 }
 
+enum CheckSource {
+    Harper,
+    Ai,
+}
+
 enum EngineCommand {
     DraftObserved(DraftSnapshot),
     FocusCleared,
     Preparing(AppInstance),
+    SetAiChecker(Option<Arc<dyn TextChecker>>),
     #[cfg(test)]
     SetChecker(Option<Arc<dyn TextChecker>>),
 }
 
 struct CheckCompletion {
+    source: CheckSource,
     generation: u64,
+    ai_generation: u64,
     draft: DraftSnapshot,
     outcome: Result<Vec<(String, CachedParagraph)>, FixError>,
 }
@@ -376,16 +451,28 @@ impl std::fmt::Debug for ActiveEditorEngine {
 impl ActiveEditorEngine {
     /// Spawns the coordinator task on `handle` using `debounce` and returns its event stream.
     ///
-    /// Passing `None` starts the engine with AI checking disabled so no backend
+    /// Passing `None` starts the engine with checking disabled so no backend
     /// requests are dispatched until a backend is enabled (ADR 0012).
+    #[cfg(test)]
     pub(crate) fn new(
         checker: Option<Arc<dyn TextChecker>>,
         debounce: Duration,
         handle: &Handle,
     ) -> (Self, mpsc::UnboundedReceiver<ObserverEvent>) {
+        Self::with_ai_checker(checker, None, debounce, handle)
+    }
+
+    /// Spawns the coordinator task with always-on primary `checker` (Harper) and an
+    /// optional parallel background `ai_checker` (ADR 0019).
+    pub(crate) fn with_ai_checker(
+        checker: Option<Arc<dyn TextChecker>>,
+        ai_checker: Option<Arc<dyn TextChecker>>,
+        debounce: Duration,
+        handle: &Handle,
+    ) -> (Self, mpsc::UnboundedReceiver<ObserverEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let coordinator = Coordinator::new(checker, debounce, cmd_rx, event_tx);
+        let coordinator = Coordinator::new(checker, ai_checker, debounce, cmd_rx, event_tx);
         let task = handle.spawn(coordinator.run());
         (Self { cmd_tx, task }, event_rx)
     }
@@ -404,6 +491,12 @@ impl ActiveEditorEngine {
     /// Reports that an Electron app instance is waiting for its AX tree to initialize.
     pub(crate) fn emit_preparing(&self, app: AppInstance) {
         let _ = self.cmd_tx.send(EngineCommand::Preparing(app));
+    }
+
+    /// Swaps or disables the parallel background AI checker, cancelling in-flight AI
+    /// checks and clearing AI underlines without disrupting live Harper underlines (ADR 0019).
+    pub(crate) fn set_ai_checker(&self, ai_checker: Option<Arc<dyn TextChecker>>) {
+        let _ = self.cmd_tx.send(EngineCommand::SetAiChecker(ai_checker));
     }
 
     /// Swaps or disables the active checker, cancels in-flight checks, clears the
@@ -432,22 +525,28 @@ impl InFlightCheck {
 
 struct Coordinator {
     checker: Option<Arc<dyn TextChecker>>,
+    ai_checker: Option<Arc<dyn TextChecker>>,
     debounce: Duration,
     cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
     event_tx: mpsc::UnboundedSender<ObserverEvent>,
     done_tx: mpsc::UnboundedSender<CheckCompletion>,
     done_rx: mpsc::UnboundedReceiver<CheckCompletion>,
     cache: ParagraphCache,
+    ai_cache: ParagraphCache,
     pending_draft: Option<DraftSnapshot>,
     pending_deadline: Option<Pin<Box<Sleep>>>,
     in_flight: Option<InFlightCheck>,
+    ai_in_flight: Option<InFlightCheck>,
+    last_draft: Option<DraftSnapshot>,
     last_checked: Option<(AppInstance, u64, String)>,
     generation: u64,
+    ai_generation: u64,
 }
 
 impl Coordinator {
     fn new(
         checker: Option<Arc<dyn TextChecker>>,
+        ai_checker: Option<Arc<dyn TextChecker>>,
         debounce: Duration,
         cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
         event_tx: mpsc::UnboundedSender<ObserverEvent>,
@@ -455,17 +554,22 @@ impl Coordinator {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         Self {
             checker,
+            ai_checker,
             debounce,
             cmd_rx,
             event_tx,
             done_tx,
             done_rx,
             cache: ParagraphCache::default(),
+            ai_cache: ParagraphCache::default(),
             pending_draft: None,
             pending_deadline: None,
             in_flight: None,
+            ai_in_flight: None,
+            last_draft: None,
             last_checked: None,
             generation: 0,
+            ai_generation: 0,
         }
     }
 
@@ -474,7 +578,7 @@ impl Coordinator {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
-                        self.cancel_in_flight();
+                        self.cancel_all_in_flight();
                         break;
                     };
                     self.handle_command(cmd);
@@ -482,7 +586,7 @@ impl Coordinator {
                 () = wait_opt(self.pending_deadline.as_mut()) => {
                     self.pending_deadline = None;
                     if let Some(draft) = self.pending_draft.take() {
-                        self.start_check(draft);
+                        self.start_check(&draft);
                     }
                 }
                 done = self.done_rx.recv() => {
@@ -501,20 +605,37 @@ impl Coordinator {
             EngineCommand::Preparing(app) => {
                 let _ = self.event_tx.send(ObserverEvent::Preparing(app));
             }
+            EngineCommand::SetAiChecker(ai_checker) => self.handle_set_ai_checker(ai_checker),
             #[cfg(test)]
             EngineCommand::SetChecker(checker) => {
                 self.generation = self.generation.wrapping_add(1);
-                self.cancel_in_flight();
+                self.ai_generation = self.ai_generation.wrapping_add(1);
+                self.cancel_all_in_flight();
                 self.pending_draft = None;
                 self.pending_deadline = None;
                 let disabled = checker.is_none();
                 self.checker = checker;
                 self.cache.clear();
+                self.last_draft = None;
                 self.last_checked = None;
                 if disabled {
                     let _ = self.event_tx.send(ObserverEvent::Cleared);
                 }
             }
+        }
+    }
+
+    fn handle_set_ai_checker(&mut self, ai_checker: Option<Arc<dyn TextChecker>>) {
+        self.ai_generation = self.ai_generation.wrapping_add(1);
+        self.cancel_ai_in_flight();
+        self.ai_cache = ParagraphCache::default();
+        self.ai_checker = ai_checker;
+        if let Some(draft) = self.last_draft.clone()
+            && self.in_flight.is_none()
+            && self.pending_draft.is_none()
+        {
+            self.emit_snapshot_from_cache(draft.clone());
+            self.start_ai_check(&draft);
         }
     }
 
@@ -528,11 +649,16 @@ impl Coordinator {
             .is_some_and(|(app, field, text)| {
                 app == &draft.app && *field == draft.field_id && text == &draft.full_text
             });
-        if matches_last && self.in_flight.is_none() && self.pending_draft.is_none() {
+        if matches_last
+            && self.in_flight.is_none()
+            && self.ai_in_flight.is_none()
+            && self.pending_draft.is_none()
+        {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
-        self.cancel_in_flight();
+        self.ai_generation = self.ai_generation.wrapping_add(1);
+        self.cancel_all_in_flight();
         if matches_last {
             self.pending_draft = None;
             self.pending_deadline = None;
@@ -546,35 +672,62 @@ impl Coordinator {
 
     fn handle_clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.cancel_in_flight();
+        self.ai_generation = self.ai_generation.wrapping_add(1);
+        self.cancel_all_in_flight();
         self.pending_draft = None;
         self.pending_deadline = None;
+        self.last_draft = None;
         self.last_checked = None;
         let _ = self.event_tx.send(ObserverEvent::Cleared);
     }
 
-    fn start_check(&mut self, draft: DraftSnapshot) {
+    fn start_check(&mut self, draft: &DraftSnapshot) {
         let Some(checker) = self.checker.as_ref().map(Arc::clone) else {
             return;
         };
+        self.last_draft = Some(draft.clone());
         let uncached = collect_uncached_paragraphs(&draft.paragraphs, &self.cache);
         if uncached.is_empty() {
-            self.emit_snapshot_from_cache(draft);
+            self.emit_snapshot_from_cache(draft.clone());
+        } else {
+            self.in_flight =
+                Some(self.spawn_batch(CheckSource::Harper, checker, uncached, draft.clone()));
+        }
+        self.start_ai_check(draft);
+    }
+
+    fn start_ai_check(&mut self, draft: &DraftSnapshot) {
+        let Some(ai_checker) = self.ai_checker.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let uncached = collect_uncached_paragraphs(&draft.paragraphs, &self.ai_cache);
+        if uncached.is_empty() {
             return;
         }
+        self.ai_in_flight =
+            Some(self.spawn_batch(CheckSource::Ai, ai_checker, uncached, draft.clone()));
+    }
 
+    fn spawn_batch(
+        &self,
+        source: CheckSource,
+        checker: Arc<dyn TextChecker>,
+        uncached: Vec<String>,
+        draft: DraftSnapshot,
+    ) -> InFlightCheck {
         let generation = self.generation;
+        let ai_generation = self.ai_generation;
         let done_tx = self.done_tx.clone();
         let task = tokio::spawn(async move {
             let mut results = Vec::with_capacity(uncached.len());
             for paragraph in uncached {
                 match checker.check_paragraph(&paragraph).await {
-                    Ok(cached) => {
-                        results.push((paragraph, cached));
-                    }
+                    Ok(cached) => results.push((paragraph, cached)),
                     Err(error) => {
                         let _ = done_tx.send(CheckCompletion {
+                            source,
                             generation,
+                            ai_generation,
                             draft,
                             outcome: Err(error),
                         });
@@ -583,31 +736,64 @@ impl Coordinator {
                 }
             }
             let _ = done_tx.send(CheckCompletion {
+                source,
                 generation,
+                ai_generation,
                 draft,
                 outcome: Ok(results),
             });
         });
-        self.in_flight = Some(InFlightCheck { task });
+        InFlightCheck { task }
     }
 
     fn handle_completion(&mut self, completion: CheckCompletion) {
-        if completion.generation != self.generation {
-            return;
-        }
-        self.in_flight = None;
-        match completion.outcome {
-            Ok(results) => {
-                for (paragraph, entry) in results {
-                    self.cache.insert(paragraph, entry);
+        match completion.source {
+            CheckSource::Harper => {
+                if completion.generation != self.generation {
+                    return;
                 }
-                self.emit_snapshot_from_cache(completion.draft);
+                self.in_flight = None;
+                match completion.outcome {
+                    Ok(results) => {
+                        for (paragraph, entry) in results {
+                            self.cache.insert(paragraph, entry);
+                        }
+                        self.emit_snapshot_from_cache(completion.draft);
+                    }
+                    Err(error) => {
+                        let _ = self.event_tx.send(ObserverEvent::CheckFailed {
+                            app: completion.draft.app,
+                            error,
+                        });
+                    }
+                }
             }
-            Err(error) => {
-                let _ = self.event_tx.send(ObserverEvent::CheckFailed {
-                    app: completion.draft.app,
-                    error,
-                });
+            CheckSource::Ai => {
+                if completion.generation != self.generation
+                    || completion.ai_generation != self.ai_generation
+                {
+                    return;
+                }
+                self.ai_in_flight = None;
+                match completion.outcome {
+                    Ok(results) => {
+                        let mut added_any_span = false;
+                        for (paragraph, entry) in results {
+                            let normalized = normalize_background_ai_paragraph(entry);
+                            added_any_span |= !normalized.spans.is_empty();
+                            self.ai_cache.insert(paragraph, normalized);
+                        }
+                        if added_any_span && self.in_flight.is_none() {
+                            self.emit_snapshot_from_cache(completion.draft);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = self.event_tx.send(ObserverEvent::CheckFailed {
+                            app: completion.draft.app,
+                            error,
+                        });
+                    }
+                }
             }
         }
     }
@@ -615,7 +801,8 @@ impl Coordinator {
     fn emit_snapshot_from_cache(&mut self, draft: DraftSnapshot) {
         let lengths = paragraph_lengths(&draft.paragraphs);
         let mut any_large_rewrite = false;
-        let mut suggestions = Vec::new();
+        let mut harper_suggestions = Vec::new();
+        let mut ai_suggestions = Vec::new();
         let mut rewritten_paragraphs = Vec::with_capacity(draft.paragraphs.len());
 
         for (paragraph_index, paragraph) in draft.paragraphs.iter().enumerate() {
@@ -630,22 +817,22 @@ impl Coordinator {
                 } else {
                     rewritten_paragraphs.push(paragraph.as_str());
                 }
-                for span in &cached.spans {
-                    suggestions.push(SuggestionSpan {
-                        paragraph_index,
-                        start_utf16: joined_offset(&lengths, paragraph_index, span.start_utf16),
-                        end_utf16: joined_offset(&lengths, paragraph_index, span.end_utf16),
-                        original: span.original.clone(),
-                        replacement: span.replacement.clone(),
-                        alternatives: span.alternatives.clone(),
-                        category: span.category,
-                    });
-                }
+                push_cached_spans(&mut harper_suggestions, &lengths, paragraph_index, cached);
             } else {
                 rewritten_paragraphs.push(paragraph.as_str());
             }
+            if self.ai_checker.is_some()
+                && let Some(cached_ai) = self.ai_cache.get(paragraph)
+            {
+                push_cached_spans(&mut ai_suggestions, &lengths, paragraph_index, cached_ai);
+            }
         }
 
+        let suggestions = if ai_suggestions.is_empty() {
+            harper_suggestions
+        } else {
+            merge_harper_and_ai_spans(harper_suggestions, ai_suggestions)
+        };
         let large_rewrite = any_large_rewrite.then(|| rewritten_paragraphs.join("\n"));
         self.last_checked = Some((draft.app.clone(), draft.field_id, draft.full_text.clone()));
 
@@ -664,6 +851,37 @@ impl Coordinator {
         if let Some(in_flight) = self.in_flight.take() {
             in_flight.cancel();
         }
+    }
+
+    fn cancel_ai_in_flight(&mut self) {
+        if let Some(in_flight) = self.ai_in_flight.take() {
+            in_flight.cancel();
+        }
+    }
+
+    fn cancel_all_in_flight(&mut self) {
+        self.cancel_in_flight();
+        self.cancel_ai_in_flight();
+    }
+}
+
+fn push_cached_spans(
+    out: &mut Vec<SuggestionSpan>,
+    lengths: &[usize],
+    paragraph_index: usize,
+    cached: &CachedParagraph,
+) {
+    for span in &cached.spans {
+        out.push(SuggestionSpan {
+            paragraph_index,
+            start_utf16: joined_offset(lengths, paragraph_index, span.start_utf16),
+            end_utf16: joined_offset(lengths, paragraph_index, span.end_utf16),
+            original: span.original.clone(),
+            replacement: span.replacement.clone(),
+            alternatives: span.alternatives.clone(),
+            category: span.category,
+            source: span.source,
+        });
     }
 }
 
@@ -1058,6 +1276,7 @@ mod tests {
                     replacement: String::from("the"),
                     alternatives: Vec::new(),
                     category: UnderlineCategory::Spelling,
+                    source: SuggestionSource::Harper,
                 },
                 SuggestionSpan {
                     paragraph_index: 2,
@@ -1067,6 +1286,7 @@ mod tests {
                     replacement: String::from("please"),
                     alternatives: Vec::new(),
                     category: UnderlineCategory::Spelling,
+                    source: SuggestionSource::Harper,
                 },
             ],
             "UTF-16 suggestion spans should account for surrogate pairs and blank paragraphs"
@@ -1152,5 +1372,227 @@ mod tests {
             classify_suggestion_category("very big problem", "major issue"),
             UnderlineCategory::Clarity
         );
+    }
+
+    #[tokio::test]
+    async fn merges_parallel_ai_spans_with_harper_winning_overlaps() {
+        struct ParallelAi {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl TextChecker for ParallelAi {
+            fn check<'a>(&'a self, text: &'a str) -> CheckFuture<'a> {
+                let text = text.to_owned();
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(Correction {
+                        // Overlaps "teh" -> "the" AND adds non-overlapping "utilize" -> "use".
+                        text: text.replace("teh", "THAT").replace("utilize", "use"),
+                        large_rewrite: false,
+                    })
+                })
+            }
+        }
+
+        let ai_started = Arc::new(Notify::new());
+        let ai_release = Arc::new(Notify::new());
+        let ai_started_clone = Arc::clone(&ai_started);
+        let ai_release_clone = Arc::clone(&ai_release);
+
+        let harper: Arc<dyn TextChecker> = Arc::new(FakeChecker::new(|text| {
+            Ok(Correction::from_non_empty(text, text.replace("teh", "the")))
+        }));
+        let ai: Arc<dyn TextChecker> = Arc::new(ParallelAi {
+            started: ai_started_clone,
+            release: ai_release_clone,
+        });
+        let (engine, mut events) = ActiveEditorEngine::with_ai_checker(
+            Some(harper),
+            Some(ai),
+            Duration::from_millis(10),
+            &Handle::current(),
+        );
+
+        engine.observe(draft(&["teh app should utilize rust"], 1));
+        let first = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("Harper event arrives before AI finishes")
+            .expect("channel open");
+        let ObserverEvent::Suggestions(harper_snap) = first else {
+            panic!("expected Suggestions from Harper, got {first:?}");
+        };
+        assert_eq!(harper_snap.suggestions.len(), 1);
+        assert_eq!(harper_snap.suggestions[0].original, "teh");
+        assert_eq!(harper_snap.suggestions[0].source, SuggestionSource::Harper);
+
+        tokio::time::timeout(Duration::from_secs(1), ai_started.notified())
+            .await
+            .expect("AI check should run in parallel");
+        ai_release.notify_waiters();
+
+        let second = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("merged AI event")
+            .expect("channel open");
+        let ObserverEvent::Suggestions(merged_snap) = second else {
+            panic!("expected merged Suggestions, got {second:?}");
+        };
+        assert_eq!(merged_snap.suggestions.len(), 2);
+        assert_eq!(merged_snap.suggestions[0].original, "teh");
+        assert_eq!(merged_snap.suggestions[0].replacement, "the");
+        assert_eq!(merged_snap.suggestions[0].source, SuggestionSource::Harper);
+        assert_eq!(merged_snap.suggestions[1].original, "utilize");
+        assert_eq!(merged_snap.suggestions[1].replacement, "use");
+        assert_eq!(
+            merged_snap.suggestions[1].category,
+            UnderlineCategory::Clarity
+        );
+        assert_eq!(
+            merged_snap.suggestions[1].source,
+            SuggestionSource::AiRewrite
+        );
+        assert_eq!(merged_snap.large_rewrite, None);
+
+        // Switching AI backend to None removes AI underlines while keeping Harper intact.
+        engine.set_ai_checker(None);
+        let after_disable = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("Harper-only event after disabling AI")
+            .expect("channel open");
+        let ObserverEvent::Suggestions(harper_only) = after_disable else {
+            panic!("expected Suggestions after disabling AI, got {after_disable:?}");
+        };
+        assert_eq!(harper_only.suggestions.len(), 1);
+        assert_eq!(harper_only.suggestions[0].original, "teh");
+    }
+
+    #[tokio::test]
+    async fn drops_background_ai_large_rewrite_and_stale_responses_silently() {
+        let harper: Arc<dyn TextChecker> = Arc::new(FakeChecker::new(|text| {
+            Ok(Correction::from_non_empty(text, text.replace("teh", "the")))
+        }));
+        let ai: Arc<dyn TextChecker> = Arc::new(FakeChecker::new(|_text| {
+            Ok(Correction {
+                text: String::from("completely rewritten sentence by ai"),
+                large_rewrite: true,
+            })
+        }));
+        let (engine, mut events) = ActiveEditorEngine::with_ai_checker(
+            Some(harper),
+            Some(ai),
+            Duration::from_millis(10),
+            &Handle::current(),
+        );
+
+        engine.observe(draft(&["teh short draft with enough words"], 1));
+        let first = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("first event")
+            .expect("channel open");
+        let ObserverEvent::Suggestions(snap) = first else {
+            panic!("expected Suggestions, got {first:?}");
+        };
+        assert_eq!(
+            snap.large_rewrite, None,
+            "background AI LargeRewrite dropped"
+        );
+        assert_eq!(snap.suggestions.len(), 1, "Harper span stays intact");
+
+        // Any follow-up emission from AI must also have large_rewrite == None and no AI spans.
+        if let Ok(Some(ObserverEvent::Suggestions(second))) =
+            tokio::time::timeout(Duration::from_millis(60), events.recv()).await
+        {
+            assert_eq!(second.large_rewrite, None);
+            assert!(
+                second
+                    .suggestions
+                    .iter()
+                    .all(|s| s.source == SuggestionSource::Harper)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancels_in_flight_ai_check_on_disable_and_focus_clear() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let harper: Arc<dyn TextChecker> = Arc::new(FakeChecker::new(|text| {
+            Ok(Correction::from_non_empty(text, text.replace("teh", "the")))
+        }));
+        let ai: Arc<dyn TextChecker> = Arc::new(DelayedChecker::new(
+            Arc::clone(&started),
+            Arc::clone(&release),
+        ));
+        let (engine, mut events) = ActiveEditorEngine::with_ai_checker(
+            Some(harper),
+            Some(ai),
+            Duration::from_millis(10),
+            &Handle::current(),
+        );
+
+        engine.observe(draft(&["slow"], 1));
+        let _ = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("Harper event");
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("AI started");
+
+        engine.set_ai_checker(None);
+        release.notify_waiters();
+        let after = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("Harper-only event after AI cancelled")
+            .expect("channel open");
+        let ObserverEvent::Suggestions(snap) = after else {
+            panic!("expected Suggestions, got {after:?}");
+        };
+        assert!(snap.suggestions.is_empty(), "stale AI span must not leak");
+
+        let stray = tokio::time::timeout(Duration::from_millis(60), events.recv()).await;
+        assert!(stray.is_err(), "cancelled AI task must not emit later");
+    }
+
+    #[test]
+    fn merge_handles_insertions_and_touching_boundaries() {
+        let harper = vec![SuggestionSpan {
+            paragraph_index: 0,
+            start_utf16: 4,
+            end_utf16: 7,
+            original: String::from("teh"),
+            replacement: String::from("the"),
+            alternatives: Vec::new(),
+            category: UnderlineCategory::Spelling,
+            source: SuggestionSource::Harper,
+        }];
+        let ai = vec![
+            SuggestionSpan {
+                paragraph_index: 0,
+                start_utf16: 4,
+                end_utf16: 4,
+                original: String::new(),
+                replacement: String::from("a"),
+                alternatives: Vec::new(),
+                category: UnderlineCategory::Clarity,
+                source: SuggestionSource::AiRewrite,
+            },
+            SuggestionSpan {
+                paragraph_index: 0,
+                start_utf16: 0,
+                end_utf16: 3,
+                original: String::from("pls"),
+                replacement: String::from("please"),
+                alternatives: Vec::new(),
+                category: UnderlineCategory::Clarity,
+                source: SuggestionSource::AiRewrite,
+            },
+        ];
+        let merged = merge_harper_and_ai_spans(harper, ai);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].original, "pls");
+        assert_eq!(merged[1].original, "teh");
     }
 }

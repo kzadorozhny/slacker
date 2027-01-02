@@ -220,6 +220,7 @@ fn meta_row_min_width(payload: &FixPanelPayload) -> f64 {
         FixPanelPayload::DictionaryChoices(_)
         | FixPanelPayload::Suggestion(_)
         | FixPanelPayload::SuggestionVariants(_)
+        | FixPanelPayload::Loading(_)
         | FixPanelPayload::Fallback(_) => ICON_BUTTON_WITH_GAP_PT,
     };
     CARD_CHROME_X_PT + DOT_WITH_GAP_PT + label_width + right_controls
@@ -267,6 +268,12 @@ pub fn estimate_payload_width(payload: &FixPanelPayload) -> f64 {
             .iter()
             .map(|variant| suggestion_preferred_width(variant, DiffGranularity::Word))
             .fold(MIN_PANEL_WIDTH, f64::max),
+        FixPanelPayload::Loading(loading) => {
+            CARD_CHROME_X_PT
+                + DOT_WITH_GAP_PT
+                + DIFF_BUTTON_PADDING_X
+                + char_count_f64(&loading.message) * AVG_BODY_CHAR_PT
+        }
         FixPanelPayload::Fallback(content) => {
             let max_line = content
                 .suggested_text
@@ -314,6 +321,9 @@ fn estimate_suggestion_height_for_width(
 pub fn estimate_payload_height(payload: &FixPanelPayload) -> f64 {
     let width = estimate_payload_width(payload);
     match payload {
+        FixPanelPayload::Loading(_) => (BASE_CHROME_HEIGHT + CHOICE_ROW_HEIGHT_PT)
+            .ceil()
+            .clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT),
         FixPanelPayload::Fallback(content) => {
             estimate_fallback_height_for_width(&content.suggested_text, width)
         }
@@ -866,6 +876,43 @@ fn optional_non_empty_str(value: &JsonValue, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Content rendered inside the floating fix panel while an explicit AI rewrite is generating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadingContent {
+    pub message: String,
+}
+
+impl LoadingContent {
+    /// Default status copy shown while generating an explicit selection AI rewrite.
+    pub const DEFAULT_MESSAGE: &str = "Generating rewrite…";
+
+    /// Encodes this loading payload for the NSH host channel.
+    pub fn to_json(&self) -> JsonValue {
+        json!({
+            "kind": "loading",
+            "message": self.message,
+        })
+    }
+
+    /// Decodes a loading payload received over the NSH host channel.
+    pub fn from_json(value: &JsonValue) -> Option<Self> {
+        if value.get("kind").and_then(JsonValue::as_str)? != "loading" {
+            return None;
+        }
+        let message = optional_non_empty_str(value, "message")
+            .unwrap_or_else(|| String::from(Self::DEFAULT_MESSAGE));
+        Some(Self { message })
+    }
+}
+
+impl Default for LoadingContent {
+    fn default() -> Self {
+        Self {
+            message: String::from(Self::DEFAULT_MESSAGE),
+        }
+    }
+}
+
 /// Mode-tagged payload rendered by [`FixPanelView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixPanelPayload {
@@ -875,6 +922,8 @@ pub enum FixPanelPayload {
     DictionaryChoices(DictionaryChoicesContent),
     /// Multi-word or AI rewrite card with one or more selectable variants.
     SuggestionVariants(SuggestionVariantsContent),
+    /// Non-clickable generating state while an explicit AI rewrite is in flight (ADR 0019).
+    Loading(LoadingContent),
     /// Fallback/review panel with Copy and close actions (ADR 0006).
     Fallback(FixPanelContent),
 }
@@ -896,17 +945,22 @@ impl FixPanelPayload {
         matches!(self, Self::DictionaryChoices(_))
     }
 
+    /// Returns `true` when displaying a non-clickable AI rewrite loading state.
+    pub const fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading(_))
+    }
+
     /// Returns `true` when displaying a non-clickable fallback/review card.
     pub const fn is_fallback(&self) -> bool {
         matches!(self, Self::Fallback(_))
     }
 
-    /// Number of selectable diff variants (0 for dictionary and fallback modes).
+    /// Number of selectable diff variants (0 for dictionary, loading, and fallback modes).
     pub fn variant_count(&self) -> usize {
         match self {
             Self::Suggestion(_) => 1,
             Self::SuggestionVariants(group) => group.variants.len(),
-            Self::DictionaryChoices(_) | Self::Fallback(_) => 0,
+            Self::DictionaryChoices(_) | Self::Loading(_) | Self::Fallback(_) => 0,
         }
     }
 
@@ -919,7 +973,10 @@ impl FixPanelPayload {
     pub fn initial_variant_index(&self) -> usize {
         match self {
             Self::SuggestionVariants(group) => group.clamped_initial_index(),
-            Self::Suggestion(_) | Self::DictionaryChoices(_) | Self::Fallback(_) => 0,
+            Self::Suggestion(_)
+            | Self::DictionaryChoices(_)
+            | Self::Loading(_)
+            | Self::Fallback(_) => 0,
         }
     }
 
@@ -929,7 +986,7 @@ impl FixPanelPayload {
             Self::Suggestion(suggestion) => Some(suggestion.clone()),
             Self::SuggestionVariants(group) => group.variant_at(variant_index).cloned(),
             Self::DictionaryChoices(dict) => Some(dict.primary_suggestion()),
-            Self::Fallback(_) => None,
+            Self::Loading(_) | Self::Fallback(_) => None,
         }
     }
 
@@ -951,6 +1008,7 @@ impl FixPanelPayload {
                 }
             }
             Self::SuggestionVariants(group) => String::from(group.badge.label()),
+            Self::Loading(_) => String::from(SuggestionBadge::AiRewrite.label()),
             Self::Fallback(content) => content.reason.short_label(),
         }
     }
@@ -961,6 +1019,7 @@ impl FixPanelPayload {
             Self::Suggestion(_) => SuggestionBadge::Suggestion.title(),
             Self::DictionaryChoices(_) => "Spelling suggestions",
             Self::SuggestionVariants(group) => group.badge.title(),
+            Self::Loading(_) => "Generating rewrite",
             Self::Fallback(content) => content.reason.title(),
         }
     }
@@ -970,6 +1029,7 @@ impl FixPanelPayload {
         match self {
             Self::Suggestion(_) | Self::DictionaryChoices(_) => SuggestionBadge::Suggestion.label(),
             Self::SuggestionVariants(group) => group.badge.label(),
+            Self::Loading(_) => SuggestionBadge::AiRewrite.label(),
             Self::Fallback(content) => content.reason.badge(),
         }
     }
@@ -980,6 +1040,7 @@ impl FixPanelPayload {
                 SuggestionBadge::Suggestion.dot_color()
             }
             Self::SuggestionVariants(group) => group.badge.dot_color(),
+            Self::Loading(_) => SuggestionBadge::AiRewrite.dot_color(),
             Self::Fallback(content) => content.reason.dot_color(),
         }
     }
@@ -993,6 +1054,7 @@ impl FixPanelPayload {
                 .variant_at(variant_index)
                 .map(|v| v.explanation.clone())
                 .unwrap_or_default(),
+            Self::Loading(loading) => loading.message.clone(),
             Self::Fallback(content) => content.reason.message(),
         }
     }
@@ -1005,6 +1067,7 @@ impl FixPanelPayload {
             Self::SuggestionVariants(group) => group
                 .variant_at(variant_index)
                 .and_then(|v| v.detail.as_deref()),
+            Self::Loading(_) => None,
             Self::Fallback(content) => content.detail.as_deref(),
         }
     }
@@ -1025,6 +1088,7 @@ impl FixPanelPayload {
             Self::Suggestion(suggestion) => suggestion.to_json(),
             Self::DictionaryChoices(dict) => dict.to_json(),
             Self::SuggestionVariants(group) => group.to_json(),
+            Self::Loading(loading) => loading.to_json(),
             Self::Fallback(content) => content.to_json(),
         }
     }
@@ -1048,6 +1112,7 @@ impl FixPanelPayload {
             Some("suggestion_variants") => {
                 SuggestionVariantsContent::from_json(value).map(Self::SuggestionVariants)
             }
+            Some("loading") => LoadingContent::from_json(value).map(Self::Loading),
             _ => FixPanelContent::from_json(value).map(Self::Fallback),
         }
     }
@@ -1088,9 +1153,9 @@ fn diff_granularity_for_payload(
 ) -> DiffGranularity {
     match payload {
         FixPanelPayload::Suggestion(_) => diff_granularity_for_suggestion(suggestion),
-        FixPanelPayload::SuggestionVariants(_) | FixPanelPayload::Fallback(_) => {
-            DiffGranularity::Word
-        }
+        FixPanelPayload::SuggestionVariants(_)
+        | FixPanelPayload::Loading(_)
+        | FixPanelPayload::Fallback(_) => DiffGranularity::Word,
         FixPanelPayload::DictionaryChoices(_) => DiffGranularity::Char,
     }
 }
@@ -1320,7 +1385,8 @@ fn fallback_suggested_text(payload: &FixPanelPayload) -> String {
         FixPanelPayload::Fallback(content) => content.suggested_text.clone(),
         FixPanelPayload::Suggestion(_)
         | FixPanelPayload::DictionaryChoices(_)
-        | FixPanelPayload::SuggestionVariants(_) => String::new(),
+        | FixPanelPayload::SuggestionVariants(_)
+        | FixPanelPayload::Loading(_) => String::new(),
     }
 }
 
@@ -1438,7 +1504,9 @@ impl FixPanelSelection {
                     false
                 }
             }
-            FixPanelPayload::Suggestion(_) | FixPanelPayload::Fallback(_) => false,
+            FixPanelPayload::Suggestion(_)
+            | FixPanelPayload::Loading(_)
+            | FixPanelPayload::Fallback(_) => false,
         }
     }
 
@@ -1490,6 +1558,7 @@ fn dispatch_keyboard_action(
                     on_post(FIX_PANEL_POST_APPLY, variant.to_json());
                 }
             }
+            FixPanelPayload::Loading(_) => {}
             FixPanelPayload::Fallback(content) => {
                 on_post(
                     FIX_PANEL_POST_COPY,
@@ -1512,7 +1581,7 @@ fn dispatch_keyboard_action(
                     on_post(FIX_PANEL_POST_IGNORE, variant.to_json());
                 }
             }
-            FixPanelPayload::Fallback(_) => {}
+            FixPanelPayload::Loading(_) | FixPanelPayload::Fallback(_) => {}
         },
         FixPanelKeyAction::Dismiss => {
             let body = payload
@@ -1770,11 +1839,43 @@ fn render_action_band(
                     render_clickable_suggestion(state, active_variant, idx, font_size, on_post)
                         .into_element()
                 }
+                FixPanelPayload::Loading(loading) => {
+                    render_loading_action_row(&loading, font_size).into_element()
+                }
                 FixPanelPayload::Fallback(_) => {
                     render_fallback_action_row(state, font_size, on_post).into_element()
                 }
             }
         }))
+}
+
+fn render_loading_action_row(loading: &LoadingContent, font_size: Signal<f32>) -> impl IntoElement {
+    view()
+        .test_id("fix-panel-loading")
+        .w_full()
+        .min_h(move || px(single_line_row_height(type_scale(font_size))))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .child(
+            view()
+                .size(px(10.0))
+                .flex_shrink_0()
+                .rounded(px(999.0))
+                .border(px(1.5))
+                .border_color(DOT_AI_REWRITE),
+        )
+        .child(
+            text(loading.message.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_overflow(EllipsizeMode::Tail)
+                .text_size(move || px(type_scale(font_size).body()))
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 fn render_fallback_action_row(
@@ -2242,14 +2343,14 @@ mod tests {
     use super::{
         DIFF_ADDED_BG, DIFF_ADDED_FG, DIFF_REMOVED_BG, DIFF_REMOVED_FG, DictionaryChoicesContent,
         DiffGranularity, DiffSegment, FallbackReason, FixPanelContent, FixPanelKeyAction,
-        FixPanelPayload, INTERACTIVE_ACTIVE_BG, INTERACTIVE_HOVER_BG, MAX_DICTIONARY_CHOICES,
-        MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement,
-        SuggestionBadge, SuggestionContent, SuggestionVariantsContent, compute_char_diff,
-        compute_word_diff, diff_granularity_for_payload, diff_granularity_for_suggestion,
-        estimate_panel_height, estimate_payload_height, estimate_payload_size,
-        estimate_payload_width, is_single_word_replacement, parse_keyboard_action,
-        parse_step_choice_delta, single_line_row_height, step_choice_index, step_variant_index,
-        wheel_delta_step,
+        FixPanelPayload, INTERACTIVE_ACTIVE_BG, INTERACTIVE_HOVER_BG, LoadingContent,
+        MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH,
+        PanelPlacement, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
+        compute_char_diff, compute_word_diff, diff_granularity_for_payload,
+        diff_granularity_for_suggestion, dispatch_keyboard_action, estimate_panel_height,
+        estimate_payload_height, estimate_payload_size, estimate_payload_width,
+        is_single_word_replacement, parse_keyboard_action, parse_step_choice_delta,
+        single_line_row_height, step_choice_index, step_variant_index, wheel_delta_step,
     };
     use crate::typography::{
         DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, UiTypeScale,
@@ -3034,6 +3135,59 @@ mod tests {
                 &accum
             ),
             Some(-1)
+        );
+    }
+
+    #[test]
+    fn round_trips_loading_payload_and_ignores_apply_and_ignore_actions() {
+        let default_loading = LoadingContent::default();
+        assert_eq!(default_loading.message, "Generating rewrite…");
+
+        let payload = FixPanelPayload::Loading(default_loading);
+        assert!(payload.is_loading());
+        assert!(!payload.is_suggestion());
+        assert!(!payload.is_dictionary_choices());
+        assert!(!payload.is_fallback());
+        assert_eq!(payload.category_label(), "AI Rewrite");
+        assert_eq!(payload.variant_count(), 0);
+        assert_eq!(payload.active_suggestion(0), None);
+        assert_eq!(estimate_payload_size(&payload), (260.0, 86.0));
+
+        assert_eq!(
+            FixPanelPayload::from_json(&payload.to_json()),
+            Some(payload.clone()),
+            "loading payload should round-trip through JSON"
+        );
+        assert_eq!(
+            FixPanelPayload::from_json(&serde_json::json!({ "kind": "loading" })),
+            Some(payload.clone()),
+            "missing message should default to Generating rewrite…"
+        );
+        assert_eq!(
+            FixPanelPayload::from_json(&serde_json::json!({ "kind": "loading", "message": "" })),
+            Some(payload.clone()),
+            "empty message should default to Generating rewrite…"
+        );
+
+        let posts = std::cell::RefCell::new(Vec::new());
+        dispatch_keyboard_action(&payload, 0, 0, FixPanelKeyAction::Apply, |name, data| {
+            posts.borrow_mut().push((name, data));
+        });
+        dispatch_keyboard_action(&payload, 0, 0, FixPanelKeyAction::Ignore, |name, data| {
+            posts.borrow_mut().push((name, data));
+        });
+        assert!(
+            posts.borrow().is_empty(),
+            "Loading mode must treat Apply and Ignore actions as no-ops"
+        );
+
+        dispatch_keyboard_action(&payload, 0, 0, FixPanelKeyAction::Dismiss, |name, data| {
+            posts.borrow_mut().push((name, data));
+        });
+        assert_eq!(
+            *posts.borrow(),
+            vec![(super::FIX_PANEL_POST_DISMISS, serde_json::Value::Null)],
+            "Loading mode Dismiss must post null payload"
         );
     }
 }

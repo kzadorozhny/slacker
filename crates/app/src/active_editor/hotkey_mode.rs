@@ -230,125 +230,6 @@ pub(crate) fn resolve_selection_span(
     })
 }
 
-/// Text slice selected for inline AI rewrite when no selection or active underline exists.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RewriteScope {
-    pub(crate) paragraph_index: usize,
-    pub(crate) start_utf16: usize,
-    pub(crate) end_utf16: usize,
-    pub(crate) text: String,
-    pub(crate) is_whole_field: bool,
-}
-
-/// Chooses the whole editor field when within `max_chars`, or otherwise the last
-/// paragraph (up to `max_chars`) ending at the cursor position.
-pub(crate) fn select_field_rewrite_scope(
-    text: &str,
-    cursor_utf16: usize,
-    max_chars: usize,
-) -> Option<RewriteScope> {
-    if text.trim().is_empty() || max_chars == 0 {
-        return None;
-    }
-    if text.chars().count() <= max_chars {
-        return Some(RewriteScope {
-            paragraph_index: 0,
-            start_utf16: 0,
-            end_utf16: utf16_len(text),
-            text: text.to_owned(),
-            is_whole_field: true,
-        });
-    }
-
-    let cursor_byte = utf16_offset_to_byte(text, cursor_utf16);
-    let paragraphs = split_paragraph_byte_ranges(text);
-    let current_idx = paragraphs
-        .iter()
-        .position(|&(start, end)| cursor_byte >= start && cursor_byte <= end)
-        .unwrap_or_else(|| paragraphs.len().saturating_sub(1));
-
-    let (para_idx, slice_start, slice_end) = {
-        let (start, _) = paragraphs[current_idx];
-        let upto_cursor = &text[start..cursor_byte];
-        if !upto_cursor.trim().is_empty() {
-            (current_idx, start, cursor_byte)
-        } else if let Some(prev) = (0..current_idx)
-            .rev()
-            .find(|&idx| !text[paragraphs[idx].0..paragraphs[idx].1].trim().is_empty())
-        {
-            (prev, paragraphs[prev].0, paragraphs[prev].1)
-        } else {
-            let first = (0..paragraphs.len())
-                .find(|&idx| !text[paragraphs[idx].0..paragraphs[idx].1].trim().is_empty())?;
-            (first, paragraphs[first].0, paragraphs[first].1)
-        }
-    };
-
-    let candidate = &text[slice_start..slice_end];
-    let trimmed_start_rel = trim_left_to_max_chars(candidate, max_chars);
-    let final_start = slice_start + trimmed_start_rel;
-    let final_text = &text[final_start..slice_end];
-    if final_text.trim().is_empty() {
-        return None;
-    }
-
-    Some(RewriteScope {
-        paragraph_index: para_idx,
-        start_utf16: utf16_len(&text[..final_start]),
-        end_utf16: utf16_len(&text[..slice_end]),
-        text: final_text.to_owned(),
-        is_whole_field: false,
-    })
-}
-
-fn split_paragraph_byte_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    for (idx, ch) in text.char_indices() {
-        if ch == '\n' {
-            ranges.push((start, idx));
-            start = idx + 1;
-        }
-    }
-    ranges.push((start, text.len()));
-    ranges
-}
-
-fn utf16_offset_to_byte(text: &str, target_utf16: usize) -> usize {
-    let mut seen = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        let next = seen + ch.len_utf16();
-        if next > target_utf16 {
-            return byte_idx;
-        }
-        seen = next;
-    }
-    text.len()
-}
-
-fn trim_left_to_max_chars(slice: &str, max_chars: usize) -> usize {
-    let total_chars = slice.chars().count();
-    if total_chars <= max_chars {
-        return 0;
-    }
-    let drop_chars = total_chars - max_chars;
-    let raw_start = slice
-        .char_indices()
-        .nth(drop_chars)
-        .map_or(slice.len(), |(idx, _)| idx);
-    // Prefer starting on a word boundary when one falls inside the bounded suffix.
-    if raw_start > 0
-        && !slice[..raw_start].ends_with(char::is_whitespace)
-        && let Some(ws_rel) = slice[raw_start..].find(char::is_whitespace)
-    {
-        let after_ws = raw_start + ws_rel;
-        if let Some(non_ws_rel) = slice[after_ws..].find(|ch: char| !ch.is_whitespace()) {
-            return after_ws + non_ws_rel;
-        }
-    }
-    raw_start
-}
-
 fn locate_paragraph_index(lengths: &[usize], offset_utf16: usize) -> usize {
     let mut start = 0;
     for (index, &len) in lengths.iter().enumerate() {
@@ -399,6 +280,7 @@ pub(crate) fn advance_snapshot_after_apply(
                     replacement: span.replacement.clone(),
                     alternatives: span.alternatives.clone(),
                     category: span.category,
+                    source: span.source,
                 })
             } else {
                 Some(span.clone())
@@ -979,6 +861,7 @@ mod tests {
     use slacker_ui::{OverlayRect, UnderlineCategory, UnderlineSpanKind};
 
     use super::*;
+    use crate::active_editor::SuggestionSource;
     use crate::ax::AppInstance;
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
@@ -1009,6 +892,7 @@ mod tests {
             replacement: repl.to_owned(),
             alternatives: Vec::new(),
             category: UnderlineCategory::Spelling,
+            source: SuggestionSource::Harper,
         }
     }
 
@@ -1140,30 +1024,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn selects_whole_field_or_cursor_bounded_last_paragraph() {
-        let whole = select_field_rewrite_scope("short draft", 5, 100).expect("whole field");
-        assert!(whole.is_whole_field);
-        assert_eq!(whole.text, "short draft");
-
-        let long = "First paragraph here.\nSecond paragraph with more text.\nThird paragraph tail.";
-        // Cursor at end of paragraph 2 (byte 22..54 -> UTF-16 22..54).
-        let cursor = utf16_len("First paragraph here.\nSecond paragraph");
-        let bounded = select_field_rewrite_scope(long, cursor, 30).expect("bounded paragraph");
-        assert!(!bounded.is_whole_field);
-        assert_eq!(bounded.paragraph_index, 1);
-        assert_eq!(bounded.text, "Second paragraph");
-        assert_eq!(bounded.end_utf16, cursor);
-
-        // Long single paragraph trims left to max_chars on a word boundary when possible.
-        let very_long = "alpha beta gamma delta epsilon zeta";
-        let trimmed =
-            select_field_rewrite_scope(very_long, utf16_len(very_long), 15).expect("trimmed");
-        assert!(!trimmed.is_whole_field);
-        assert!(trimmed.text.chars().count() <= 15);
-        assert!(very_long.ends_with(&trimmed.text));
     }
 
     #[test]

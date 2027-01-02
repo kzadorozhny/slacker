@@ -22,7 +22,7 @@ interface ViewStyleSnapshot {
 
 interface FixPanelCase {
   slug: string;
-  mode: "dictionary" | "suggestion" | "variants" | "fallback";
+  mode: "dictionary" | "suggestion" | "variants" | "loading" | "fallback";
   placement: Placement;
   payload: Record<string, unknown>;
   metaLabel: string;
@@ -170,6 +170,19 @@ const FIX_PANEL_CASES: FixPanelCase[] = [
       replacement: "",
       explanation: 'Remove "extra".',
       detail: null,
+    },
+  },
+  {
+    slug: "ai-loading",
+    mode: "loading",
+    placement: "above",
+    metaLabel: "AI Rewrite",
+    width: 260,
+    height: 86,
+    payload: {
+      kind: "loading",
+      placement: "above",
+      message: "Generating rewrite…",
     },
   },
   {
@@ -475,7 +488,15 @@ function assertBandOrder(tree: LayoutNode[], item: FixPanelCase, context: string
   }
 
   const ignore = findLayoutNodeByTestId(tree, "fix-panel-ignore");
-  if (item.mode === "fallback") {
+  if (item.mode === "loading") {
+    if (ignore !== null) {
+      throw new Error(`${context}: Loading mode must hide Ignore icon button`);
+    }
+    const loadingRow = findLayoutNodeByTestId(tree, "fix-panel-loading");
+    if (!loadingRow) {
+      throw new Error(`${context}: missing fix-panel-loading`);
+    }
+  } else if (item.mode === "fallback") {
     if (ignore !== null) {
       throw new Error(`${context}: Fallback mode must hide Ignore icon button`);
     }
@@ -586,6 +607,10 @@ function assertFixPanelA11y(root: A11yNode | null, item: FixPanelCase): void {
           (n.name === "Previous suggestion variant" || n.name === "Next suggestion variant"),
       ),
     ).toBe(false);
+  } else if (item.mode === "loading") {
+    expect(nodes.some((n) => n.role === "button" && n.name === "Apply suggested fix")).toBe(false);
+    expect(nodes.some((n) => n.role === "button" && n.name === "Ignore suggestion")).toBe(false);
+    expect(nodes.some((n) => n.role === "button" && n.name === "Copy suggested fix")).toBe(false);
   } else if (item.mode === "fallback") {
     expect(
       nodes.some((n) => n.role === "button" && n.name === "Copy suggested fix" && !n.disabled),
@@ -632,7 +657,7 @@ function assertVisualOrder(
 }
 
 for (const scheme of ["light", "dark"] as Scheme[]) {
-  test(`fix panel renders all 18 fixtures without scrolling, with band order, hit-testing, and hover (${scheme})`, async () => {
+  test(`fix panel renders all 19 fixtures without scrolling, with band order, hit-testing, and hover (${scheme})`, async () => {
     const app = await open("..", {
       width: MIN_PANEL_WIDTH,
       height: MIN_PANEL_HEIGHT,
@@ -715,6 +740,15 @@ for (const scheme of ["light", "dark"] as Scheme[]) {
           await app.press(`id:fix-panel-choice-${idx}`);
         }
         await app.press("id:fix-panel-ignore");
+        await app.press("id:fix-panel-dismiss");
+      } else if (item.mode === "loading") {
+        await app.screenshot(`artifacts/fix-panel-${item.slug}-${scheme}.png`);
+
+        const restingLoading = app.viewStyle("id:fix-panel-loading") as ViewStyleSnapshot | null;
+        await app.hover("id:fix-panel-loading");
+        const hoveredLoading = app.viewStyle("id:fix-panel-loading") as ViewStyleSnapshot | null;
+        expect(hoveredLoading).toEqual(restingLoading);
+
         await app.press("id:fix-panel-dismiss");
       } else if (item.mode === "fallback") {
         await app.screenshot(`artifacts/fix-panel-${item.slug}-${scheme}.png`);

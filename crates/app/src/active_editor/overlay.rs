@@ -1486,6 +1486,7 @@ mod tests {
                 replacement: String::from("the"),
                 alternatives: Vec::new(),
                 category: UnderlineCategory::Spelling,
+                source: crate::active_editor::SuggestionSource::Harper,
             }],
             large_rewrite: None,
         }
@@ -1720,6 +1721,7 @@ mod tests {
                 replacement: String::from("the"),
                 alternatives: Vec::new(),
                 category: UnderlineCategory::Spelling,
+                source: crate::active_editor::SuggestionSource::Harper,
             },
             SuggestionSpan {
                 paragraph_index: 0,
@@ -1729,6 +1731,7 @@ mod tests {
                 replacement: String::from("very"),
                 alternatives: Vec::new(),
                 category: UnderlineCategory::Grammar,
+                source: crate::active_editor::SuggestionSource::Harper,
             },
             SuggestionSpan {
                 paragraph_index: 0,
@@ -1738,6 +1741,7 @@ mod tests {
                 replacement: String::new(),
                 alternatives: Vec::new(),
                 category: UnderlineCategory::Clarity,
+                source: crate::active_editor::SuggestionSource::Harper,
             },
         ];
         let segments = build_underline_segments(&spans, &suggestions, visible);
@@ -1818,6 +1822,7 @@ mod tests {
                     replacement: String::from("quick"),
                     alternatives: Vec::new(),
                     category: UnderlineCategory::Spelling,
+                    source: crate::active_editor::SuggestionSource::Harper,
                 },
                 SuggestionSpan {
                     paragraph_index: 0,
@@ -1827,6 +1832,7 @@ mod tests {
                     replacement: String::from("the"),
                     alternatives: Vec::new(),
                     category: UnderlineCategory::Spelling,
+                    source: crate::active_editor::SuggestionSource::Harper,
                 },
             ],
             large_rewrite: None,

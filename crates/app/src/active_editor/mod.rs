@@ -17,5 +17,6 @@ mod writeback;
 
 pub(crate) use coordinator::ActiveEditorCoordinator;
 pub(crate) use engine::{
-    CachedParagraph, CheckFuture, CheckParagraphFuture, ParagraphSpan, TextChecker,
+    CachedParagraph, CheckFuture, CheckParagraphFuture, ParagraphSpan, SuggestionSource,
+    TextChecker,
 };

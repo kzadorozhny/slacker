@@ -1,6 +1,6 @@
 //! `NSWorkspace` frontmost-app observer and Accessibility draft reader.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use block2::RcBlock;
 use objc2::{
@@ -157,6 +157,14 @@ impl ActiveEditorObserver {
             center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
         };
         self.workspace_token = Some(token);
+    }
+
+    /// Swaps or disables the parallel background AI checker without disrupting Harper.
+    pub(crate) fn set_ai_checker(
+        &self,
+        checker: Option<Arc<dyn crate::active_editor::TextChecker>>,
+    ) {
+        self.engine.set_ai_checker(checker);
     }
 
     /// Reads the current frontmost app's focused draft if opted in and submits it to

@@ -24,9 +24,9 @@ use slacker_ui::{
     DEFAULT_UI_FONT_SIZE, DictionaryChoicesContent, FIX_PANEL_EVENT_SHOW,
     FIX_PANEL_EVENT_STEP_CHOICE, FIX_PANEL_EVENT_STEP_VARIANT, FIX_PANEL_EVENT_TRIGGER_ACTION,
     FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS, FIX_PANEL_POST_IGNORE,
-    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, MAX_DICTIONARY_CHOICES,
-    MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH, PanelPlacement,
-    SuggestionBadge, SuggestionContent, SuggestionVariantsContent, UiTypeScale,
+    FallbackReason, FixPanelContent, FixPanelPayload, FixPanelView, LoadingContent,
+    MAX_DICTIONARY_CHOICES, MAX_PANEL_HEIGHT, MIN_PANEL_HEIGHT, MIN_PANEL_WIDTH, PANEL_WIDTH,
+    PanelPlacement, SuggestionBadge, SuggestionContent, SuggestionVariantsContent, UiTypeScale,
     estimate_panel_height, estimate_payload_height, estimate_payload_size, fix_panel_capabilities,
 };
 
@@ -410,6 +410,32 @@ fn assert_band_order(
     );
 
     match payload {
+        FixPanelPayload::Loading(_) => {
+            assert!(
+                nodes
+                    .iter()
+                    .all(|n| n.test_id.as_deref() != Some("fix-panel-ignore")),
+                "{context}: Loading mode must hide Ignore icon button"
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .all(|n| n.test_id.as_deref() != Some("fix-panel-copy")),
+                "{context}: Loading mode must hide Copy button"
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .all(|n| n.test_id.as_deref() != Some("fix-panel-apply")),
+                "{context}: Loading mode must hide Apply button"
+            );
+            let loading = find_layout_node(&nodes, "fix-panel-loading");
+            assert_node_inside(
+                loading,
+                body,
+                &format!("{context}: Loading row inside body"),
+            );
+        }
         FixPanelPayload::Fallback(_) => {
             assert!(
                 nodes
@@ -557,6 +583,15 @@ fn assert_fixture_contrast(screen: &Screen, payload: &FixPanelPayload, context: 
                 &format!("{context} Ignore"),
             );
         }
+        FixPanelPayload::Loading(loading) => {
+            assert_text_contrast(
+                screen,
+                &format!("id:fix-panel-loading >> text:{}", loading.message),
+                "id:fix-panel-root",
+                WCAG_AA_NORMAL,
+                &format!("{context} loading message"),
+            );
+        }
         FixPanelPayload::Fallback(fallback) => {
             let snippet_prefix: String = fallback.suggested_text.chars().take(18).collect();
             assert_text_contrast(
@@ -610,6 +645,13 @@ fn assert_variant_controls_a11y(
             "{context}: expected < / > controls to be hidden"
         ),
     }
+}
+
+fn assert_button_absent(root_a11y: &slacker_test::A11yNode, label: &str, context: &str) {
+    assert!(
+        find_accessibility_node(root_a11y, AccessibilityRole::Button, label).is_none(),
+        "{context}: must not expose button {label:?}"
+    );
 }
 
 fn assert_fixture_a11y(screen: &Screen, payload: &FixPanelPayload, context: &str) {
@@ -668,6 +710,16 @@ fn assert_fixture_a11y(screen: &Screen, payload: &FixPanelPayload, context: &str
             };
             assert_variant_controls_a11y(&root_a11y, steppers, context);
         }
+        FixPanelPayload::Loading(_) => {
+            for label in [
+                "Apply suggested fix",
+                "Ignore suggestion",
+                "Copy suggested fix",
+            ] {
+                assert_button_absent(&root_a11y, label, context);
+            }
+            assert_variant_controls_a11y(&root_a11y, SteppersVisibility::Hidden, context);
+        }
         FixPanelPayload::Fallback(_) => {
             assert!(
                 find_accessibility_node(
@@ -696,8 +748,8 @@ fn fix_panel_all_fixtures_pass_zero_scroll_layout_a11y_and_contrast() {
     let fixtures = fix_panel_fixtures();
     assert_eq!(
         fixtures.len(),
-        18,
-        "expected full 18-fixture fix panel matrix, got {}",
+        19,
+        "expected full 19-fixture fix panel matrix, got {}",
         fixtures.len()
     );
 
@@ -753,7 +805,7 @@ fn fix_panel_all_fixtures_pass_zero_scroll_layout_a11y_and_contrast() {
                 scale.control_height(),
                 &format!("{context} Close button"),
             );
-            if !payload.is_fallback() {
+            if !payload.is_fallback() && !payload.is_loading() {
                 assert_control_hit_height(
                     app.screen(),
                     "fix-panel-ignore",
@@ -2136,4 +2188,64 @@ fn fix_panel_hotkey_fallback_copy_ignore_and_dismiss() {
     assert_eq!(recorded[0].0, FIX_PANEL_POST_COPY);
     assert_eq!(recorded[0].1["text"], long_scrolling_text());
     assert_eq!(recorded[1].0, FIX_PANEL_POST_DISMISS);
+}
+
+#[test]
+fn fix_panel_loading_dismiss_and_in_place_transition_to_ai_rewrite() {
+    let host = HostChannel::new();
+    let posts = collect_fix_panel_posts(&host);
+
+    let loading = fixture_payload("fix-panel-ai-loading");
+    let mut app = start_desktop_fix_panel(payload_viewport(&loading), ColorScheme::Light, host);
+    show_payload(&mut app, &loading, PanelPlacement::Above);
+    assert!(
+        app.shows(LoadingContent::DEFAULT_MESSAGE),
+        "expected default loading copy"
+    );
+
+    // Apply and Ignore keyboard actions are no-ops during loading.
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "apply" }),
+    )
+    .expect("apply during loading is a no-op");
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "ignore" }),
+    )
+    .expect("ignore during loading is a no-op");
+    assert!(
+        posts.lock().expect("posts lock").is_empty(),
+        "Loading mode must not emit apply or ignore posts"
+    );
+
+    // Dismissing during loading posts null payload.
+    app.send_host_event(
+        FIX_PANEL_EVENT_TRIGGER_ACTION,
+        serde_json::json!({ "action": "dismiss" }),
+    )
+    .expect("dismiss during loading");
+    {
+        let mut recorded = posts.lock().expect("posts lock");
+        assert_eq!(recorded.len(), 1, "expected one dismiss post");
+        assert_eq!(recorded[0].0, FIX_PANEL_POST_DISMISS);
+        assert!(recorded[0].1.is_null(), "dismiss payload must be null");
+        recorded.clear();
+    }
+
+    // In-place transition from Loading -> AI Rewrite stays within WorkDelta budget.
+    let rewrite = fixture_payload("fix-panel-ai-rewrite");
+    let rewrite_viewport = payload_viewport(&rewrite);
+    app.set_viewport(rewrite_viewport)
+        .expect("set rewrite viewport");
+    let ((), delta) = measure_work(&mut app, |app| {
+        show_payload(app, &rewrite, PanelPlacement::Above);
+    });
+    assert!(
+        delta.commits > 0,
+        "expected Loading -> AI Rewrite transition to commit updates: {delta:?}"
+    );
+    let screen = app.screen();
+    assert_clean_layout(screen, rewrite_viewport, &LayoutLintOptions::default());
+    assert_fixture_a11y(screen, &rewrite, "loading-to-ai-rewrite");
 }
