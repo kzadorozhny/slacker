@@ -443,6 +443,14 @@ pub(crate) enum HotkeyCommand {
     TriggerAction(PanelKeyAction),
 }
 
+/// Outcome of reconciling an active underlines session against refreshed overlay spans.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum UnderlinesRefreshOutcome {
+    Exit,
+    KeepActive(NavigableUnderline),
+    FocusUnderline(NavigableUnderline),
+}
+
 /// Current mode of the ADR 0015 keyboard-driven workflow.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum HotkeyModeState {
@@ -574,6 +582,47 @@ impl HotkeySession {
             awaiting_action: false,
         };
         Some(target)
+    }
+
+    /// Reconciles an active underlines session against a refreshed set of overlay underlines.
+    pub(crate) fn reconcile_underlines(
+        &mut self,
+        field_id: u64,
+        underlines: Vec<NavigableUnderline>,
+    ) -> UnderlinesRefreshOutcome {
+        let HotkeyModeState::Underlines {
+            field_id: active_field_id,
+            underlines: prev_underlines,
+            active_index: prev_index,
+            awaiting_action,
+        } = &mut self.state
+        else {
+            self.exit();
+            return UnderlinesRefreshOutcome::Exit;
+        };
+        if *active_field_id != field_id || underlines.is_empty() {
+            self.exit();
+            return UnderlinesRefreshOutcome::Exit;
+        }
+        let Some(prev_active) = prev_underlines.get(*prev_index) else {
+            self.exit();
+            return UnderlinesRefreshOutcome::Exit;
+        };
+        if let Some(matched_idx) = underlines.iter().position(|item| {
+            item.start_utf16 == prev_active.start_utf16 && item.end_utf16 == prev_active.end_utf16
+        }) {
+            let target = underlines[matched_idx].clone();
+            *prev_underlines = underlines;
+            *prev_index = matched_idx;
+            return UnderlinesRefreshOutcome::KeepActive(target);
+        }
+        let next_idx =
+            next_underline_index_after_removal(&underlines, prev_active.start_utf16).unwrap_or(0);
+        let target = underlines[next_idx].clone();
+        *prev_underlines = underlines;
+        *prev_index = next_idx;
+        *awaiting_action = false;
+        UnderlinesRefreshOutcome::FocusUnderline(target)
     }
 
     pub(crate) fn clear_awaiting(&mut self) {
@@ -1247,6 +1296,91 @@ mod tests {
         assert_eq!(
             session.handle_key(HotkeyNavKey::Enter),
             HotkeyCommand::TriggerAction(PanelKeyAction::Apply)
+        );
+        assert!(!session.is_active());
+    }
+
+    #[test]
+    fn reconcile_underlines_keeps_matching_focus_advances_missing_and_exits() {
+        let first = NavigableUnderline {
+            field_id: 1,
+            span_index: 0,
+            start_utf16: 0,
+            end_utf16: 3,
+            anchor_rect: rect(10.0, 10.0, 20.0, 12.0),
+        };
+        let second = NavigableUnderline {
+            field_id: 1,
+            span_index: 1,
+            start_utf16: 10,
+            end_utf16: 13,
+            anchor_rect: rect(60.0, 10.0, 20.0, 12.0),
+        };
+        let second_renumbered = NavigableUnderline {
+            field_id: 1,
+            span_index: 0,
+            start_utf16: 10,
+            end_utf16: 13,
+            anchor_rect: rect(62.0, 10.0, 20.0, 12.0),
+        };
+        let third = NavigableUnderline {
+            field_id: 1,
+            span_index: 1,
+            start_utf16: 20,
+            end_utf16: 24,
+            anchor_rect: rect(100.0, 10.0, 24.0, 12.0),
+        };
+
+        // KeepActive preserves awaiting_action and updates span_index/list.
+        let mut session = HotkeySession::new();
+        let _ = session.start_underlines(1, vec![first.clone(), second.clone()]);
+        assert_eq!(
+            session.handle_key(HotkeyNavKey::Right),
+            HotkeyCommand::FocusUnderline(second.clone())
+        );
+        assert_eq!(
+            session.handle_key(HotkeyNavKey::Enter),
+            HotkeyCommand::TriggerAction(PanelKeyAction::Apply)
+        );
+        assert_eq!(
+            session.reconcile_underlines(1, vec![second_renumbered.clone(), third.clone()]),
+            UnderlinesRefreshOutcome::KeepActive(second_renumbered)
+        );
+        assert_eq!(
+            session.handle_key(HotkeyNavKey::Enter),
+            HotkeyCommand::None,
+            "awaiting_action must be preserved on KeepActive"
+        );
+
+        // FocusUnderline advances to the next underline when active disappeared and resets awaiting_action.
+        assert_eq!(
+            session.reconcile_underlines(1, vec![first.clone(), third.clone()]),
+            UnderlinesRefreshOutcome::FocusUnderline(third.clone())
+        );
+        assert_eq!(
+            session.handle_key(HotkeyNavKey::Enter),
+            HotkeyCommand::TriggerAction(PanelKeyAction::Apply),
+            "awaiting_action must be cleared on FocusUnderline"
+        );
+
+        // FocusUnderline wraps to index 0 when only earlier underlines remain.
+        assert_eq!(
+            session.reconcile_underlines(1, vec![first.clone()]),
+            UnderlinesRefreshOutcome::FocusUnderline(first)
+        );
+
+        // Exit when refreshed underlines are empty.
+        assert_eq!(
+            session.reconcile_underlines(1, Vec::new()),
+            UnderlinesRefreshOutcome::Exit
+        );
+        assert!(!session.is_active());
+
+        // Exit when field_id mismatches.
+        let _ = session.start_underlines(1, vec![second]);
+        assert_eq!(
+            session.reconcile_underlines(2, vec![third]),
+            UnderlinesRefreshOutcome::Exit
         );
         assert!(!session.is_active());
     }
