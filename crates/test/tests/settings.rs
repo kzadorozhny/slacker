@@ -647,15 +647,42 @@ fn model_backend_pane_posts_actions_to_host() {
     .expect("sync unavailable state");
     app.wait_for("AI Provider").expect("Model / Backend pane");
 
-    // Unavailable providers remain selectable with troubleshooting actions enabled.
-    app.press("id:settings-backend-claude")
-        .expect("Claude radio should remain selectable");
-    app.press("id:settings-backend-none")
-        .expect("None radio should be selectable");
+    // Apple Intelligence starts selected & expanded: its troubleshooting link is accessible.
+    assert!(
+        app.shows("Apple Intelligence & Siri Settings"),
+        "expected selected Apple Intelligence section expanded"
+    );
+    assert!(
+        !app.shows("Re-check"),
+        "expected unselected Claude section collapsed"
+    );
     app.press("id:settings-open-apple-intelligence-settings")
         .expect("Apple Intelligence & Siri link enabled");
+
+    // Selecting Claude expands Claude's controls and collapses Apple Intelligence.
+    app.press("id:settings-backend-claude")
+        .expect("Claude radio should remain selectable");
+    app.wait_for("Re-check")
+        .expect("expected selected Claude section expanded");
+    assert!(
+        !app.shows("Apple Intelligence & Siri Settings"),
+        "expected deselected Apple Intelligence section collapsed"
+    );
     app.press("id:settings-claude-recheck")
         .expect("Claude Re-check enabled");
+
+    // Selecting None collapses both provider detail areas.
+    app.press("id:settings-backend-none")
+        .expect("None radio should be selectable");
+    app.wait_until(
+        "provider details collapse when None is selected",
+        Duration::from_secs(1),
+        |screen| {
+            let texts = screen.texts();
+            !texts.contains(&"Re-check") && !texts.contains(&"Apple Intelligence & Siri Settings")
+        },
+    )
+    .expect("expected provider detail sections collapsed when None is selected");
 
     app.wait_until(
         "model/backend host posts delivered",

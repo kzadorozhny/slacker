@@ -1141,16 +1141,51 @@ fn section_header(section: SettingsSection, font_size: Signal<f32>) -> impl Into
         )
 }
 
-fn settings_card(test_id: &'static str) -> impl ParentElement + Styled {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowEdge {
+    First,
+    Separated,
+}
+
+fn settings_section(
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    font_size: Signal<f32>,
+    group: impl IntoElement,
+) -> impl IntoElement {
+    let mut header = view().flex_col().gap(px(2.0)).px(px(4.0)).child(
+        text(title)
+            .text_size(move || px(type_scale(font_size).body()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || theme().foreground),
+    );
+    if let Some(sub) = subtitle {
+        header = header.child(
+            text(sub)
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    view().flex_col().gap(px(8.0)).child(header).child(group)
+}
+
+fn settings_group(test_id: &'static str) -> impl ParentElement + Styled {
     view()
         .test_id(test_id)
         .flex_col()
-        .gap(px(10.0))
-        .p(px(16.0))
         .rounded(px(10.0))
         .border(px(1.0))
         .border_color(move || theme().border)
         .bg(move || theme().card)
+        .overflow_hidden()
+}
+
+fn grouped_row(edge: RowEdge) -> impl ParentElement + Styled + Interactive {
+    let base = view().flex_col().px(px(14.0)).py(px(11.0));
+    match edge {
+        RowEdge::First => base,
+        RowEdge::Separated => base.border_t_1().border_t_color(move || theme().border),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1257,461 +1292,6 @@ fn dynamic_action_button(
         )
 }
 
-fn apps_permissions_pane(
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .test_id("settings-pane-apps-permissions")
-        .flex_col()
-        .gap(px(20.0))
-        .child(section_header(
-            SettingsSection::AppsAndPermissions,
-            font_size,
-        ))
-        .child(accessibility_card(state, font_size, on_action))
-        .child(apps_card(state, font_size, on_action))
-        .child(excluded_hosts_card(state, font_size, on_action))
-}
-
-fn accessibility_card(
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    let trusted = move || state.with(|s| s.apps_permissions.accessibility.trusted);
-    let status_label = move || state.with(|s| s.apps_permissions.accessibility.status.clone());
-    let reset_error = move || state.with(|s| s.apps_permissions.accessibility.reset_error.clone());
-    let confirm_open = move || state.with(|s| s.apps_permissions.accessibility.reset_confirm_open);
-
-    settings_card("settings-card-accessibility")
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    text("Accessibility Permission")
-                        .flex_1()
-                        .text_size(move || px(type_scale(font_size).body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(status_badge(
-                    "settings-accessibility-status",
-                    status_label,
-                    move || {
-                        if trusted() {
-                            StatusTone::Ok
-                        } else {
-                            StatusTone::Warn
-                        }
-                    },
-                    font_size,
-                )),
-        )
-        .child(
-            text("Slacker needs macOS Accessibility permission to read active text fields and place inline underlines.")
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(when(
-            move || reset_error().is_some(),
-            move || {
-                text(move || reset_error().unwrap_or_default())
-                    .text_size(move || px(type_scale(font_size).secondary()))
-                    .text_color(move || STATUS_ERROR_FG)
-            },
-        ))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(secondary_action_button(
-                    "settings-open-accessibility-settings",
-                    "Open Accessibility Settings",
-                    font_size,
-                    move || on_action(SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS, json!({})),
-                ))
-                .child(secondary_action_button(
-                    "settings-reset-accessibility",
-                    "Reset Accessibility Permission",
-                    font_size,
-                    move || {
-                        state.update(|s| s.apps_permissions.accessibility.reset_confirm_open = true);
-                    },
-                )),
-        )
-        .child(when(confirm_open, move || {
-            accessibility_reset_confirm(state, font_size, on_action)
-        }))
-}
-
-fn accessibility_reset_confirm(
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .border(px(1.0))
-        .border_color(move || theme().border)
-        .bg(move || STATUS_WARN_BG)
-        .child(
-            text("This revokes Slacker's Accessibility trust, opens System Settings → Accessibility, and you will need to re-enable and relaunch Slacker.")
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || STATUS_WARN_FG),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(secondary_action_button(
-                    "settings-reset-accessibility-confirm",
-                    "Confirm Reset",
-                    font_size,
-                    move || {
-                        state.update(|s| {
-                            s.apps_permissions.accessibility.reset_confirm_open = false;
-                        });
-                        on_action(SETTINGS_POST_RESET_ACCESSIBILITY, json!({}));
-                    },
-                ))
-                .child(secondary_action_button(
-                    "settings-reset-accessibility-cancel",
-                    "Cancel",
-                    font_size,
-                    move || {
-                        state.update(|s| {
-                            s.apps_permissions.accessibility.reset_confirm_open = false;
-                        });
-                    },
-                )),
-        )
-}
-
-fn apps_card(
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    settings_card("settings-card-apps")
-        .child(
-            text("Applications")
-                .text_size(move || px(type_scale(font_size).body()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
-        .child(
-            text("Choose which running apps Slacker checks automatically.")
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(dynamic(move || {
-            let apps = state.with(|s| s.apps_permissions.running_apps.clone());
-            if apps.is_empty() {
-                return view()
-                    .test_id("settings-running-apps-empty")
-                    .py(px(8.0))
-                    .child(
-                        text("No other regular apps are currently running.")
-                            .text_size(move || px(type_scale(font_size).secondary()))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .into_element();
-            }
-            let mut list = view()
-                .test_id("settings-running-apps")
-                .flex_col()
-                .gap(px(6.0));
-            for entry in apps {
-                list = list.child(running_app_row(entry, state, font_size, on_action));
-            }
-            list.into_element()
-        }))
-        .child(when(
-            move || state.with(|s| !s.apps_permissions.offline_apps.is_empty()),
-            move || {
-                dynamic(move || {
-                    let offline = state.with(|s| s.apps_permissions.offline_apps.clone());
-                    let mut list = view()
-                        .test_id("settings-offline-apps")
-                        .flex_col()
-                        .gap(px(6.0))
-                        .pt(px(10.0))
-                        .border_t_1()
-                        .border_t_color(move || theme().border)
-                        .child(
-                            text("Not running")
-                                .text_size(move || px(type_scale(font_size).meta()))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().muted_foreground),
-                        );
-                    for entry in offline {
-                        list = list.child(offline_app_row(entry, font_size, on_action));
-                    }
-                    list.into_element()
-                })
-            },
-        ))
-}
-
-fn running_app_row(
-    entry: RunningAppEntry,
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    let bundle_id_for_checked = entry.bundle_id.clone();
-    let bundle_id_for_change = entry.bundle_id.clone();
-    let toggle_id = format!("settings-app-toggle-{}", entry.bundle_id);
-    let label = format!("Enable checking in {}", entry.name);
-    let checked = computed(move || {
-        state.with(|s| {
-            s.apps_permissions
-                .running_apps
-                .iter()
-                .find(|item| item.bundle_id == bundle_id_for_checked)
-                .is_some_and(|item| item.enabled)
-        })
-    });
-
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .py(px(4.0))
-        .overflow_hidden()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(1.0))
-                .overflow_hidden()
-                .child(
-                    text(entry.name)
-                        .truncate()
-                        .text_size(move || px(type_scale(font_size).body()))
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(
-                    text(entry.bundle_id)
-                        .truncate()
-                        .text_size(move || px(type_scale(font_size).meta()))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(toggle_switch(
-            toggle_id,
-            label,
-            move || checked.get(),
-            move |next| {
-                let bundle_id = bundle_id_for_change.clone();
-                state.update(|s| {
-                    if let Some(item) = s
-                        .apps_permissions
-                        .running_apps
-                        .iter_mut()
-                        .find(|item| item.bundle_id == bundle_id)
-                    {
-                        item.enabled = next;
-                    }
-                });
-                on_action(
-                    SETTINGS_POST_SET_APP_ENABLED,
-                    json!({ "bundleId": bundle_id, "enabled": next }),
-                );
-            },
-        ))
-}
-
-fn offline_app_row(
-    entry: OfflineAppEntry,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    let remove_id = format!("settings-offline-app-remove-{}", entry.bundle_id);
-    let remove_label = format!("Remove {}", entry.name);
-    let bundle_id = entry.bundle_id.clone();
-
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .py(px(4.0))
-        .overflow_hidden()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(1.0))
-                .overflow_hidden()
-                .child(
-                    text(entry.name)
-                        .truncate()
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(
-                    text(entry.bundle_id)
-                        .truncate()
-                        .text_size(move || px(type_scale(font_size).meta()))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(dynamic_action_button(
-            &remove_id,
-            &remove_label,
-            "Remove",
-            font_size,
-            move || {
-                on_action(
-                    SETTINGS_POST_SET_APP_ENABLED,
-                    json!({ "bundleId": bundle_id, "enabled": false }),
-                );
-            },
-        ))
-}
-
-fn excluded_host_row(
-    host: String,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    let remove_id = format!("settings-excluded-host-remove-{host}");
-    let remove_label = format!("Remove {host}");
-    let host_for_action = host.clone();
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .py(px(2.0))
-        .overflow_hidden()
-        .child(
-            text(host)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || theme().card_foreground),
-        )
-        .child(dynamic_action_button(
-            &remove_id,
-            &remove_label,
-            "Remove",
-            font_size,
-            move || {
-                on_action(
-                    SETTINGS_POST_REMOVE_EXCLUDED_HOST,
-                    json!({ "host": host_for_action }),
-                );
-            },
-        ))
-}
-
-fn excluded_hosts_card(
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    let host_draft = signal(String::new());
-    let submit_host = move || {
-        let trimmed = host_draft.with_untracked(|raw| raw.trim().to_owned());
-        if trimmed.is_empty() {
-            return;
-        }
-        host_draft.set(String::new());
-        on_action(SETTINGS_POST_ADD_EXCLUDED_HOST, json!({ "host": trimmed }));
-    };
-
-    settings_card("settings-card-excluded-hosts")
-        .child(
-            text("Excluded Websites")
-                .text_size(move || px(type_scale(font_size).body()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
-        .child(
-            text("Exact hostnames excluded across all opted-in browsers (optional leading www. is stripped).")
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(dynamic(move || {
-            let hosts = state.with(|s| s.apps_permissions.excluded_hosts.clone());
-            let mut list = view()
-                .test_id("settings-excluded-hosts-list")
-                .flex_col()
-                .gap(px(6.0));
-            if hosts.is_empty() {
-                list = list.child(
-                    text("No excluded websites.")
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .text_color(move || theme().muted_foreground),
-                );
-            } else {
-                for host in hosts {
-                    list = list.child(excluded_host_row(host, font_size, on_action));
-                }
-            }
-            list.into_element()
-        }))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    input()
-                        .test_id("settings-excluded-host-input")
-                        .label("Excluded website hostname")
-                        .placeholder("example.com")
-                        .value(move || host_draft.get())
-                        .on_change(move |value: &str| host_draft.set(value.to_owned()))
-                        .on_submit(move |value: &str| {
-                            let trimmed = value.trim().to_owned();
-                            if !trimmed.is_empty() {
-                                host_draft.set(String::new());
-                                on_action(
-                                    SETTINGS_POST_ADD_EXCLUDED_HOST,
-                                    json!({ "host": trimmed }),
-                                );
-                            }
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(move || px(type_scale(font_size).control_height()))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(move || Length::from(theme().radius))
-                        .border(px(1.0))
-                        .border_color(move || theme().input)
-                        .bg(move || theme().background)
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .text_color(move || theme().foreground),
-                )
-                .child(secondary_action_button(
-                    "settings-excluded-host-add",
-                    "Add",
-                    font_size,
-                    submit_host,
-                )),
-        )
-}
-
 fn toggle_switch(
     test_id: impl Into<String>,
     accessibility_label: impl Into<SharedString>,
@@ -1759,23 +1339,67 @@ fn toggle_switch(
         })
 }
 
+fn radio_indicator(is_selected: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
+    view()
+        .w(px(16.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(999.0))
+        .border(px(1.5))
+        .border_color(move || {
+            if is_selected() {
+                theme().primary
+            } else {
+                theme().muted_foreground
+            }
+        })
+        .child(
+            view()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded(px(999.0))
+                .bg(move || theme().primary)
+                .opacity(move || if is_selected() { 1.0_f32 } else { 0.0_f32 }),
+        )
+}
+
 fn general_pane(
     state: Signal<SettingsSyncState>,
     font_size: Signal<f32>,
     on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
+    let startup_group = settings_group("settings-group-startup")
+        .child(launch_at_login_row(state, font_size, on_action))
+        .child(hotkey_row(state, font_size));
+
     view()
         .test_id("settings-pane-general")
         .flex_col()
         .gap(px(20.0))
         .child(section_header(SettingsSection::General, font_size))
-        .child(launch_at_login_card(state, font_size, on_action))
-        .child(hotkey_card(state, font_size))
-        .child(trigger_mode_card(state, font_size, on_action))
-        .child(updates_card(state, font_size, on_action))
+        .child(settings_section(
+            "Startup & Shortcut",
+            None,
+            font_size,
+            startup_group,
+        ))
+        .child(settings_section(
+            "Suggestion Popup",
+            None,
+            font_size,
+            trigger_mode_group(state, font_size, on_action),
+        ))
+        .child(settings_section(
+            "Updates",
+            None,
+            font_size,
+            updates_group(state, font_size, on_action),
+        ))
 }
 
-fn launch_at_login_card(
+fn launch_at_login_row(
     state: Signal<SettingsSyncState>,
     font_size: Signal<f32>,
     on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
@@ -1785,7 +1409,9 @@ fn launch_at_login_card(
     let status_label = move || state.with(|s| s.general.launch_at_login.status.clone());
     let error_text = move || state.with(|s| s.general.launch_at_login.error.clone());
 
-    settings_card("settings-card-launch-at-login")
+    grouped_row(RowEdge::First)
+        .test_id("settings-card-launch-at-login")
+        .gap(px(8.0))
         .child(
             view()
                 .flex_row()
@@ -1800,7 +1426,6 @@ fn launch_at_login_card(
                         .child(
                             text("Launch at Login")
                                 .text_size(move || px(type_scale(font_size).body()))
-                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().card_foreground),
                         )
                         .child(
@@ -1851,7 +1476,7 @@ fn launch_at_login_card(
         }))
 }
 
-fn hotkey_card(state: Signal<SettingsSyncState>, font_size: Signal<f32>) -> impl IntoElement {
+fn hotkey_row(state: Signal<SettingsSyncState>, font_size: Signal<f32>) -> impl IntoElement {
     let shortcut = move || state.with(|s| s.general.hotkey.shortcut.clone());
     let ok = move || state.with(|s| s.general.hotkey.ok);
     let status_label = move || {
@@ -1864,7 +1489,9 @@ fn hotkey_card(state: Signal<SettingsSyncState>, font_size: Signal<f32>) -> impl
         })
     };
 
-    settings_card("settings-card-hotkey")
+    grouped_row(RowEdge::Separated)
+        .test_id("settings-card-hotkey")
+        .gap(px(4.0))
         .child(
             view()
                 .flex_row()
@@ -1875,7 +1502,6 @@ fn hotkey_card(state: Signal<SettingsSyncState>, font_size: Signal<f32>) -> impl
                     text("Global Hotkey")
                         .flex_1()
                         .text_size(move || px(type_scale(font_size).body()))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().card_foreground),
                 )
                 .child(
@@ -1888,7 +1514,7 @@ fn hotkey_card(state: Signal<SettingsSyncState>, font_size: Signal<f32>) -> impl
                             view()
                                 .test_id("settings-hotkey-shortcut")
                                 .px(px(8.0))
-                                .py(px(3.0))
+                                .py(px(2.0))
                                 .rounded(px(6.0))
                                 .border(px(1.0))
                                 .border_color(move || theme().border)
@@ -1915,7 +1541,7 @@ fn hotkey_card(state: Signal<SettingsSyncState>, font_size: Signal<f32>) -> impl
         )
 }
 
-fn trigger_mode_card(
+fn trigger_mode_group(
     state: Signal<SettingsSyncState>,
     font_size: Signal<f32>,
     on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
@@ -1925,74 +1551,55 @@ fn trigger_mode_card(
             TriggerModeChoice::Hover,
             "settings-trigger-hover",
             "Show on mouse over",
+            RowEdge::First,
         ),
         (
             TriggerModeChoice::RightClick,
             "settings-trigger-right-click",
             "Show on right click (does not move editor cursor)",
+            RowEdge::Separated,
         ),
     ];
 
     let mut group = radio_group()
         .axis(Axis::Vertical)
         .accessibility_label("Suggestion popup")
-        .flex_col()
-        .gap(px(6.0));
-    for (mode, test_id, label) in options {
+        .flex_col();
+    for (mode, test_id, label, edge) in options {
         let is_selected = move || state.with(|s| s.general.trigger_mode == mode);
-        group = group.child(
-            radio()
-                .test_id(test_id)
-                .accessibility_label(label)
-                .checked(is_selected)
-                .on_change(move |&checked: &bool| {
-                    if checked && state.with_untracked(|s| s.general.trigger_mode != mode) {
-                        state.update(|s| s.general.trigger_mode = mode);
-                        on_action(SETTINGS_POST_SET_TRIGGER_MODE, json!({ "mode": mode.id() }));
-                    }
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .min_h(move || px(type_scale(font_size).control_height()))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .border(px(1.0))
-                .border_color(move || {
-                    if is_selected() {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if is_selected() {
-                        theme().accent
-                    } else {
-                        theme().card
-                    }
-                })
-                .hover(|s| s.opacity(0.92))
-                .active(|s| s.opacity(0.84))
-                .child(radio_indicator(is_selected))
-                .child(
-                    text(label)
-                        .flex_1()
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .text_color(move || theme().card_foreground),
-                ),
-        );
+        let row = radio()
+            .test_id(test_id)
+            .accessibility_label(label)
+            .checked(is_selected)
+            .on_change(move |&checked: &bool| {
+                if checked && state.with_untracked(|s| s.general.trigger_mode != mode) {
+                    state.update(|s| s.general.trigger_mode = mode);
+                    on_action(SETTINGS_POST_SET_TRIGGER_MODE, json!({ "mode": mode.id() }));
+                }
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .min_h(move || px(type_scale(font_size).control_height()))
+            .px(px(14.0))
+            .py(px(10.0))
+            .hover(|s| s.opacity(0.85))
+            .active(|s| s.opacity(0.75))
+            .child(radio_indicator(is_selected))
+            .child(
+                text(label)
+                    .flex_1()
+                    .text_size(move || px(type_scale(font_size).body()))
+                    .text_color(move || theme().card_foreground),
+            );
+        let row = match edge {
+            RowEdge::First => row,
+            RowEdge::Separated => row.border_t_1().border_t_color(move || theme().border),
+        };
+        group = group.child(row);
     }
 
-    settings_card("settings-card-trigger-mode")
-        .child(
-            text("Suggestion Popup")
-                .text_size(move || px(type_scale(font_size).body()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
-        .child(group)
+    settings_group("settings-card-trigger-mode").child(group)
 }
 
 fn auto_updates_checkbox(
@@ -2043,7 +1650,7 @@ fn auto_updates_checkbox(
         )
 }
 
-fn updates_card(
+fn updates_group(
     state: Signal<SettingsSyncState>,
     font_size: Signal<f32>,
     on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
@@ -2060,57 +1667,55 @@ fn updates_card(
         })
     };
 
-    settings_card("settings-card-updates")
+    settings_group("settings-card-updates")
         .child(
-            view()
+            grouped_row(RowEdge::First)
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
-                    text("Updates")
+                    view()
                         .flex_1()
-                        .text_size(move || px(type_scale(font_size).body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            text(version)
+                                .test_id("settings-app-version")
+                                .text_size(move || px(type_scale(font_size).body()))
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            view()
+                                .test_id("settings-update-status")
+                                .accessibility_live_region(|| LiveRegion::Polite)
+                                .child(
+                                    text(status_message)
+                                        .text_size(move || px(type_scale(font_size).secondary()))
+                                        .text_color(move || match status_kind() {
+                                            UpdateCheckKind::UpToDate => STATUS_OK_FG,
+                                            UpdateCheckKind::UpdateAvailable => STATUS_WARN_FG,
+                                            UpdateCheckKind::Error => STATUS_ERROR_FG,
+                                            UpdateCheckKind::Idle | UpdateCheckKind::Checking => {
+                                                theme().muted_foreground
+                                            }
+                                        }),
+                                ),
+                        ),
                 )
-                .child(
-                    text(version)
-                        .test_id("settings-app-version")
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(12.0))
                 .child(secondary_action_button(
                     "settings-check-updates",
                     "Check for Updates…",
                     font_size,
                     move || on_action(SETTINGS_POST_CHECK_UPDATES, json!({})),
-                ))
-                .child(auto_updates_checkbox(state, font_size, on_action)),
+                )),
         )
         .child(
-            view()
-                .test_id("settings-update-status")
-                .accessibility_live_region(|| LiveRegion::Polite)
-                .child(
-                    text(status_message)
-                        .text_size(move || px(type_scale(font_size).secondary()))
-                        .text_color(move || match status_kind() {
-                            UpdateCheckKind::UpToDate => STATUS_OK_FG,
-                            UpdateCheckKind::UpdateAvailable => STATUS_WARN_FG,
-                            UpdateCheckKind::Error => STATUS_ERROR_FG,
-                            UpdateCheckKind::Idle | UpdateCheckKind::Checking => {
-                                theme().muted_foreground
-                            }
-                        }),
-                ),
+            grouped_row(RowEdge::Separated)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(auto_updates_checkbox(state, font_size, on_action)),
         )
 }
 
@@ -2119,107 +1724,38 @@ fn model_backend_pane(
     font_size: Signal<f32>,
     on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
+    let group = radio_group()
+        .axis(Axis::Vertical)
+        .accessibility_label("AI backend")
+        .flex_col()
+        .child(provider_none_section(state, font_size, on_action))
+        .child(provider_claude_section(state, font_size, on_action))
+        .child(provider_apple_intelligence_section(
+            state, font_size, on_action,
+        ));
+
     view()
         .test_id("settings-pane-model-backend")
         .flex_col()
         .gap(px(20.0))
         .child(section_header(SettingsSection::ModelBackend, font_size))
-        .child(backend_selector_card(state, font_size, on_action))
-        .child(apple_intelligence_card(state, font_size, on_action))
-        .child(claude_card(state, font_size, on_action))
+        .child(settings_section(
+            "AI Provider",
+            Some("Local harper-core underlines remain active in all modes."),
+            font_size,
+            settings_group("settings-card-backend-selector").child(group),
+        ))
 }
 
-fn backend_selector_card(
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
-    let mut group = radio_group()
-        .axis(Axis::Vertical)
-        .accessibility_label("AI backend")
-        .flex_col()
-        .gap(px(8.0));
-    for choice in AiBackendChoice::ALL {
-        group = group.child(backend_radio_row(choice, state, font_size, on_action));
-    }
-
-    settings_card("settings-card-backend-selector")
-        .child(
-            text("AI Provider")
-                .text_size(move || px(type_scale(font_size).body()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
-        .child(
-            text("Choose whether on-demand AI rewrites are enabled. Local harper-core underlines remain active in all modes.")
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(group)
-}
-
-fn radio_indicator(is_selected: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
-    view()
-        .w(px(16.0))
-        .h(px(16.0))
-        .mt(px(2.0))
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .rounded(px(999.0))
-        .border(px(1.5))
-        .border_color(move || {
-            if is_selected() {
-                theme().primary
-            } else {
-                theme().muted_foreground
-            }
-        })
-        .child(
-            view()
-                .w(px(8.0))
-                .h(px(8.0))
-                .rounded(px(999.0))
-                .bg(move || theme().primary)
-                .opacity(move || if is_selected() { 1.0_f32 } else { 0.0_f32 }),
-        )
-}
-
-fn backend_inline_error(choice: AiBackendChoice, s: &SettingsSyncState) -> Option<String> {
-    match choice {
-        AiBackendChoice::None => None,
-        AiBackendChoice::Claude => (s.model_backend.selected == AiBackendChoice::Claude
-            && !s.model_backend.claude.configured)
-            .then(|| {
-                s.model_backend.claude.detail.clone().unwrap_or_else(|| {
-                    String::from("Claude is not configured. Check ~/.claude/settings.json below.")
-                })
-            }),
-        AiBackendChoice::AppleIntelligence => (s.model_backend.selected
-            == AiBackendChoice::AppleIntelligence
-            && !s.model_backend.apple_intelligence.available)
-            .then(|| {
-                s.model_backend
-                    .apple_intelligence
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| {
-                        String::from("Apple Intelligence is currently unavailable on this Mac.")
-                    })
-            }),
-    }
-}
-
-fn backend_radio_row(
+fn provider_radio_header(
     choice: AiBackendChoice,
     state: Signal<SettingsSyncState>,
     font_size: Signal<f32>,
     on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+    trailing: Option<impl IntoElement + 'static>,
 ) -> impl IntoElement {
     let is_selected = move || state.with(|s| s.model_backend.selected == choice);
-    let inline_error = move || state.with(|s| backend_inline_error(choice, s));
-
-    radio()
+    let mut row = radio()
         .test_id(choice.test_id())
         .accessibility_label(choice.label())
         .checked(is_selected)
@@ -2230,137 +1766,61 @@ fn backend_radio_row(
             }
         })
         .flex_row()
-        .items_start()
+        .items_center()
         .gap(px(10.0))
         .min_h(move || px(type_scale(font_size).control_height()))
-        .p(px(10.0))
-        .rounded(px(8.0))
-        .border(px(1.0))
-        .border_color(move || {
-            if is_selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if is_selected() {
-                theme().accent
-            } else {
-                theme().card
-            }
-        })
-        .hover(|s| s.opacity(0.92))
-        .active(|s| s.opacity(0.84))
+        .px(px(14.0))
+        .py(px(11.0))
+        .hover(|s| s.opacity(0.85))
+        .active(|s| s.opacity(0.75))
         .child(radio_indicator(is_selected))
         .child(
-            view()
+            text(choice.label())
                 .flex_1()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text(choice.label())
-                        .text_size(move || px(type_scale(font_size).body()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(
-                    text(choice.description())
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(move || px(type_scale(font_size).body()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().card_foreground),
+        );
+    if let Some(badge) = trailing {
+        row = row.child(badge);
+    }
+    row
+}
+
+fn provider_none_section(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_col()
+        .child(provider_radio_header(
+            AiBackendChoice::None,
+            state,
+            font_size,
+            on_action,
+            Option::<nsh_core::prelude::AnyElement>::None,
+        ))
+        .child(when(
+            move || state.with(|s| s.model_backend.selected == AiBackendChoice::None),
+            move || {
+                view().pl(px(40.0)).pr(px(14.0)).pb(px(12.0)).child(
+                    text("Local spell and grammar checking continues with harper-core. On-demand AI rewrites stay off.")
                         .text_size(move || px(type_scale(font_size).secondary()))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(when(
-                    move || inline_error().is_some(),
-                    move || {
-                        text(move || inline_error().unwrap_or_default())
-                            .text_size(move || px(type_scale(font_size).secondary()))
-                            .text_color(move || STATUS_ERROR_FG)
-                    },
-                )),
-        )
+            },
+        ))
 }
 
-fn apple_intelligence_card(
+fn provider_claude_section(
     state: Signal<SettingsSyncState>,
     font_size: Signal<f32>,
     on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
-    let available = move || state.with(|s| s.model_backend.apple_intelligence.available);
-    let status_label = move || state.with(|s| s.model_backend.apple_intelligence.status.clone());
-    let detail_text = move || {
-        state.with(|s| {
-            if s.model_backend.apple_intelligence.available {
-                String::from("On-device Foundation Models are ready for inline AI rewrites.")
-            } else {
-                s.model_backend
-                    .apple_intelligence
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| {
-                        String::from("Enable Apple Intelligence in System Settings to use on-device rewrites.")
-                    })
-            }
-        })
-    };
-
-    settings_card("settings-card-apple-intelligence")
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    text("Apple Intelligence")
-                        .flex_1()
-                        .text_size(move || px(type_scale(font_size).body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(status_badge(
-                    "settings-apple-intelligence-status",
-                    status_label,
-                    move || {
-                        if available() {
-                            StatusTone::Ok
-                        } else {
-                            StatusTone::Error
-                        }
-                    },
-                    font_size,
-                )),
-        )
-        .child(
-            text(detail_text)
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || {
-                    if available() {
-                        theme().muted_foreground
-                    } else {
-                        STATUS_ERROR_FG
-                    }
-                }),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .child(secondary_action_button(
-                    "settings-open-apple-intelligence-settings",
-                    "Apple Intelligence & Siri Settings",
-                    font_size,
-                    move || {
-                        on_action(SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS, json!({}));
-                    },
-                )),
-        )
-}
-
-fn claude_card(
-    state: Signal<SettingsSyncState>,
-    font_size: Signal<f32>,
-    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
-) -> impl IntoElement {
+    let is_selected = move || state.with(|s| s.model_backend.selected == AiBackendChoice::Claude);
     let configured = move || state.with(|s| s.model_backend.claude.configured);
     let status_label = move || state.with(|s| s.model_backend.claude.status.clone());
     let detail_text = move || {
@@ -2373,38 +1833,233 @@ fn claude_card(
                     _ => String::from("Configured via ~/.claude/settings.json."),
                 }
             } else {
+                s.model_backend.claude.detail.clone().unwrap_or_else(|| {
+                    String::from(
+                        "Configure env.ANTHROPIC_BASE_URL and apiKeyHelper (or ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY) in ~/.claude/settings.json.",
+                    )
+                })
+            }
+        })
+    };
+
+    view()
+        .test_id("settings-card-claude")
+        .flex_col()
+        .border_t_1()
+        .border_t_color(move || theme().border)
+        .child(provider_radio_header(
+            AiBackendChoice::Claude,
+            state,
+            font_size,
+            on_action,
+            Some(status_badge(
+                "settings-claude-status",
+                status_label,
+                move || {
+                    if configured() {
+                        StatusTone::Ok
+                    } else {
+                        StatusTone::Warn
+                    }
+                },
+                font_size,
+            )),
+        ))
+        .child(when(is_selected, move || {
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .pl(px(40.0))
+                .pr(px(14.0))
+                .pb(px(12.0))
+                .child(
+                    text(detail_text)
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || {
+                            if configured() {
+                                theme().muted_foreground
+                            } else {
+                                STATUS_WARN_FG
+                            }
+                        }),
+                )
+                .child(
+                    text("Slacker reads user-level ~/.claude/settings.json only and never stores credentials.")
+                        .text_size(move || px(type_scale(font_size).meta()))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .child(secondary_action_button(
+                            "settings-claude-recheck",
+                            "Re-check",
+                            font_size,
+                            move || on_action(SETTINGS_POST_RECHECK_CLAUDE, json!({})),
+                        )),
+                )
+        }))
+}
+
+fn provider_apple_intelligence_section(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let is_selected =
+        move || state.with(|s| s.model_backend.selected == AiBackendChoice::AppleIntelligence);
+    let available = move || state.with(|s| s.model_backend.apple_intelligence.available);
+    let status_label = move || state.with(|s| s.model_backend.apple_intelligence.status.clone());
+    let detail_text = move || {
+        state.with(|s| {
+            if s.model_backend.apple_intelligence.available {
+                String::from("On-device Foundation Models are ready for inline AI rewrites.")
+            } else {
                 s.model_backend
-                    .claude
+                    .apple_intelligence
                     .detail
                     .clone()
                     .unwrap_or_else(|| {
                         String::from(
-                            "Configure env.ANTHROPIC_BASE_URL and apiKeyHelper (or ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY) in ~/.claude/settings.json.",
+                            "Enable Apple Intelligence in System Settings to use on-device rewrites.",
                         )
                     })
             }
         })
     };
 
-    settings_card("settings-card-claude")
-        .child(
+    view()
+        .test_id("settings-card-apple-intelligence")
+        .flex_col()
+        .border_t_1()
+        .border_t_color(move || theme().border)
+        .child(provider_radio_header(
+            AiBackendChoice::AppleIntelligence,
+            state,
+            font_size,
+            on_action,
+            Some(status_badge(
+                "settings-apple-intelligence-status",
+                status_label,
+                move || {
+                    if available() {
+                        StatusTone::Ok
+                    } else {
+                        StatusTone::Error
+                    }
+                },
+                font_size,
+            )),
+        ))
+        .child(when(is_selected, move || {
             view()
+                .flex_col()
+                .gap(px(8.0))
+                .pl(px(40.0))
+                .pr(px(14.0))
+                .pb(px(12.0))
+                .child(
+                    text(detail_text)
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || {
+                            if available() {
+                                theme().muted_foreground
+                            } else {
+                                STATUS_ERROR_FG
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .child(secondary_action_button(
+                            "settings-open-apple-intelligence-settings",
+                            "Apple Intelligence & Siri Settings",
+                            font_size,
+                            move || {
+                                on_action(
+                                    SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
+                                    json!({}),
+                                );
+                            },
+                        )),
+                )
+        }))
+}
+
+fn apps_permissions_pane(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .test_id("settings-pane-apps-permissions")
+        .flex_col()
+        .gap(px(20.0))
+        .child(section_header(
+            SettingsSection::AppsAndPermissions,
+            font_size,
+        ))
+        .child(settings_section(
+            "Accessibility",
+            None,
+            font_size,
+            accessibility_group(state, font_size, on_action),
+        ))
+        .child(settings_section(
+            "Applications",
+            Some("Choose which running apps Slacker checks automatically."),
+            font_size,
+            apps_group(state, font_size, on_action),
+        ))
+        .child(settings_section(
+            "Excluded Websites",
+            Some("Exact hostnames excluded across all opted-in browsers (optional leading www. is stripped)."),
+            font_size,
+            excluded_hosts_group(state, font_size, on_action),
+        ))
+}
+
+fn accessibility_group(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let trusted = move || state.with(|s| s.apps_permissions.accessibility.trusted);
+    let status_label = move || state.with(|s| s.apps_permissions.accessibility.status.clone());
+    let reset_error = move || state.with(|s| s.apps_permissions.accessibility.reset_error.clone());
+    let confirm_open = move || state.with(|s| s.apps_permissions.accessibility.reset_confirm_open);
+
+    settings_group("settings-card-accessibility")
+        .child(
+            grouped_row(RowEdge::First)
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
-                    text("Claude")
+                    view()
                         .flex_1()
-                        .text_size(move || px(type_scale(font_size).body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            text("Accessibility Permission")
+                                .text_size(move || px(type_scale(font_size).body()))
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            text("Needed to read active text fields and place inline underlines.")
+                                .text_size(move || px(type_scale(font_size).secondary()))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 )
                 .child(status_badge(
-                    "settings-claude-status",
+                    "settings-accessibility-status",
                     status_label,
                     move || {
-                        if configured() {
+                        if trusted() {
                             StatusTone::Ok
                         } else {
                             StatusTone::Warn
@@ -2414,32 +2069,385 @@ fn claude_card(
                 )),
         )
         .child(
-            text(detail_text)
-                .text_size(move || px(type_scale(font_size).secondary()))
-                .text_color(move || {
-                    if configured() {
-                        theme().muted_foreground
-                    } else {
-                        STATUS_WARN_FG
-                    }
-                }),
+            grouped_row(RowEdge::Separated)
+                .gap(px(8.0))
+                .child(when(
+                    move || reset_error().is_some(),
+                    move || {
+                        text(move || reset_error().unwrap_or_default())
+                            .text_size(move || px(type_scale(font_size).secondary()))
+                            .text_color(move || STATUS_ERROR_FG)
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(secondary_action_button(
+                            "settings-open-accessibility-settings",
+                            "Open Accessibility Settings",
+                            font_size,
+                            move || on_action(SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS, json!({})),
+                        ))
+                        .child(secondary_action_button(
+                            "settings-reset-accessibility",
+                            "Reset Accessibility Permission",
+                            font_size,
+                            move || {
+                                state.update(|s| {
+                                    s.apps_permissions.accessibility.reset_confirm_open = true;
+                                });
+                            },
+                        )),
+                ),
         )
+        .child(when(confirm_open, move || {
+            accessibility_reset_confirm(state, font_size, on_action)
+        }))
+}
+
+fn accessibility_reset_confirm(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    grouped_row(RowEdge::Separated)
+        .gap(px(8.0))
+        .bg(move || STATUS_WARN_BG)
         .child(
-            text("Slacker reads user-level ~/.claude/settings.json only and never stores credentials.")
-                .text_size(move || px(type_scale(font_size).meta()))
-                .text_color(move || theme().muted_foreground),
+            text("This revokes Slacker's Accessibility trust, opens System Settings → Accessibility, and you will need to re-enable and relaunch Slacker.")
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || STATUS_WARN_FG),
         )
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
+                .gap(px(8.0))
                 .child(secondary_action_button(
-                    "settings-claude-recheck",
-                    "Re-check",
+                    "settings-reset-accessibility-confirm",
+                    "Confirm Reset",
                     font_size,
                     move || {
-                        on_action(SETTINGS_POST_RECHECK_CLAUDE, json!({}));
+                        state.update(|s| {
+                            s.apps_permissions.accessibility.reset_confirm_open = false;
+                        });
+                        on_action(SETTINGS_POST_RESET_ACCESSIBILITY, json!({}));
                     },
+                ))
+                .child(secondary_action_button(
+                    "settings-reset-accessibility-cancel",
+                    "Cancel",
+                    font_size,
+                    move || {
+                        state.update(|s| {
+                            s.apps_permissions.accessibility.reset_confirm_open = false;
+                        });
+                    },
+                )),
+        )
+}
+
+fn apps_group(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    settings_group("settings-card-apps")
+        .child(dynamic(move || {
+            let apps = state.with(|s| s.apps_permissions.running_apps.clone());
+            if apps.is_empty() {
+                return grouped_row(RowEdge::First)
+                    .test_id("settings-running-apps-empty")
+                    .child(
+                        text("No other regular apps are currently running.")
+                            .text_size(move || px(type_scale(font_size).secondary()))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .into_element();
+            }
+            let mut list = view().test_id("settings-running-apps").flex_col();
+            for (idx, entry) in apps.into_iter().enumerate() {
+                let edge = if idx == 0 {
+                    RowEdge::First
+                } else {
+                    RowEdge::Separated
+                };
+                list = list.child(running_app_row(entry, edge, state, font_size, on_action));
+            }
+            list.into_element()
+        }))
+        .child(when(
+            move || state.with(|s| !s.apps_permissions.offline_apps.is_empty()),
+            move || {
+                dynamic(move || {
+                    let offline = state.with(|s| s.apps_permissions.offline_apps.clone());
+                    let mut list = view()
+                        .test_id("settings-offline-apps")
+                        .flex_col()
+                        .border_t_1()
+                        .border_t_color(move || theme().border)
+                        .child(
+                            view().px(px(14.0)).pt(px(10.0)).pb(px(4.0)).child(
+                                text("Not running")
+                                    .text_size(move || px(type_scale(font_size).meta()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                        );
+                    for (idx, entry) in offline.into_iter().enumerate() {
+                        let edge = if idx == 0 {
+                            RowEdge::First
+                        } else {
+                            RowEdge::Separated
+                        };
+                        list = list.child(offline_app_row(entry, edge, font_size, on_action));
+                    }
+                    list.into_element()
+                })
+            },
+        ))
+}
+
+fn running_app_row(
+    entry: RunningAppEntry,
+    edge: RowEdge,
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let bundle_id_for_checked = entry.bundle_id.clone();
+    let bundle_id_for_change = entry.bundle_id.clone();
+    let toggle_id = format!("settings-app-toggle-{}", entry.bundle_id);
+    let label = format!("Enable checking in {}", entry.name);
+    let checked = computed(move || {
+        state.with(|s| {
+            s.apps_permissions
+                .running_apps
+                .iter()
+                .find(|item| item.bundle_id == bundle_id_for_checked)
+                .is_some_and(|item| item.enabled)
+        })
+    });
+
+    grouped_row(edge)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(1.0))
+                .overflow_hidden()
+                .child(
+                    text(entry.name)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).body()))
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(entry.bundle_id)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).meta()))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(toggle_switch(
+            toggle_id,
+            label,
+            move || checked.get(),
+            move |next| {
+                let bundle_id = bundle_id_for_change.clone();
+                state.update(|s| {
+                    if let Some(item) = s
+                        .apps_permissions
+                        .running_apps
+                        .iter_mut()
+                        .find(|item| item.bundle_id == bundle_id)
+                    {
+                        item.enabled = next;
+                    }
+                });
+                on_action(
+                    SETTINGS_POST_SET_APP_ENABLED,
+                    json!({ "bundleId": bundle_id, "enabled": next }),
+                );
+            },
+        ))
+}
+
+fn offline_app_row(
+    entry: OfflineAppEntry,
+    edge: RowEdge,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let remove_id = format!("settings-offline-app-remove-{}", entry.bundle_id);
+    let remove_label = format!("Remove {}", entry.name);
+    let bundle_id = entry.bundle_id.clone();
+
+    grouped_row(edge)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(1.0))
+                .overflow_hidden()
+                .child(
+                    text(entry.name)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(entry.bundle_id)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).meta()))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(dynamic_action_button(
+            &remove_id,
+            &remove_label,
+            "Remove",
+            font_size,
+            move || {
+                on_action(
+                    SETTINGS_POST_SET_APP_ENABLED,
+                    json!({ "bundleId": bundle_id, "enabled": false }),
+                );
+            },
+        ))
+}
+
+fn excluded_host_row(
+    host: String,
+    edge: RowEdge,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let remove_id = format!("settings-excluded-host-remove-{host}");
+    let remove_label = format!("Remove {host}");
+    let host_for_action = host.clone();
+    grouped_row(edge)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .overflow_hidden()
+        .child(
+            text(host)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || theme().card_foreground),
+        )
+        .child(dynamic_action_button(
+            &remove_id,
+            &remove_label,
+            "Remove",
+            font_size,
+            move || {
+                on_action(
+                    SETTINGS_POST_REMOVE_EXCLUDED_HOST,
+                    json!({ "host": host_for_action }),
+                );
+            },
+        ))
+}
+
+fn excluded_hosts_group(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let host_draft = signal(String::new());
+    let submit_host = move || {
+        let trimmed = host_draft.with_untracked(|raw| raw.trim().to_owned());
+        if trimmed.is_empty() {
+            return;
+        }
+        host_draft.set(String::new());
+        on_action(SETTINGS_POST_ADD_EXCLUDED_HOST, json!({ "host": trimmed }));
+    };
+
+    settings_group("settings-card-excluded-hosts")
+        .child(dynamic(move || {
+            let hosts = state.with(|s| s.apps_permissions.excluded_hosts.clone());
+            let mut list = view().test_id("settings-excluded-hosts-list").flex_col();
+            if hosts.is_empty() {
+                list = list.child(
+                    grouped_row(RowEdge::First).child(
+                        text("No excluded websites.")
+                            .text_size(move || px(type_scale(font_size).secondary()))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+                );
+            } else {
+                for (idx, host) in hosts.into_iter().enumerate() {
+                    let edge = if idx == 0 {
+                        RowEdge::First
+                    } else {
+                        RowEdge::Separated
+                    };
+                    list = list.child(excluded_host_row(host, edge, font_size, on_action));
+                }
+            }
+            list.into_element()
+        }))
+        .child(
+            grouped_row(RowEdge::Separated)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .test_id("settings-excluded-host-input")
+                        .label("Excluded website hostname")
+                        .placeholder("example.com")
+                        .value(move || host_draft.get())
+                        .on_change(move |value: &str| host_draft.set(value.to_owned()))
+                        .on_submit(move |value: &str| {
+                            let trimmed = value.trim().to_owned();
+                            if !trimmed.is_empty() {
+                                host_draft.set(String::new());
+                                on_action(
+                                    SETTINGS_POST_ADD_EXCLUDED_HOST,
+                                    json!({ "host": trimmed }),
+                                );
+                            }
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(move || px(type_scale(font_size).control_height()))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(move || Length::from(theme().radius))
+                        .border(px(1.0))
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || theme().foreground),
+                )
+                .child(secondary_action_button(
+                    "settings-excluded-host-add",
+                    "Add",
+                    font_size,
+                    submit_host,
                 )),
         )
 }

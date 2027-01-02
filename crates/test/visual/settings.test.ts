@@ -136,18 +136,31 @@ test("settings model-backend pane handles sync state and unavailable providers c
     });
     await app.waitFor("Not configured");
 
-    await app.press("id:settings-backend-claude");
+    await app.waitFor("Apple Intelligence & Siri Settings");
     await app.press("id:settings-open-apple-intelligence-settings");
-    await app.press("id:settings-claude-recheck");
-
     assertCleanLayoutTree(
       app.layoutTree() as LayoutNode[],
       "settings-root",
       680,
       460,
-      `model-backend-unavailable-${scheme}`,
+      `model-backend-apple-expanded-${scheme}`,
     );
     await app.screenshot(`artifacts/settings-model-backend-unavailable-${scheme}.png`);
+
+    await app.press("id:settings-backend-claude");
+    await app.waitFor("Re-check");
+    await app.press("id:settings-claude-recheck");
+    assertCleanLayoutTree(
+      app.layoutTree() as LayoutNode[],
+      "settings-root",
+      680,
+      460,
+      `model-backend-claude-expanded-${scheme}`,
+    );
+    await app.screenshot(`artifacts/settings-model-backend-claude-${scheme}.png`);
+
+    await app.press("id:settings-backend-none");
+    await app.waitFor("Local spell and grammar checking continues with harper-core. On-demand AI rewrites stay off.");
   }
 });
 
