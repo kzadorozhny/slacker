@@ -500,10 +500,6 @@ impl StatusMenu {
     }
 
     /// Re-checks Accessibility trust immediately and updates the menu.
-    #[expect(
-        dead_code,
-        reason = "kept for explicit trust refresh and Settings sync"
-    )]
     pub(crate) fn refresh_accessibility_trust(&self) -> TrustStatus {
         let (trust, callback) = {
             let mut controller = self.controller.borrow_mut();

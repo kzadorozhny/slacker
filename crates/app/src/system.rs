@@ -25,7 +25,6 @@ pub(crate) const APPLE_INTELLIGENCE_SETTINGS_URL: &str =
 const SYSTEM_SETTINGS_URL_PREFIX: &str = "x-apple.systempreferences:";
 
 /// Absolute path to macOS's `tccutil` utility.
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 const TCCUTIL_PATH: &str = "/usr/bin/tccutil";
 
 /// Raw `SMAppServiceStatus` values from `ServiceManagement/SMAppService.h` (macOS 13+).
@@ -44,10 +43,6 @@ unsafe extern "C" {}
 
 /// Registration status reported by `SMAppService.mainApp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-)]
 pub(crate) enum LaunchAtLoginStatus {
     /// Not registered, or unregistered after prior registration.
     NotRegistered,
@@ -63,28 +58,16 @@ pub(crate) enum LaunchAtLoginStatus {
 
 impl LaunchAtLoginStatus {
     /// Returns `true` when Slacker is registered and eligible to launch at login.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     pub(crate) const fn is_enabled(self) -> bool {
         matches!(self, Self::Enabled)
     }
 
     /// Returns `true` when the user must approve Launch at Login in System Settings.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     pub(crate) const fn requires_approval(self) -> bool {
         matches!(self, Self::RequiresApproval)
     }
 
     /// Short human-readable label for Settings UI display.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::NotRegistered => "Off",
@@ -104,38 +87,18 @@ pub(crate) enum SystemError {
     /// `NSWorkspace` could not open the System Settings URL.
     OpenUrlFailed { url: String },
     /// A bundle identifier supplied to `tccutil` was empty or invalid.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     InvalidBundleId(String),
     /// Spawning `/usr/bin/tccutil` failed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     TccResetSpawn { source: String },
     /// `/usr/bin/tccutil` exited with a non-zero status.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     TccResetFailed {
         bundle_id: String,
         code: Option<i32>,
         detail: String,
     },
     /// `SMAppService` is unavailable on this macOS version or returned a null main-app service.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     ServiceManagementUnavailable,
     /// `SMAppService` failed to register or unregister the main app.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-    )]
     LaunchAtLogin {
         action: &'static str,
         domain: String,
@@ -237,7 +200,6 @@ fn open_system_settings_url(raw: &str) -> Result<(), SystemError> {
 ///
 /// Returns [`SystemError`] if `bundle_id` is empty/malformed, `tccutil` fails to
 /// launch, or `tccutil` exits with a non-zero status.
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 pub(crate) fn reset_accessibility_permission(bundle_id: &str) -> Result<(), SystemError> {
     let args = tcc_reset_command_args(bundle_id)?;
     let [_, _, ref normalized] = args;
@@ -263,7 +225,6 @@ pub(crate) fn reset_accessibility_permission(bundle_id: &str) -> Result<(), Syst
 ///
 /// Returns [`SystemError::ServiceManagementUnavailable`] if `SMAppService` is
 /// unavailable on this macOS version or returns a null service object.
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 pub(crate) fn launch_at_login_status() -> Result<LaunchAtLoginStatus, SystemError> {
     let service = main_app_service()?;
     Ok(service_status(&service))
@@ -275,7 +236,6 @@ pub(crate) fn launch_at_login_status() -> Result<LaunchAtLoginStatus, SystemErro
 /// # Errors
 ///
 /// Returns [`SystemError`] if `SMAppService` is unavailable or registration fails.
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 pub(crate) fn register_launch_at_login() -> Result<LaunchAtLoginStatus, SystemError> {
     let service = main_app_service()?;
     // SAFETY:
@@ -295,7 +255,6 @@ pub(crate) fn register_launch_at_login() -> Result<LaunchAtLoginStatus, SystemEr
 /// # Errors
 ///
 /// Returns [`SystemError`] if `SMAppService` is unavailable or unregistration fails.
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 pub(crate) fn unregister_launch_at_login() -> Result<LaunchAtLoginStatus, SystemError> {
     let service = main_app_service()?;
     // SAFETY:
@@ -316,7 +275,6 @@ pub(crate) fn unregister_launch_at_login() -> Result<LaunchAtLoginStatus, System
 ///
 /// Returns [`SystemError::ServiceManagementUnavailable`] if `SMAppService` is
 /// unavailable on this macOS version.
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 pub(crate) fn open_login_items_settings() -> Result<(), SystemError> {
     let cls = sm_app_service_class()?;
     // SAFETY:
@@ -327,12 +285,10 @@ pub(crate) fn open_login_items_settings() -> Result<(), SystemError> {
     Ok(())
 }
 
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 fn sm_app_service_class() -> Result<&'static AnyClass, SystemError> {
     AnyClass::get(c"SMAppService").ok_or(SystemError::ServiceManagementUnavailable)
 }
 
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 fn main_app_service() -> Result<Retained<AnyObject>, SystemError> {
     let cls = sm_app_service_class()?;
     // SAFETY:
@@ -345,7 +301,6 @@ fn main_app_service() -> Result<Retained<AnyObject>, SystemError> {
     service.ok_or(SystemError::ServiceManagementUnavailable)
 }
 
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 fn service_status(service: &AnyObject) -> LaunchAtLoginStatus {
     // SAFETY:
     // - `service` was returned by `+[SMAppService mainAppService]` (macOS 13+),
@@ -356,7 +311,6 @@ fn service_status(service: &AnyObject) -> LaunchAtLoginStatus {
     map_sm_status(raw)
 }
 
-#[expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")]
 fn map_ns_error(action: &'static str, err: &NSError) -> SystemError {
     let domain = err.domain().to_string();
     let code = err.code();
@@ -387,10 +341,6 @@ fn validate_system_settings_url(raw: &str) -> Result<&str, SystemError> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-)]
 fn tcc_reset_command_args(bundle_id: &str) -> Result<[String; 3], SystemError> {
     if bundle_id.chars().any(char::is_control) {
         return Err(SystemError::InvalidBundleId(bundle_id.to_owned()));
@@ -408,20 +358,12 @@ fn tcc_reset_command_args(bundle_id: &str) -> Result<[String; 3], SystemError> {
     ])
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TccExit {
     Succeeded,
     Failed { code: Option<i32> },
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-)]
 fn check_tcc_output(
     bundle_id: &str,
     exit: TccExit,
@@ -448,10 +390,6 @@ fn check_tcc_output(
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-)]
 const fn map_sm_status(raw: isize) -> LaunchAtLoginStatus {
     match raw {
         SM_APP_SERVICE_STATUS_NOT_REGISTERED => LaunchAtLoginStatus::NotRegistered,
@@ -462,10 +400,6 @@ const fn map_sm_status(raw: isize) -> LaunchAtLoginStatus {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by slacker-mbu / slacker-3gj")
-)]
 fn build_launch_at_login_error(
     action: &'static str,
     domain: &str,

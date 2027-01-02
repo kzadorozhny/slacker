@@ -18,7 +18,7 @@ use slacker_test::{
 use slacker_ui::{
     AppState, DEFAULT_UI_FONT_SIZE, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY,
     FIX_PANEL_POST_DISMISS, FlashStyle, POPUP_ANCHOR_GAP, SETTINGS_POST_SECTION_CHANGED,
-    SettingsSection, UNDERLINE_CLARITY_RGBA_HEX, UNDERLINE_GRAMMAR_RGBA_HEX, UNDERLINE_RGBA_HEX,
+    UNDERLINE_CLARITY_RGBA_HEX, UNDERLINE_GRAMMAR_RGBA_HEX, UNDERLINE_RGBA_HEX,
     UNDERLINE_SPELLING_RGBA_HEX, UiTypeScale,
 };
 
@@ -179,7 +179,7 @@ fn storybook_logs_all_host_actions_and_clears_log() {
 
     app.press("id:storybook-fixture-settings-default-general")
         .expect("select default settings fixture");
-    app.wait_for(SettingsSection::General.placeholder_heading())
+    app.wait_for("Launch at Login")
         .expect("expected Settings General pane rendered");
 
     app.press("role:tab[Model / Backend]")
@@ -1099,7 +1099,7 @@ fn assert_preview_ui_font_scale(
     // Settings preview
     app.press("id:storybook-fixture-settings-default-general")
         .expect("select settings default general fixture");
-    app.wait_for(SettingsSection::General.placeholder_heading())
+    app.wait_for("Launch at Login")
         .expect("expected settings fixture rendered");
     assert_font_pt(
         span_font_size(app.screen(), "id:settings-sidebar >> text:Slacker"),
@@ -1112,12 +1112,9 @@ fn assert_preview_ui_font_scale(
         &format!("{label} settings content title"),
     );
     assert_font_pt(
-        span_font_size(
-            app.screen(),
-            "id:settings-content >> text:General preferences plug in here",
-        ),
+        span_font_size(app.screen(), "id:settings-content >> text:Launch at Login"),
         scale.body(),
-        &format!("{label} settings placeholder heading"),
+        &format!("{label} settings card heading"),
     );
 
     // Restore initial overlay fixture so toolbar title matches "No issues" for subsequent assertions.

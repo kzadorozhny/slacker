@@ -1,14 +1,15 @@
 //! Pure NSH view, state model, and host-channel protocol for the Settings window.
 
-use nsh_base::{button, radio, radio_group, tab, tabs, theme};
+use nsh_base::{button, checkbox, input, radio, radio_group, switch, tab, tabs, theme};
 use nsh_core::{
+    LiveRegion,
     access::Capabilities,
-    element::{AdaptiveColor, Signal},
+    element::{AdaptiveColor, SharedString, Signal},
     geometry::Axis,
     prelude::{
         AccessibilityRole, Accessible, ComponentBuilder, FontWeight, Interactive, IntoElement,
-        Length, ParentElement, Styled, component, host_post, on_host_event, px, scroll, signal,
-        text, view, when,
+        Length, ParentElement, Styled, component, computed, dynamic, host_post, on_host_event, px,
+        scroll, signal, text, view, when,
     },
 };
 use serde_json::{Value as JsonValue, json};
@@ -44,6 +45,16 @@ pub const SETTINGS_EVENT_SYNC_STATE: &str = "settings.sync_state";
 
 /// NSH-to-host post emitted when the user selects a section in the sidebar.
 pub const SETTINGS_POST_SECTION_CHANGED: &str = "settings.section_changed";
+/// NSH-to-host post emitted when the user toggles Launch at Login.
+pub const SETTINGS_POST_SET_LAUNCH_AT_LOGIN: &str = "settings.set_launch_at_login";
+/// NSH-to-host post emitted when the user opens Login Items settings.
+pub const SETTINGS_POST_OPEN_LOGIN_ITEMS: &str = "settings.open_login_items";
+/// NSH-to-host post emitted when the user selects a suggestion popup trigger mode.
+pub const SETTINGS_POST_SET_TRIGGER_MODE: &str = "settings.set_trigger_mode";
+/// NSH-to-host post emitted when the user toggles automatic quiet update checks.
+pub const SETTINGS_POST_SET_AUTO_UPDATES: &str = "settings.set_auto_updates";
+/// NSH-to-host post emitted when the user clicks Check for Updates….
+pub const SETTINGS_POST_CHECK_UPDATES: &str = "settings.check_updates";
 /// NSH-to-host post emitted when the user selects an AI backend option.
 pub const SETTINGS_POST_SET_AI_BACKEND: &str = "settings.set_ai_backend";
 /// NSH-to-host post emitted when the user clicks the Apple Intelligence & Siri button.
@@ -51,6 +62,16 @@ pub const SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS: &str =
     "settings.open_apple_intelligence_settings";
 /// NSH-to-host post emitted when the user clicks Re-check in the Claude card.
 pub const SETTINGS_POST_RECHECK_CLAUDE: &str = "settings.recheck_claude";
+/// NSH-to-host post emitted when the user enables, disables, or removes an app opt-in.
+pub const SETTINGS_POST_SET_APP_ENABLED: &str = "settings.set_app_enabled";
+/// NSH-to-host post emitted when the user manually adds an excluded website hostname.
+pub const SETTINGS_POST_ADD_EXCLUDED_HOST: &str = "settings.add_excluded_host";
+/// NSH-to-host post emitted when the user removes an excluded website hostname.
+pub const SETTINGS_POST_REMOVE_EXCLUDED_HOST: &str = "settings.remove_excluded_host";
+/// NSH-to-host post emitted when the user opens macOS Accessibility settings.
+pub const SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS: &str = "settings.open_accessibility_settings";
+/// NSH-to-host post emitted when the user confirms resetting Accessibility permission.
+pub const SETTINGS_POST_RESET_ACCESSIBILITY: &str = "settings.reset_accessibility";
 
 /// Builds least-privilege NSH host capabilities for [`SettingsView`].
 ///
@@ -61,9 +82,19 @@ pub fn settings_capabilities() -> Capabilities {
     let grants = json!({
         "host": [
             SETTINGS_POST_SECTION_CHANGED,
+            SETTINGS_POST_SET_LAUNCH_AT_LOGIN,
+            SETTINGS_POST_OPEN_LOGIN_ITEMS,
+            SETTINGS_POST_SET_TRIGGER_MODE,
+            SETTINGS_POST_SET_AUTO_UPDATES,
+            SETTINGS_POST_CHECK_UPDATES,
             SETTINGS_POST_SET_AI_BACKEND,
             SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
             SETTINGS_POST_RECHECK_CLAUDE,
+            SETTINGS_POST_SET_APP_ENABLED,
+            SETTINGS_POST_ADD_EXCLUDED_HOST,
+            SETTINGS_POST_REMOVE_EXCLUDED_HOST,
+            SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS,
+            SETTINGS_POST_RESET_ACCESSIBILITY,
         ]
     });
     Capabilities::from_json(&grants)
@@ -130,21 +161,6 @@ impl SettingsSection {
             Self::General => "General preferences plug in here",
             Self::ModelBackend => "Model backend settings plug in here",
             Self::AppsAndPermissions => "Apps and permissions controls plug in here",
-        }
-    }
-
-    /// Placeholder card description until this section's feature pane is plugged in.
-    const fn placeholder_body(self) -> &'static str {
-        match self {
-            Self::General => {
-                "Global hotkey, launch-at-login, and feedback cues stay decoupled from the window shell."
-            }
-            Self::ModelBackend => {
-                "Switch between Claude and Apple Intelligence and review provider readiness."
-            }
-            Self::AppsAndPermissions => {
-                "Review per-app opt-in toggles and macOS Accessibility permission state."
-            }
         }
     }
 
@@ -672,6 +688,8 @@ pub struct AccessibilitySettingsState {
     pub status: String,
     /// Optional error message from the last permission reset attempt.
     pub reset_error: Option<String>,
+    /// Whether the inline reset confirmation prompt is currently expanded.
+    pub reset_confirm_open: bool,
 }
 
 impl Default for AccessibilitySettingsState {
@@ -680,6 +698,7 @@ impl Default for AccessibilitySettingsState {
             trusted: false,
             status: String::from("Permission needed"),
             reset_error: None,
+            reset_confirm_open: false,
         }
     }
 }
@@ -691,6 +710,7 @@ impl AccessibilitySettingsState {
             "trusted": self.trusted,
             "status": self.status,
             "resetError": self.reset_error,
+            "resetConfirmOpen": self.reset_confirm_open,
         })
     }
 
@@ -709,6 +729,9 @@ impl AccessibilitySettingsState {
         }
         if let Some(err) = value.get("resetError") {
             self.reset_error = err.as_str().map(str::to_owned);
+        }
+        if let Some(open) = value.get("resetConfirmOpen").and_then(JsonValue::as_bool) {
+            self.reset_confirm_open = open;
         }
     }
 }
@@ -1086,7 +1109,7 @@ fn content_pane(
                 .p(px(24.0))
                 .child(when(
                     move || selected.get() == SettingsSection::General,
-                    move || section_pane(SettingsSection::General, font_size),
+                    move || general_pane(state, font_size, on_action),
                 ))
                 .child(when(
                     move || selected.get() == SettingsSection::ModelBackend,
@@ -1094,7 +1117,7 @@ fn content_pane(
                 ))
                 .child(when(
                     move || selected.get() == SettingsSection::AppsAndPermissions,
-                    move || section_pane(SettingsSection::AppsAndPermissions, font_size),
+                    move || apps_permissions_pane(state, font_size, on_action),
                 )),
         )
 }
@@ -1202,33 +1225,892 @@ fn secondary_action_button(
         )
 }
 
-fn section_pane(section: SettingsSection, font_size: Signal<f32>) -> impl IntoElement {
-    view()
-        .flex_col()
-        .gap(px(20.0))
-        .child(section_header(section, font_size))
-        .child(section_placeholder_card(section, font_size))
-}
-
-fn section_placeholder_card(section: SettingsSection, font_size: Signal<f32>) -> impl IntoElement {
-    view()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
+fn dynamic_action_button(
+    test_id: &str,
+    accessibility_label: &str,
+    label: &'static str,
+    font_size: Signal<f32>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .accessibility_label(accessibility_label.to_owned())
+        .on_press(on_press)
+        .flex_shrink_0()
+        .min_h(move || px(type_scale(font_size).control_height()))
+        .px(px(10.0))
+        .py(px(4.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(move || Length::from(theme().radius))
         .border(px(1.0))
         .border_color(move || theme().border)
-        .bg(move || theme().card)
+        .bg(move || theme().secondary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
         .child(
-            text(section.placeholder_heading())
-                .text_size(move || px(type_scale(font_size).body()))
+            text(label)
+                .text_size(move || px(type_scale(font_size).secondary()))
                 .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().secondary_foreground),
+        )
+}
+
+fn apps_permissions_pane(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .test_id("settings-pane-apps-permissions")
+        .flex_col()
+        .gap(px(20.0))
+        .child(section_header(
+            SettingsSection::AppsAndPermissions,
+            font_size,
+        ))
+        .child(accessibility_card(state, font_size, on_action))
+        .child(apps_card(state, font_size, on_action))
+        .child(excluded_hosts_card(state, font_size, on_action))
+}
+
+fn accessibility_card(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let trusted = move || state.with(|s| s.apps_permissions.accessibility.trusted);
+    let status_label = move || state.with(|s| s.apps_permissions.accessibility.status.clone());
+    let reset_error = move || state.with(|s| s.apps_permissions.accessibility.reset_error.clone());
+    let confirm_open = move || state.with(|s| s.apps_permissions.accessibility.reset_confirm_open);
+
+    settings_card("settings-card-accessibility")
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text("Accessibility Permission")
+                        .flex_1()
+                        .text_size(move || px(type_scale(font_size).body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(status_badge(
+                    "settings-accessibility-status",
+                    status_label,
+                    move || {
+                        if trusted() {
+                            StatusTone::Ok
+                        } else {
+                            StatusTone::Warn
+                        }
+                    },
+                    font_size,
+                )),
+        )
+        .child(
+            text("Slacker needs macOS Accessibility permission to read active text fields and place inline underlines.")
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(when(
+            move || reset_error().is_some(),
+            move || {
+                text(move || reset_error().unwrap_or_default())
+                    .text_size(move || px(type_scale(font_size).secondary()))
+                    .text_color(move || STATUS_ERROR_FG)
+            },
+        ))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(secondary_action_button(
+                    "settings-open-accessibility-settings",
+                    "Open Accessibility Settings",
+                    font_size,
+                    move || on_action(SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS, json!({})),
+                ))
+                .child(secondary_action_button(
+                    "settings-reset-accessibility",
+                    "Reset Accessibility Permission",
+                    font_size,
+                    move || {
+                        state.update(|s| s.apps_permissions.accessibility.reset_confirm_open = true);
+                    },
+                )),
+        )
+        .child(when(confirm_open, move || {
+            accessibility_reset_confirm(state, font_size, on_action)
+        }))
+}
+
+fn accessibility_reset_confirm(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .bg(move || STATUS_WARN_BG)
+        .child(
+            text("This revokes Slacker's Accessibility trust, opens System Settings → Accessibility, and you will need to re-enable and relaunch Slacker.")
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || STATUS_WARN_FG),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(secondary_action_button(
+                    "settings-reset-accessibility-confirm",
+                    "Confirm Reset",
+                    font_size,
+                    move || {
+                        state.update(|s| {
+                            s.apps_permissions.accessibility.reset_confirm_open = false;
+                        });
+                        on_action(SETTINGS_POST_RESET_ACCESSIBILITY, json!({}));
+                    },
+                ))
+                .child(secondary_action_button(
+                    "settings-reset-accessibility-cancel",
+                    "Cancel",
+                    font_size,
+                    move || {
+                        state.update(|s| {
+                            s.apps_permissions.accessibility.reset_confirm_open = false;
+                        });
+                    },
+                )),
+        )
+}
+
+fn apps_card(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    settings_card("settings-card-apps")
+        .child(
+            text("Applications")
+                .text_size(move || px(type_scale(font_size).body()))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
         .child(
-            text(section.placeholder_body())
+            text("Choose which running apps Slacker checks automatically.")
                 .text_size(move || px(type_scale(font_size).secondary()))
                 .text_color(move || theme().muted_foreground),
+        )
+        .child(dynamic(move || {
+            let apps = state.with(|s| s.apps_permissions.running_apps.clone());
+            if apps.is_empty() {
+                return view()
+                    .test_id("settings-running-apps-empty")
+                    .py(px(8.0))
+                    .child(
+                        text("No other regular apps are currently running.")
+                            .text_size(move || px(type_scale(font_size).secondary()))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .into_element();
+            }
+            let mut list = view()
+                .test_id("settings-running-apps")
+                .flex_col()
+                .gap(px(6.0));
+            for entry in apps {
+                list = list.child(running_app_row(entry, state, font_size, on_action));
+            }
+            list.into_element()
+        }))
+        .child(when(
+            move || state.with(|s| !s.apps_permissions.offline_apps.is_empty()),
+            move || {
+                dynamic(move || {
+                    let offline = state.with(|s| s.apps_permissions.offline_apps.clone());
+                    let mut list = view()
+                        .test_id("settings-offline-apps")
+                        .flex_col()
+                        .gap(px(6.0))
+                        .pt(px(10.0))
+                        .border_t_1()
+                        .border_t_color(move || theme().border)
+                        .child(
+                            text("Not running")
+                                .text_size(move || px(type_scale(font_size).meta()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().muted_foreground),
+                        );
+                    for entry in offline {
+                        list = list.child(offline_app_row(entry, font_size, on_action));
+                    }
+                    list.into_element()
+                })
+            },
+        ))
+}
+
+fn running_app_row(
+    entry: RunningAppEntry,
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let bundle_id_for_checked = entry.bundle_id.clone();
+    let bundle_id_for_change = entry.bundle_id.clone();
+    let toggle_id = format!("settings-app-toggle-{}", entry.bundle_id);
+    let label = format!("Enable checking in {}", entry.name);
+    let checked = computed(move || {
+        state.with(|s| {
+            s.apps_permissions
+                .running_apps
+                .iter()
+                .find(|item| item.bundle_id == bundle_id_for_checked)
+                .is_some_and(|item| item.enabled)
+        })
+    });
+
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .py(px(4.0))
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(1.0))
+                .overflow_hidden()
+                .child(
+                    text(entry.name)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).body()))
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(entry.bundle_id)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).meta()))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(toggle_switch(
+            toggle_id,
+            label,
+            move || checked.get(),
+            move |next| {
+                let bundle_id = bundle_id_for_change.clone();
+                state.update(|s| {
+                    if let Some(item) = s
+                        .apps_permissions
+                        .running_apps
+                        .iter_mut()
+                        .find(|item| item.bundle_id == bundle_id)
+                    {
+                        item.enabled = next;
+                    }
+                });
+                on_action(
+                    SETTINGS_POST_SET_APP_ENABLED,
+                    json!({ "bundleId": bundle_id, "enabled": next }),
+                );
+            },
+        ))
+}
+
+fn offline_app_row(
+    entry: OfflineAppEntry,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let remove_id = format!("settings-offline-app-remove-{}", entry.bundle_id);
+    let remove_label = format!("Remove {}", entry.name);
+    let bundle_id = entry.bundle_id.clone();
+
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .py(px(4.0))
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(1.0))
+                .overflow_hidden()
+                .child(
+                    text(entry.name)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(entry.bundle_id)
+                        .truncate()
+                        .text_size(move || px(type_scale(font_size).meta()))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(dynamic_action_button(
+            &remove_id,
+            &remove_label,
+            "Remove",
+            font_size,
+            move || {
+                on_action(
+                    SETTINGS_POST_SET_APP_ENABLED,
+                    json!({ "bundleId": bundle_id, "enabled": false }),
+                );
+            },
+        ))
+}
+
+fn excluded_host_row(
+    host: String,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let remove_id = format!("settings-excluded-host-remove-{host}");
+    let remove_label = format!("Remove {host}");
+    let host_for_action = host.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .py(px(2.0))
+        .overflow_hidden()
+        .child(
+            text(host)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || theme().card_foreground),
+        )
+        .child(dynamic_action_button(
+            &remove_id,
+            &remove_label,
+            "Remove",
+            font_size,
+            move || {
+                on_action(
+                    SETTINGS_POST_REMOVE_EXCLUDED_HOST,
+                    json!({ "host": host_for_action }),
+                );
+            },
+        ))
+}
+
+fn excluded_hosts_card(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let host_draft = signal(String::new());
+    let submit_host = move || {
+        let trimmed = host_draft.with_untracked(|raw| raw.trim().to_owned());
+        if trimmed.is_empty() {
+            return;
+        }
+        host_draft.set(String::new());
+        on_action(SETTINGS_POST_ADD_EXCLUDED_HOST, json!({ "host": trimmed }));
+    };
+
+    settings_card("settings-card-excluded-hosts")
+        .child(
+            text("Excluded Websites")
+                .text_size(move || px(type_scale(font_size).body()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(
+            text("Exact hostnames excluded across all opted-in browsers (optional leading www. is stripped).")
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(dynamic(move || {
+            let hosts = state.with(|s| s.apps_permissions.excluded_hosts.clone());
+            let mut list = view()
+                .test_id("settings-excluded-hosts-list")
+                .flex_col()
+                .gap(px(6.0));
+            if hosts.is_empty() {
+                list = list.child(
+                    text("No excluded websites.")
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || theme().muted_foreground),
+                );
+            } else {
+                for host in hosts {
+                    list = list.child(excluded_host_row(host, font_size, on_action));
+                }
+            }
+            list.into_element()
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    input()
+                        .test_id("settings-excluded-host-input")
+                        .label("Excluded website hostname")
+                        .placeholder("example.com")
+                        .value(move || host_draft.get())
+                        .on_change(move |value: &str| host_draft.set(value.to_owned()))
+                        .on_submit(move |value: &str| {
+                            let trimmed = value.trim().to_owned();
+                            if !trimmed.is_empty() {
+                                host_draft.set(String::new());
+                                on_action(
+                                    SETTINGS_POST_ADD_EXCLUDED_HOST,
+                                    json!({ "host": trimmed }),
+                                );
+                            }
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(move || px(type_scale(font_size).control_height()))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(move || Length::from(theme().radius))
+                        .border(px(1.0))
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || theme().foreground),
+                )
+                .child(secondary_action_button(
+                    "settings-excluded-host-add",
+                    "Add",
+                    font_size,
+                    submit_host,
+                )),
+        )
+}
+
+fn toggle_switch(
+    test_id: impl Into<String>,
+    accessibility_label: impl Into<SharedString>,
+    checked: impl Fn() -> bool + Copy + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = accessibility_label.into();
+    let id = test_id.into();
+    switch()
+        .test_id(&id)
+        .accessibility_label(label)
+        .checked(checked)
+        .on_change(move |&next: &bool| on_change(next))
+        .min_w(px(40.0))
+        .min_h(px(28.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .track_style(move |s| {
+            let bg = if checked() {
+                theme().primary
+            } else {
+                theme().input
+            };
+            s.w(px(36.0))
+                .h(px(20.0))
+                .p(px(2.0))
+                .rounded(px(999.0))
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .bg(bg)
+        })
+        .thumb_style(move |s| {
+            let (bg, offset) = if checked() {
+                (theme().primary_foreground, px(16.0))
+            } else {
+                (theme().background, px(0.0))
+            };
+            s.w(px(16.0))
+                .h(px(16.0))
+                .rounded(px(999.0))
+                .bg(bg)
+                .translate_x(offset)
+        })
+}
+
+fn general_pane(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .test_id("settings-pane-general")
+        .flex_col()
+        .gap(px(20.0))
+        .child(section_header(SettingsSection::General, font_size))
+        .child(launch_at_login_card(state, font_size, on_action))
+        .child(hotkey_card(state, font_size))
+        .child(trigger_mode_card(state, font_size, on_action))
+        .child(updates_card(state, font_size, on_action))
+}
+
+fn launch_at_login_card(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let enabled = move || state.with(|s| s.general.launch_at_login.enabled);
+    let requires_approval = move || state.with(|s| s.general.launch_at_login.requires_approval);
+    let status_label = move || state.with(|s| s.general.launch_at_login.status.clone());
+    let error_text = move || state.with(|s| s.general.launch_at_login.error.clone());
+
+    settings_card("settings-card-launch-at-login")
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            text("Launch at Login")
+                                .text_size(move || px(type_scale(font_size).body()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            text(status_label)
+                                .text_size(move || px(type_scale(font_size).secondary()))
+                                .text_color(move || {
+                                    if requires_approval() {
+                                        STATUS_WARN_FG
+                                    } else if enabled() {
+                                        STATUS_OK_FG
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }),
+                        ),
+                )
+                .child(toggle_switch(
+                    "settings-launch-at-login-toggle",
+                    "Launch at Login",
+                    enabled,
+                    move |next| {
+                        state.update(|s| s.general.launch_at_login.enabled = next);
+                        on_action(
+                            SETTINGS_POST_SET_LAUNCH_AT_LOGIN,
+                            json!({ "enabled": next }),
+                        );
+                    },
+                )),
+        )
+        .child(when(
+            move || error_text().is_some(),
+            move || {
+                text(move || error_text().unwrap_or_default())
+                    .text_size(move || px(type_scale(font_size).secondary()))
+                    .text_color(move || STATUS_ERROR_FG)
+            },
+        ))
+        .child(when(requires_approval, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .child(secondary_action_button(
+                    "settings-open-login-items",
+                    "Open Login Items Settings",
+                    font_size,
+                    move || on_action(SETTINGS_POST_OPEN_LOGIN_ITEMS, json!({})),
+                ))
+        }))
+}
+
+fn hotkey_card(state: Signal<SettingsSyncState>, font_size: Signal<f32>) -> impl IntoElement {
+    let shortcut = move || state.with(|s| s.general.hotkey.shortcut.clone());
+    let ok = move || state.with(|s| s.general.hotkey.ok);
+    let status_label = move || {
+        state.with(|s| {
+            if s.general.hotkey.ok {
+                format!("✓ {}", s.general.hotkey.status)
+            } else {
+                s.general.hotkey.status.clone()
+            }
+        })
+    };
+
+    settings_card("settings-card-hotkey")
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text("Global Hotkey")
+                        .flex_1()
+                        .text_size(move || px(type_scale(font_size).body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .test_id("settings-hotkey-shortcut")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .border(px(1.0))
+                                .border_color(move || theme().border)
+                                .bg(move || theme().muted)
+                                .child(
+                                    text(shortcut)
+                                        .text_size(move || px(type_scale(font_size).secondary()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(status_badge(
+                            "settings-hotkey-status",
+                            status_label,
+                            move || if ok() { StatusTone::Ok } else { StatusTone::Error },
+                            font_size,
+                        )),
+                ),
+        )
+        .child(
+            text("Activates keyboard-driven corrections and inline AI rewrites inside opted-in active text fields.")
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn trigger_mode_card(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let options = [
+        (
+            TriggerModeChoice::Hover,
+            "settings-trigger-hover",
+            "Show on mouse over",
+        ),
+        (
+            TriggerModeChoice::RightClick,
+            "settings-trigger-right-click",
+            "Show on right click (does not move editor cursor)",
+        ),
+    ];
+
+    let mut group = radio_group()
+        .axis(Axis::Vertical)
+        .accessibility_label("Suggestion popup")
+        .flex_col()
+        .gap(px(6.0));
+    for (mode, test_id, label) in options {
+        let is_selected = move || state.with(|s| s.general.trigger_mode == mode);
+        group = group.child(
+            radio()
+                .test_id(test_id)
+                .accessibility_label(label)
+                .checked(is_selected)
+                .on_change(move |&checked: &bool| {
+                    if checked && state.with_untracked(|s| s.general.trigger_mode != mode) {
+                        state.update(|s| s.general.trigger_mode = mode);
+                        on_action(SETTINGS_POST_SET_TRIGGER_MODE, json!({ "mode": mode.id() }));
+                    }
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .min_h(move || px(type_scale(font_size).control_height()))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .border(px(1.0))
+                .border_color(move || {
+                    if is_selected() {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || {
+                    if is_selected() {
+                        theme().accent
+                    } else {
+                        theme().card
+                    }
+                })
+                .hover(|s| s.opacity(0.92))
+                .active(|s| s.opacity(0.84))
+                .child(radio_indicator(is_selected))
+                .child(
+                    text(label)
+                        .flex_1()
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || theme().card_foreground),
+                ),
+        );
+    }
+
+    settings_card("settings-card-trigger-mode")
+        .child(
+            text("Suggestion Popup")
+                .text_size(move || px(type_scale(font_size).body()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(group)
+}
+
+fn auto_updates_checkbox(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let auto_updates = move || state.with(|s| s.general.auto_updates);
+    checkbox()
+        .test_id("settings-auto-updates-checkbox")
+        .accessibility_label("Automatically check for updates")
+        .checked(auto_updates)
+        .on_change(move |&next: &bool| {
+            state.update(|s| s.general.auto_updates = next);
+            on_action(SETTINGS_POST_SET_AUTO_UPDATES, json!({ "enabled": next }));
+        })
+        .min_h(move || px(type_scale(font_size).control_height()))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .indicator_style(move |s| {
+            let (border_col, bg) = if auto_updates() {
+                (theme().primary, theme().primary)
+            } else {
+                (theme().muted_foreground, theme().card)
+            };
+            s.w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border(px(1.5))
+                .border_color(border_col)
+                .bg(bg)
+        })
+        .indicator(
+            text("✓")
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().primary_foreground)
+                .opacity(move || if auto_updates() { 1.0_f32 } else { 0.0_f32 }),
+        )
+        .child(
+            text("Check automatically")
+                .text_size(move || px(type_scale(font_size).secondary()))
+                .text_color(move || theme().card_foreground),
+        )
+}
+
+fn updates_card(
+    state: Signal<SettingsSyncState>,
+    font_size: Signal<f32>,
+    on_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
+) -> impl IntoElement {
+    let version = move || state.with(|s| format!("Version {}", s.general.app_version));
+    let status_kind = move || state.with(|s| s.general.update_status.state);
+    let status_message = move || {
+        state.with(|s| {
+            if s.general.update_status.message.is_empty() {
+                String::from("Not checked yet")
+            } else {
+                s.general.update_status.message.clone()
+            }
+        })
+    };
+
+    settings_card("settings-card-updates")
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text("Updates")
+                        .flex_1()
+                        .text_size(move || px(type_scale(font_size).body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(version)
+                        .test_id("settings-app-version")
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.0))
+                .child(secondary_action_button(
+                    "settings-check-updates",
+                    "Check for Updates…",
+                    font_size,
+                    move || on_action(SETTINGS_POST_CHECK_UPDATES, json!({})),
+                ))
+                .child(auto_updates_checkbox(state, font_size, on_action)),
+        )
+        .child(
+            view()
+                .test_id("settings-update-status")
+                .accessibility_live_region(|| LiveRegion::Polite)
+                .child(
+                    text(status_message)
+                        .text_size(move || px(type_scale(font_size).secondary()))
+                        .text_color(move || match status_kind() {
+                            UpdateCheckKind::UpToDate => STATUS_OK_FG,
+                            UpdateCheckKind::UpdateAvailable => STATUS_WARN_FG,
+                            UpdateCheckKind::Error => STATUS_ERROR_FG,
+                            UpdateCheckKind::Idle | UpdateCheckKind::Checking => {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
         )
 }
 

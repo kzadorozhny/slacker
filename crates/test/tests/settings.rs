@@ -15,19 +15,104 @@ use slacker_test::{
     start_core_text_macos_windowed, viewport,
 };
 use slacker_ui::{
-    AiBackendChoice, AppleIntelligenceStatusState, ClaudeStatusState, DEFAULT_UI_FONT_SIZE,
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
-    SETTINGS_EVENT_SYNC_STATE, SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH,
-    SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS, SETTINGS_POST_RECHECK_CLAUDE,
-    SETTINGS_POST_SECTION_CHANGED, SETTINGS_POST_SET_AI_BACKEND, SettingsSection,
-    SettingsSyncState, SettingsView, UiTypeScale, settings_capabilities,
+    AccessibilitySettingsState, AiBackendChoice, AppleIntelligenceStatusState, ClaudeStatusState,
+    DEFAULT_HOTKEY_SHORTCUT, DEFAULT_UI_FONT_SIZE, HotkeyStatusState, LaunchAtLoginState,
+    OfflineAppEntry, RunningAppEntry, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
+    SETTINGS_EVENT_SELECT_SECTION, SETTINGS_EVENT_SYNC_STATE, SETTINGS_MIN_HEIGHT,
+    SETTINGS_MIN_WIDTH, SETTINGS_POST_ADD_EXCLUDED_HOST, SETTINGS_POST_CHECK_UPDATES,
+    SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS, SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
+    SETTINGS_POST_OPEN_LOGIN_ITEMS, SETTINGS_POST_RECHECK_CLAUDE,
+    SETTINGS_POST_REMOVE_EXCLUDED_HOST, SETTINGS_POST_RESET_ACCESSIBILITY,
+    SETTINGS_POST_SECTION_CHANGED, SETTINGS_POST_SET_AI_BACKEND, SETTINGS_POST_SET_APP_ENABLED,
+    SETTINGS_POST_SET_AUTO_UPDATES, SETTINGS_POST_SET_LAUNCH_AT_LOGIN,
+    SETTINGS_POST_SET_TRIGGER_MODE, SettingsSection, SettingsSyncState, SettingsView,
+    TriggerModeChoice, UiTypeScale, UpdateCheckKind, UpdateStatusState, settings_capabilities,
 };
 
 fn section_marker(section: SettingsSection) -> &'static str {
     match section {
+        SettingsSection::General => "Launch at Login",
         SettingsSection::ModelBackend => "AI Provider",
-        _ => section.placeholder_heading(),
+        SettingsSection::AppsAndPermissions => "Accessibility Permission",
     }
+}
+
+fn populated_apps_permissions() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.apps_permissions.accessibility = AccessibilitySettingsState {
+        trusted: true,
+        status: String::from("Trusted"),
+        reset_error: None,
+        reset_confirm_open: false,
+    };
+    state.apps_permissions.running_apps = vec![RunningAppEntry {
+        bundle_id: String::from("com.apple.Notes"),
+        name: String::from("Notes"),
+        enabled: true,
+    }];
+    state.apps_permissions.offline_apps = vec![OfflineAppEntry {
+        bundle_id: String::from("com.example.Old"),
+        name: String::from("com.example.Old"),
+    }];
+    state.apps_permissions.excluded_hosts = vec![String::from("github.com")];
+    state
+}
+
+fn empty_untrusted_apps_permissions() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.apps_permissions.accessibility = AccessibilitySettingsState {
+        trusted: false,
+        status: String::from("Permission needed"),
+        reset_error: None,
+        reset_confirm_open: false,
+    };
+    state
+}
+
+fn healthy_general() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.general.launch_at_login = LaunchAtLoginState {
+        enabled: true,
+        requires_approval: false,
+        status: String::from("Enabled"),
+        error: None,
+    };
+    state.general.hotkey = HotkeyStatusState {
+        shortcut: String::from(DEFAULT_HOTKEY_SHORTCUT),
+        ok: true,
+        status: String::from("OK"),
+    };
+    state.general.trigger_mode = TriggerModeChoice::Hover;
+    state.general.app_version = String::from("0.1.0");
+    state.general.auto_updates = true;
+    state.general.update_status = UpdateStatusState {
+        state: UpdateCheckKind::UpToDate,
+        message: String::from("Up to date"),
+    };
+    state
+}
+
+fn degraded_general() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.general.launch_at_login = LaunchAtLoginState {
+        enabled: false,
+        requires_approval: true,
+        status: String::from("Requires approval in System Settings"),
+        error: None,
+    };
+    state.general.hotkey = HotkeyStatusState {
+        shortcut: String::from(DEFAULT_HOTKEY_SHORTCUT),
+        ok: false,
+        status: String::from("Hotkey unavailable"),
+    };
+    state.general.trigger_mode = TriggerModeChoice::RightClick;
+    state.general.app_version = String::from("0.1.0");
+    state.general.auto_updates = false;
+    state.general.update_status = UpdateStatusState {
+        state: UpdateCheckKind::Error,
+        message: String::from("Unable to reach update server"),
+    };
+    state
 }
 
 fn healthy_model_backend() -> SettingsSyncState {
@@ -129,16 +214,16 @@ fn headless_renders_shell_with_all_sections_and_default_general_pane() {
         "expected Apps & Permissions tab unselected by default"
     );
     assert!(
-        app.shows(SettingsSection::General.placeholder_heading()),
-        "expected General placeholder pane visible initially: {texts:?}"
+        app.shows("Launch at Login"),
+        "expected General pane visible initially: {texts:?}"
     );
     assert!(
         !app.shows("AI Provider"),
         "expected Model / Backend pane hidden initially"
     );
     assert!(
-        !app.shows(SettingsSection::AppsAndPermissions.placeholder_heading()),
-        "expected Apps & Permissions placeholder hidden initially"
+        !app.shows("Accessibility Permission"),
+        "expected Apps & Permissions pane hidden initially"
     );
 
     let scale = UiTypeScale::new(DEFAULT_UI_FONT_SIZE);
@@ -169,9 +254,9 @@ fn headless_renders_shell_with_all_sections_and_default_general_pane() {
             "section summary",
         ),
         (
-            "id:settings-content >> text:General preferences plug in here",
+            "id:settings-content >> text:Launch at Login",
             scale.body(),
-            "placeholder heading",
+            "card heading",
         ),
     ];
     for (selector, expected, label) in checks {
@@ -216,13 +301,13 @@ fn headless_switches_sections_on_tab_press_and_posts_to_host() {
         "expected Model / Backend tab marked selected"
     );
     assert!(
-        !app.shows(SettingsSection::General.placeholder_heading()),
-        "expected General placeholder hidden after switching"
+        !app.shows("Launch at Login"),
+        "expected General pane hidden after switching"
     );
 
     app.press("role:tab[Apps & Permissions]")
         .expect("Apps & Permissions tab should be pressable");
-    app.wait_for(SettingsSection::AppsAndPermissions.placeholder_heading())
+    app.wait_for("Accessibility Permission")
         .expect("expected Apps & Permissions pane after clicking tab");
     assert!(
         app.screen()
@@ -257,7 +342,7 @@ fn headless_switches_sections_on_host_event() {
         SettingsSection::AppsAndPermissions.to_json(),
     )
     .expect("host select event should send");
-    app.wait_for(SettingsSection::AppsAndPermissions.placeholder_heading())
+    app.wait_for("Accessibility Permission")
         .expect("expected Apps & Permissions pane after host event");
     assert!(
         app.screen()
@@ -266,8 +351,8 @@ fn headless_switches_sections_on_host_event() {
         "expected Apps & Permissions tab selected after host event"
     );
     assert!(
-        !app.shows(SettingsSection::General.placeholder_heading()),
-        "expected General placeholder hidden after host event"
+        !app.shows("Launch at Login"),
+        "expected General pane hidden after host event"
     );
 }
 
@@ -289,12 +374,12 @@ fn headless_supports_keyboard_arrow_navigation_on_macos() {
 
     app.press_key("down")
         .expect("Down arrow should select Apps & Permissions");
-    app.wait_for(SettingsSection::AppsAndPermissions.placeholder_heading())
+    app.wait_for("Accessibility Permission")
         .expect("expected Apps & Permissions pane after second Down arrow");
 
     app.press_key("down")
         .expect("Down arrow should wrap back to General");
-    app.wait_for(SettingsSection::General.placeholder_heading())
+    app.wait_for("Launch at Login")
         .expect("expected General pane after wrap");
 }
 
@@ -586,4 +671,308 @@ fn model_backend_pane_posts_actions_to_host() {
         *backend_posts.lock().expect("backend lock"),
         vec![AiBackendChoice::Claude, AiBackendChoice::None]
     );
+}
+
+#[test]
+fn general_pane_renders_healthy_and_degraded_states() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        for (vp_label, size) in [
+            ("default-680x460", default_viewport()),
+            ("min-560x380", min_viewport()),
+        ] {
+            let mut app = start_core_text(settings_root(), size, scheme, HostChannel::new());
+            app.send_host_event(SETTINGS_EVENT_SYNC_STATE, healthy_general().to_json())
+                .expect("sync healthy general");
+            app.wait_for("Up to date").expect("update status text");
+            assert!(app.shows("✓ OK"), "hotkey OK checkmark");
+            assert!(
+                !app.shows("Open Login Items Settings"),
+                "Login Items button hidden when not requiring approval"
+            );
+            assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+            let a11y = accessibility_tree(app.screen(), None).expect("a11y root");
+            assert_labeled_controls(&a11y);
+            assert!(
+                find_accessibility_node(&a11y, AccessibilityRole::Radiogroup, "Suggestion popup")
+                    .is_some(),
+                "{vp_label} {scheme:?}: expected Suggestion popup Radiogroup"
+            );
+            assert_text_contrast(
+                app.screen(),
+                "id:settings-hotkey-status >> text:✓ OK",
+                "id:settings-hotkey-status",
+                WCAG_AA_NORMAL,
+                &format!("{vp_label} {scheme:?} hotkey OK badge"),
+            );
+            assert_text_contrast(
+                app.screen(),
+                "id:settings-update-status >> text:Up to date",
+                "id:settings-card-updates",
+                WCAG_AA_NORMAL,
+                &format!("{vp_label} {scheme:?} update status"),
+            );
+
+            app.send_host_event(SETTINGS_EVENT_SYNC_STATE, degraded_general().to_json())
+                .expect("sync degraded general");
+            app.wait_for("Hotkey unavailable")
+                .expect("degraded hotkey status");
+            assert!(
+                app.shows("Open Login Items Settings"),
+                "Login Items button visible when approval required"
+            );
+            assert!(app.shows("Unable to reach update server"));
+            assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+            assert_text_contrast(
+                app.screen(),
+                "id:settings-hotkey-status >> text:Hotkey unavailable",
+                "id:settings-hotkey-status",
+                WCAG_AA_NORMAL,
+                &format!("{vp_label} {scheme:?} hotkey unavailable badge"),
+            );
+            assert_text_contrast(
+                app.screen(),
+                "id:settings-update-status >> text:Unable to reach update server",
+                "id:settings-card-updates",
+                WCAG_AA_NORMAL,
+                &format!("{vp_label} {scheme:?} update error"),
+            );
+        }
+    }
+}
+
+#[test]
+fn general_pane_posts_actions_to_host() {
+    let channel = HostChannel::new();
+    let launch_posts = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let launch_slot = Arc::clone(&launch_posts);
+    channel.handle(SETTINGS_POST_SET_LAUNCH_AT_LOGIN, move |call| {
+        if let Some(enabled) = call
+            .data()
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+        {
+            launch_slot.lock().expect("launch lock").push(enabled);
+        }
+    });
+    let login_items_hits = Arc::new(Mutex::new(0usize));
+    let login_items_slot = Arc::clone(&login_items_hits);
+    channel.handle(SETTINGS_POST_OPEN_LOGIN_ITEMS, move |_| {
+        *login_items_slot.lock().expect("login items lock") += 1;
+    });
+    let trigger_posts = Arc::new(Mutex::new(Vec::<TriggerModeChoice>::new()));
+    let trigger_slot = Arc::clone(&trigger_posts);
+    channel.handle(SETTINGS_POST_SET_TRIGGER_MODE, move |call| {
+        if let Some(mode) = call
+            .data()
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .and_then(TriggerModeChoice::from_id)
+        {
+            trigger_slot.lock().expect("trigger lock").push(mode);
+        }
+    });
+    let auto_update_posts = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let auto_update_slot = Arc::clone(&auto_update_posts);
+    channel.handle(SETTINGS_POST_SET_AUTO_UPDATES, move |call| {
+        if let Some(enabled) = call
+            .data()
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+        {
+            auto_update_slot.lock().expect("auto lock").push(enabled);
+        }
+    });
+    let check_updates_hits = Arc::new(Mutex::new(0usize));
+    let check_updates_slot = Arc::clone(&check_updates_hits);
+    channel.handle(SETTINGS_POST_CHECK_UPDATES, move |_| {
+        *check_updates_slot.lock().expect("check updates lock") += 1;
+    });
+
+    let mut app = start_settings(channel);
+    app.send_host_event(SETTINGS_EVENT_SYNC_STATE, degraded_general().to_json())
+        .expect("sync degraded general");
+    app.wait_for("Open Login Items Settings")
+        .expect("Login Items button visible");
+
+    app.press("id:settings-launch-at-login-toggle")
+        .expect("toggle launch at login");
+    app.press("id:settings-open-login-items")
+        .expect("open login items");
+    app.press("id:settings-trigger-hover")
+        .expect("select hover trigger mode");
+    app.press("id:settings-auto-updates-checkbox")
+        .expect("toggle auto updates");
+    app.press("id:settings-check-updates")
+        .expect("check updates");
+
+    app.wait_until(
+        "general host posts delivered",
+        Duration::from_secs(1),
+        |_| {
+            *launch_posts.lock().expect("launch lock") == vec![true]
+                && *login_items_hits.lock().expect("login items lock") == 1
+                && *trigger_posts.lock().expect("trigger lock") == vec![TriggerModeChoice::Hover]
+                && *auto_update_posts.lock().expect("auto lock") == vec![true]
+                && *check_updates_hits.lock().expect("check updates lock") == 1
+        },
+    )
+    .expect("general pane actions should post to HostChannel");
+}
+
+#[test]
+fn apps_permissions_pane_renders_populated_and_empty_states() {
+    for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+        for (vp_label, size) in [
+            ("default-680x460", default_viewport()),
+            ("min-560x380", min_viewport()),
+        ] {
+            let mut app = start_core_text(settings_root(), size, scheme, HostChannel::new());
+            app.send_host_event(
+                SETTINGS_EVENT_SELECT_SECTION,
+                SettingsSection::AppsAndPermissions.to_json(),
+            )
+            .expect("select apps & permissions");
+            app.send_host_event(
+                SETTINGS_EVENT_SYNC_STATE,
+                populated_apps_permissions().to_json(),
+            )
+            .expect("sync populated state");
+            app.wait_for("Trusted").expect("Trusted badge");
+            assert!(app.shows("Not running"));
+            assert!(app.shows("github.com"));
+            assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+            assert_text_contrast(
+                app.screen(),
+                "id:settings-accessibility-status >> text:Trusted",
+                "id:settings-accessibility-status",
+                WCAG_AA_NORMAL,
+                &format!("{vp_label} {scheme:?} Trusted badge"),
+            );
+
+            app.send_host_event(
+                SETTINGS_EVENT_SYNC_STATE,
+                empty_untrusted_apps_permissions().to_json(),
+            )
+            .expect("sync empty untrusted state");
+            app.wait_for("Permission needed")
+                .expect("Permission needed badge");
+            assert!(app.shows("No other regular apps are currently running."));
+            assert!(app.shows("No excluded websites."));
+            assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
+            assert_text_contrast(
+                app.screen(),
+                "id:settings-accessibility-status >> text:Permission needed",
+                "id:settings-accessibility-status",
+                WCAG_AA_NORMAL,
+                &format!("{vp_label} {scheme:?} Permission needed badge"),
+            );
+        }
+    }
+}
+
+#[test]
+fn apps_permissions_pane_posts_actions_and_handles_reset_confirm() {
+    let channel = HostChannel::new();
+    let app_posts = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let app_slot = Arc::clone(&app_posts);
+    channel.handle(SETTINGS_POST_SET_APP_ENABLED, move |call| {
+        if let (Some(id), Some(enabled)) = (
+            call.data()
+                .get("bundleId")
+                .and_then(serde_json::Value::as_str),
+            call.data()
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool),
+        ) {
+            app_slot
+                .lock()
+                .expect("app lock")
+                .push((id.to_owned(), enabled));
+        }
+    });
+    let (add_host_posts, rem_host_posts) = (
+        record_host_posts(&channel, SETTINGS_POST_ADD_EXCLUDED_HOST),
+        record_host_posts(&channel, SETTINGS_POST_REMOVE_EXCLUDED_HOST),
+    );
+    let (open_ax_hits, reset_hits) = (
+        count_posts(&channel, SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS),
+        count_posts(&channel, SETTINGS_POST_RESET_ACCESSIBILITY),
+    );
+
+    let mut app = start_settings(channel);
+    app.send_host_event(
+        SETTINGS_EVENT_SELECT_SECTION,
+        SettingsSection::AppsAndPermissions.to_json(),
+    )
+    .expect("select apps & permissions");
+    app.send_host_event(
+        SETTINGS_EVENT_SYNC_STATE,
+        populated_apps_permissions().to_json(),
+    )
+    .expect("sync populated");
+    app.wait_for("Accessibility Permission")
+        .expect("pane ready");
+
+    app.press("id:settings-open-accessibility-settings")
+        .expect("open ax settings");
+    app.press("id:settings-reset-accessibility")
+        .expect("open reset confirmation");
+    app.wait_for("Confirm Reset").expect("confirm button");
+    app.press("id:settings-reset-accessibility-cancel")
+        .expect("cancel reset");
+    app.press("id:settings-reset-accessibility")
+        .expect("reopen reset confirmation");
+    app.wait_for("Confirm Reset").expect("confirm button again");
+    app.press("id:settings-reset-accessibility-confirm")
+        .expect("confirm reset");
+    app.press("id:settings-app-toggle-com.apple.Notes")
+        .expect("toggle running app");
+    app.press("id:settings-offline-app-remove-com.example.Old")
+        .expect("remove offline app");
+    app.press("id:settings-excluded-host-remove-github.com")
+        .expect("remove host");
+    app.type_text("id:settings-excluded-host-input", "docs.example.com")
+        .expect("type host");
+    app.press("id:settings-excluded-host-add")
+        .expect("add host");
+
+    app.wait_until(
+        "apps & permissions host posts delivered",
+        Duration::from_secs(1),
+        |_| {
+            *open_ax_hits.lock().expect("open ax lock") == 1
+                && *reset_hits.lock().expect("reset lock") == 1
+                && *rem_host_posts.lock().expect("rem host lock") == vec!["github.com"]
+                && *add_host_posts.lock().expect("add host lock") == vec!["docs.example.com"]
+                && app_posts.lock().expect("app lock").len() == 2
+        },
+    )
+    .expect("apps & permissions posts should arrive");
+    assert_eq!(
+        *app_posts.lock().expect("app lock"),
+        vec![
+            (String::from("com.apple.Notes"), false),
+            (String::from("com.example.Old"), false),
+        ]
+    );
+}
+
+fn record_host_posts(channel: &HostChannel, event: &'static str) -> Arc<Mutex<Vec<String>>> {
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let slot = Arc::clone(&posts);
+    channel.handle(event, move |call| {
+        if let Some(host) = call.data().get("host").and_then(serde_json::Value::as_str) {
+            slot.lock().expect("host lock").push(host.to_owned());
+        }
+    });
+    posts
+}
+
+fn count_posts(channel: &HostChannel, event: &'static str) -> Arc<Mutex<usize>> {
+    let count = Arc::new(Mutex::new(0));
+    let slot = Arc::clone(&count);
+    channel.handle(event, move |_| {
+        *slot.lock().expect("count lock") += 1;
+    });
+    count
 }

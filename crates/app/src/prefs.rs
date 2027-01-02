@@ -17,6 +17,8 @@ pub(crate) const EXCLUDED_BROWSER_HOSTS_KEY: &str = "excludedBrowserHosts";
 pub(crate) const FIX_PANEL_TRIGGER_MODE_KEY: &str = "fixPanelTriggerMode";
 /// `NSUserDefaults` key storing the 3-state AI backend selection (ADR 0012).
 pub(crate) const AI_BACKEND_KEY: &str = "aiBackend";
+/// `NSUserDefaults` key storing whether quiet automatic update checks are enabled.
+pub(crate) const AUTO_UPDATES_KEY: &str = "autoCheckForUpdates";
 
 /// How the user opens and dismisses underline-triggered fix panel popups.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +69,7 @@ pub(crate) struct AppPrefs {
     excluded_browser_hosts: BTreeSet<String>,
     fix_panel_trigger_mode: FixPanelTriggerMode,
     ai_backend: Option<BackendKind>,
+    auto_updates: bool,
 }
 
 impl fmt::Debug for AppPrefs {
@@ -76,6 +79,7 @@ impl fmt::Debug for AppPrefs {
             .field("excluded_browser_hosts", &self.excluded_browser_hosts)
             .field("fix_panel_trigger_mode", &self.fix_panel_trigger_mode)
             .field("ai_backend", &self.ai_backend)
+            .field("auto_updates", &self.auto_updates)
             .finish_non_exhaustive()
     }
 }
@@ -93,12 +97,14 @@ impl AppPrefs {
             load_hosts_from_defaults(&defaults, EXCLUDED_BROWSER_HOSTS_KEY);
         let fix_panel_trigger_mode = load_trigger_mode(&defaults, FIX_PANEL_TRIGGER_MODE_KEY);
         let ai_backend = load_ai_backend(&defaults, AI_BACKEND_KEY);
+        let auto_updates = load_auto_updates(&defaults, AUTO_UPDATES_KEY);
         Self {
             defaults,
             enabled,
             excluded_browser_hosts,
             fix_panel_trigger_mode,
             ai_backend,
+            auto_updates,
         }
     }
 
@@ -213,10 +219,6 @@ impl AppPrefs {
     /// Updates and persists the fix-panel trigger/dismissal mode.
     ///
     /// Returns `true` if the persisted mode changed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into Settings trigger mode picker")
-    )]
     pub(crate) fn set_fix_panel_trigger_mode(&mut self, mode: FixPanelTriggerMode) -> bool {
         if self.fix_panel_trigger_mode == mode {
             return false;
@@ -247,6 +249,25 @@ impl AppPrefs {
         true
     }
 
+    /// Returns whether automatic quiet update checks are enabled (default `true`).
+    pub(crate) const fn auto_updates(&self) -> bool {
+        self.auto_updates
+    }
+
+    /// Updates and persists the automatic update-check preference.
+    ///
+    /// Returns `true` if the persisted value changed.
+    pub(crate) fn set_auto_updates(&mut self, state: AppEnabled) -> bool {
+        let enabled = state == AppEnabled::Enabled;
+        if self.auto_updates == enabled {
+            return false;
+        }
+        self.auto_updates = enabled;
+        let ns_key = NSString::from_str(AUTO_UPDATES_KEY);
+        self.defaults.setBool_forKey(enabled, &ns_key);
+        true
+    }
+
     /// Re-reads persisted preferences from `NSUserDefaults`.
     pub(crate) fn reload(&mut self) {
         self.enabled = load_from_defaults(&self.defaults, ENABLED_APPS_KEY);
@@ -254,6 +275,7 @@ impl AppPrefs {
             load_hosts_from_defaults(&self.defaults, EXCLUDED_BROWSER_HOSTS_KEY);
         self.fix_panel_trigger_mode = load_trigger_mode(&self.defaults, FIX_PANEL_TRIGGER_MODE_KEY);
         self.ai_backend = load_ai_backend(&self.defaults, AI_BACKEND_KEY);
+        self.auto_updates = load_auto_updates(&self.defaults, AUTO_UPDATES_KEY);
     }
 }
 
@@ -275,6 +297,15 @@ pub(crate) fn decode_ai_backend(raw: Option<&str>) -> Option<BackendKind> {
         Some("claude") => Some(BackendKind::Claude),
         Some("apple_intelligence") => Some(BackendKind::AppleIntelligence),
         _ => None,
+    }
+}
+
+fn load_auto_updates(defaults: &NSUserDefaults, key: &str) -> bool {
+    let ns_key = NSString::from_str(key);
+    if defaults.objectForKey(&ns_key).is_none() {
+        true
+    } else {
+        defaults.boolForKey(&ns_key)
     }
 }
 
@@ -511,6 +542,23 @@ mod tests {
         assert!(reloaded.set_ai_backend(None));
         prefs.reload();
         assert_eq!(prefs.ai_backend(), None);
+    }
+
+    #[test]
+    fn auto_updates_defaults_to_true_and_persists() {
+        let suite = TestSuite::new();
+        let mut prefs = suite.open();
+        assert!(prefs.auto_updates(), "auto updates should default to true");
+
+        assert!(prefs.set_auto_updates(AppEnabled::Disabled));
+        assert!(!prefs.set_auto_updates(AppEnabled::Disabled));
+
+        let mut reloaded = suite.open();
+        assert!(!reloaded.auto_updates(), "false preference should persist");
+        assert!(reloaded.set_auto_updates(AppEnabled::Enabled));
+
+        prefs.reload();
+        assert!(prefs.auto_updates(), "reload should pick up true");
     }
 
     #[test]

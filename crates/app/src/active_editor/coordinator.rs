@@ -36,8 +36,9 @@ use crate::{
         hit_test::UnderlineHit,
         hotkey_mode::{
             HotkeyCommand, HotkeyKeyTap, HotkeyNavKey, HotkeySession, InterceptMode,
-            NavigableUnderline, advance_snapshot_after_apply, build_navigable_underlines,
-            next_underline_index_after_removal, resolve_selection_span, select_field_rewrite_scope,
+            NavigableUnderline, UnderlinesRefreshOutcome, advance_snapshot_after_apply,
+            build_navigable_underlines, next_underline_index_after_removal, resolve_selection_span,
+            select_field_rewrite_scope,
         },
         observer::ActiveEditorObserver,
         overlay::{OverlayWindowInfo, UnderlineOverlay, offset_mode_for_snapshot},
@@ -499,7 +500,6 @@ impl ActiveEditorCoordinator {
     }
 
     /// Updates the active fix-panel trigger/dismissal mode (`Hover` or `RightClick`).
-    #[expect(dead_code, reason = "wired into Settings trigger mode picker")]
     pub(crate) fn set_trigger_mode(&self, mode: FixPanelTriggerMode) {
         self.overlay.borrow().set_trigger_mode(mode);
         let action = self.trigger_state.borrow_mut().set_mode(mode);
@@ -1288,35 +1288,12 @@ impl ActiveEditorCoordinator {
                 self.status_menu.set_state(menu_state);
             }
             CoordinatorAction::ApplyUnderlines { snapshot } => {
-                if self.hotkey_session.borrow().is_underlines_mode() {
-                    self.exit_hotkey_mode();
-                    let _ = self
-                        .trigger_state
-                        .borrow_mut()
-                        .on_dismiss(DismissCause::CloseButton);
-                    self.fix_panel.hide();
-                }
-                self.status_menu.set_last_failure(None);
-                self.status_menu.set_state(AppState::Ready);
-                let filtered = filter_soft_ignored_snapshot(
+                self.apply_underlines_snapshot(
                     snapshot,
-                    &self.soft_ignores.borrow(),
-                    Instant::now(),
+                    focused
+                        .as_ref()
+                        .map(|(app, field_id, field)| (app, *field_id, field.as_ref())),
                 );
-                if filtered.suggestions.is_empty() {
-                    self.overlay.borrow_mut().clear();
-                    self.status_menu
-                        .set_highlights_availability(HighlightsAvailability::Available);
-                    *self.active_snapshot.borrow_mut() = Some(filtered);
-                } else if let Some((app, _, field)) = focused {
-                    let strategy = strategy_for_instance(&app);
-                    let availability = self
-                        .overlay
-                        .borrow_mut()
-                        .apply_suggestions(&field, &filtered, strategy);
-                    self.status_menu.set_highlights_availability(availability);
-                    *self.active_snapshot.borrow_mut() = Some(filtered);
-                }
             }
             CoordinatorAction::ShowLargeRewrite { snapshot, content } => {
                 self.exit_hotkey_mode();
@@ -1344,6 +1321,96 @@ impl ActiveEditorCoordinator {
             }
             CoordinatorAction::IgnoreStale => {}
         }
+    }
+
+    fn apply_underlines_snapshot(
+        &self,
+        snapshot: SuggestionSnapshot,
+        focused: Option<(&AppInstance, u64, &AXUIElement)>,
+    ) {
+        let was_underlines_mode = self.hotkey_session.borrow().is_underlines_mode();
+        let prev_hotkey_span = was_underlines_mode
+            .then(|| {
+                let session = self.hotkey_session.borrow();
+                let active = session.active_underline()?;
+                self.overlay
+                    .borrow()
+                    .active_suggestion_for(active.span_index)
+                    .cloned()
+            })
+            .flatten();
+        self.status_menu.set_last_failure(None);
+        self.status_menu.set_state(AppState::Ready);
+        let filtered =
+            filter_soft_ignored_snapshot(snapshot, &self.soft_ignores.borrow(), Instant::now());
+        if filtered.suggestions.is_empty() {
+            self.overlay.borrow_mut().clear();
+            self.status_menu
+                .set_highlights_availability(HighlightsAvailability::Available);
+            *self.active_snapshot.borrow_mut() = Some(filtered);
+            if was_underlines_mode {
+                self.dismiss_hotkey_underlines();
+            }
+            return;
+        }
+        let Some((app, field_id, field)) = focused else {
+            if was_underlines_mode {
+                self.dismiss_hotkey_underlines();
+            }
+            return;
+        };
+        let strategy = strategy_for_instance(app);
+        let availability = self
+            .overlay
+            .borrow_mut()
+            .apply_suggestions(field, &filtered, strategy);
+        self.status_menu.set_highlights_availability(availability);
+        *self.active_snapshot.borrow_mut() = Some(filtered);
+        if !was_underlines_mode {
+            return;
+        }
+        let nav = {
+            let overlay = self.overlay.borrow();
+            build_navigable_underlines(
+                field_id,
+                overlay.active_segments(),
+                overlay.active_suggestions(),
+            )
+        };
+        match self
+            .hotkey_session
+            .borrow_mut()
+            .reconcile_underlines(field_id, nav)
+        {
+            UnderlinesRefreshOutcome::Exit => self.dismiss_hotkey_underlines(),
+            UnderlinesRefreshOutcome::KeepActive(target) => {
+                let current_span = self
+                    .overlay
+                    .borrow()
+                    .active_suggestion_for(target.span_index)
+                    .cloned();
+                if prev_hotkey_span.as_ref() != current_span.as_ref()
+                    || !self.fix_panel.is_visible()
+                {
+                    self.set_hotkey_tap_mode(InterceptMode::AllSevenKeys);
+                    self.show_hotkey_underline(&target);
+                }
+            }
+            UnderlinesRefreshOutcome::FocusUnderline(target) => {
+                self.set_hotkey_tap_mode(InterceptMode::AllSevenKeys);
+                self.show_hotkey_underline(&target);
+            }
+        }
+    }
+
+    fn dismiss_hotkey_underlines(&self) {
+        self.exit_hotkey_mode();
+        self.cancel_hover_dismiss();
+        let _ = self
+            .trigger_state
+            .borrow_mut()
+            .on_dismiss(DismissCause::CloseButton);
+        self.fix_panel.hide();
     }
 
     fn show_suggestion_popup(&self, hit: &UnderlineHit) {

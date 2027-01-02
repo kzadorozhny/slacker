@@ -41,6 +41,6 @@ pub(crate) use focus::{discover_focused_field, has_text_area, has_web_area_ances
 pub(crate) use geometry::{Rect, enclosing_clip_elements, visible_frame_appkit, visible_frame_cg};
 pub(crate) use workspace::{
     RunningApp, frontmost_app, is_supported_browser_bundle, is_web_or_electron_app,
-    primary_screen_height, voice_over_state,
+    primary_screen_height, running_regular_apps, voice_over_state,
 };
 pub(crate) use writer::{WriteConfig, WriteOutcome, write_plain_draft};

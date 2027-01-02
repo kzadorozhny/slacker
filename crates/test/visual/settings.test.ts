@@ -17,7 +17,7 @@ const SECTIONS: SectionSpec[] = [
     id: "general",
     title: "General",
     tabTestId: "settings-tab-general",
-    placeholderHeading: "General preferences plug in here",
+    placeholderHeading: "Launch at Login",
   },
   {
     id: "model-backend",
@@ -29,7 +29,7 @@ const SECTIONS: SectionSpec[] = [
     id: "apps-permissions",
     title: "Apps & Permissions",
     tabTestId: "settings-tab-apps-permissions",
-    placeholderHeading: "Apps and permissions controls plug in here",
+    placeholderHeading: "Accessibility Permission",
   },
 ];
 
@@ -108,7 +108,7 @@ test("settings supports keyboard arrow navigation across all sections", async ()
   assertSettingsA11y(app.accessibility() as A11yNode | null, SECTIONS[0]);
 });
 
-test("model-backend pane handles sync state and unavailable providers cleanly", async () => {
+test("settings model-backend pane handles sync state and unavailable providers cleanly", async () => {
   for (const scheme of ["light", "dark"] as Scheme[]) {
     const app = await open("..", {
       width: 680,
@@ -148,5 +148,115 @@ test("model-backend pane handles sync state and unavailable providers cleanly", 
       `model-backend-unavailable-${scheme}`,
     );
     await app.screenshot(`artifacts/settings-model-backend-unavailable-${scheme}.png`);
+  }
+});
+
+test("settings general pane handles degraded state and interactive controls cleanly", async () => {
+  for (const scheme of ["light", "dark"] as Scheme[]) {
+    const app = await open("..", {
+      width: 680,
+      height: 460,
+      colorScheme: scheme,
+      platform: "macos",
+    });
+
+    await app.host.send("harness.show", { view: "settings" });
+    await app.host.send("settings.sync_state", {
+      general: {
+        launchAtLogin: {
+          enabled: false,
+          requiresApproval: true,
+          status: "Requires approval in System Settings",
+          error: null,
+        },
+        hotkey: { shortcut: "⌃⌥G", ok: false, status: "Hotkey unavailable" },
+        triggerMode: "right_click",
+        appVersion: "0.1.0",
+        autoUpdates: false,
+        updateStatus: { state: "error", message: "Unable to reach update server" },
+      },
+    });
+    await app.waitFor("Open Login Items Settings");
+
+    await app.press("id:settings-launch-at-login-toggle");
+    await app.press("id:settings-open-login-items");
+    await app.press("id:settings-trigger-hover");
+    await app.press("id:settings-auto-updates-checkbox");
+    await app.press("id:settings-check-updates");
+
+    assertCleanLayoutTree(
+      app.layoutTree() as LayoutNode[],
+      "settings-root",
+      680,
+      460,
+      `general-degraded-${scheme}`,
+    );
+    await app.screenshot(`artifacts/settings-general-degraded-${scheme}.png`);
+  }
+});
+
+test("settings apps-permissions pane handles populated, compact confirm, and empty states", async () => {
+  for (const scheme of ["light", "dark"] as Scheme[]) {
+    const app = await open("..", {
+      width: 560,
+      height: 380,
+      colorScheme: scheme,
+      platform: "macos",
+    });
+
+    await app.host.send("harness.show", { view: "settings" });
+    await app.host.send("settings.select_section", { section: "apps-permissions" });
+    await app.host.send("settings.sync_state", {
+      appsPermissions: {
+        accessibility: {
+          trusted: true,
+          status: "Trusted",
+          resetError: null,
+          resetConfirmOpen: true,
+        },
+        runningApps: [
+          {
+            bundleId: "com.example.very.long.nested.enterprise.application.identifier",
+            name: "Enterprise Documentation Workspace",
+            enabled: true,
+          },
+        ],
+        offlineApps: [
+          {
+            bundleId: "com.example.legacy.uninstalled.notes.client.macos",
+            name: "com.example.legacy.uninstalled.notes.client.macos",
+          },
+        ],
+        excludedHosts: ["very-long-internal-engineering-subdomain.example-corp.internal"],
+      },
+    });
+    await app.waitFor("Confirm Reset");
+    await app.press("id:settings-reset-accessibility-cancel");
+    await app.press("id:settings-reset-accessibility");
+    await app.waitFor("Confirm Reset");
+    await app.screenshot(`artifacts/settings-apps-permissions-compact-${scheme}.png`);
+
+    await app.host.send("settings.sync_state", {
+      appsPermissions: {
+        accessibility: {
+          trusted: false,
+          status: "Permission needed",
+          resetError: null,
+          resetConfirmOpen: false,
+        },
+        runningApps: [],
+        offlineApps: [],
+        excludedHosts: [],
+      },
+    });
+    await app.waitFor("No other regular apps are currently running.");
+    assertCleanLayoutTree(
+      app.layoutTree() as LayoutNode[],
+      "settings-root",
+      560,
+      380,
+      `apps-permissions-empty-${scheme}`,
+    );
+    await app.screenshot(`artifacts/settings-apps-permissions-empty-${scheme}.png`);
   }
 });

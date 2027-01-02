@@ -8,12 +8,14 @@ use std::collections::BTreeSet;
 
 use nsh_core::geometry::{Points, Size};
 use slacker_ui::{
-    ActiveBrowserPage, AiBackendChoice, AppInfo, AppState, AppleIntelligenceStatusState,
-    ClaudeStatusState, DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
-    HighlightsAvailability, PanelPlacement, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
-    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SettingsSection, SettingsSyncState, SnapshotInput,
-    SuggestionBadge, SuggestionContent, SuggestionVariantsContent, TrustStatus, build_snapshot,
-    estimate_payload_size,
+    AccessibilitySettingsState, ActiveBrowserPage, AiBackendChoice, AppInfo, AppState,
+    AppleIntelligenceStatusState, ClaudeStatusState, DEFAULT_HOTKEY_SHORTCUT,
+    DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
+    HighlightsAvailability, HotkeyStatusState, LaunchAtLoginState, OfflineAppEntry, PanelPlacement,
+    RunningAppEntry, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT,
+    SETTINGS_MIN_WIDTH, SettingsSection, SettingsSyncState, SnapshotInput, SuggestionBadge,
+    SuggestionContent, SuggestionVariantsContent, TriggerModeChoice, TrustStatus, UpdateCheckKind,
+    UpdateStatusState, build_snapshot, estimate_payload_size,
 };
 
 use crate::storybook::menu_bar::{MenuBarPreviewPayload, default_status_icon_previews};
@@ -522,6 +524,52 @@ fn fallback_fixtures() -> Vec<Fixture> {
     fixtures
 }
 
+fn healthy_general_state() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.general.launch_at_login = LaunchAtLoginState {
+        enabled: true,
+        requires_approval: false,
+        status: String::from("Enabled"),
+        error: None,
+    };
+    state.general.hotkey = HotkeyStatusState {
+        shortcut: String::from(DEFAULT_HOTKEY_SHORTCUT),
+        ok: true,
+        status: String::from("OK"),
+    };
+    state.general.trigger_mode = TriggerModeChoice::Hover;
+    state.general.app_version = String::from("0.1.0");
+    state.general.auto_updates = true;
+    state.general.update_status = UpdateStatusState {
+        state: UpdateCheckKind::UpToDate,
+        message: String::from("Up to date"),
+    };
+    state
+}
+
+fn degraded_general_state() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.general.launch_at_login = LaunchAtLoginState {
+        enabled: false,
+        requires_approval: true,
+        status: String::from("Requires approval in System Settings"),
+        error: None,
+    };
+    state.general.hotkey = HotkeyStatusState {
+        shortcut: String::from(DEFAULT_HOTKEY_SHORTCUT),
+        ok: false,
+        status: String::from("Hotkey unavailable"),
+    };
+    state.general.trigger_mode = TriggerModeChoice::RightClick;
+    state.general.app_version = String::from("0.1.0");
+    state.general.auto_updates = false;
+    state.general.update_status = UpdateStatusState {
+        state: UpdateCheckKind::Error,
+        message: String::from("Unable to reach update server"),
+    };
+    state
+}
+
 fn healthy_model_backend_state(selected: AiBackendChoice) -> SettingsSyncState {
     let mut state = SettingsSyncState::default();
     state.model_backend.selected = selected;
@@ -558,99 +606,189 @@ fn unavailable_model_backend_state() -> SettingsSyncState {
     state
 }
 
+fn default_apps_permissions_state() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.apps_permissions.accessibility = AccessibilitySettingsState {
+        trusted: true,
+        status: String::from("Trusted"),
+        reset_error: None,
+        reset_confirm_open: false,
+    };
+    state.apps_permissions.running_apps = vec![
+        RunningAppEntry {
+            bundle_id: String::from("com.apple.Notes"),
+            name: String::from("Notes"),
+            enabled: true,
+        },
+        RunningAppEntry {
+            bundle_id: String::from("com.google.Chrome"),
+            name: String::from("Google Chrome"),
+            enabled: true,
+        },
+        RunningAppEntry {
+            bundle_id: String::from("com.tinyspeck.slackmacgap"),
+            name: String::from("Slack"),
+            enabled: false,
+        },
+    ];
+    state.apps_permissions.offline_apps = vec![OfflineAppEntry {
+        bundle_id: String::from("com.example.RetiredEditor"),
+        name: String::from("com.example.RetiredEditor"),
+    }];
+    state.apps_permissions.excluded_hosts =
+        vec![String::from("docs.example.com"), String::from("github.com")];
+    state
+}
+
+fn compact_apps_permissions_state() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.apps_permissions.accessibility = AccessibilitySettingsState {
+        trusted: true,
+        status: String::from("Trusted"),
+        reset_error: None,
+        reset_confirm_open: true,
+    };
+    state.apps_permissions.running_apps = vec![RunningAppEntry {
+        bundle_id: String::from("com.example.very.long.nested.enterprise.application.identifier"),
+        name: String::from("Enterprise Documentation Workspace"),
+        enabled: true,
+    }];
+    state.apps_permissions.offline_apps = vec![OfflineAppEntry {
+        bundle_id: String::from("com.example.legacy.uninstalled.notes.client.macos"),
+        name: String::from("com.example.legacy.uninstalled.notes.client.macos"),
+    }];
+    state.apps_permissions.excluded_hosts = vec![String::from(
+        "very-long-internal-engineering-subdomain.example-corp.internal",
+    )];
+    state
+}
+
+fn empty_untrusted_apps_permissions_state() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.apps_permissions.accessibility = AccessibilitySettingsState {
+        trusted: false,
+        status: String::from("Permission needed"),
+        reset_error: None,
+        reset_confirm_open: false,
+    };
+    state
+}
+
+#[derive(Clone, Copy)]
+enum SettingsScroll {
+    Fixed,
+    Vertical,
+}
+
+fn settings_fixture(
+    id: &'static str,
+    label: &'static str,
+    subtitle: &'static str,
+    size: (u16, u16),
+    scroll: SettingsScroll,
+    section: SettingsSection,
+    state: SettingsSyncState,
+) -> Fixture {
+    Fixture {
+        id,
+        group: FixtureSurface::Settings,
+        label,
+        subtitle,
+        viewport_width: size.0,
+        viewport_height: size.1,
+        scrolls: matches!(scroll, SettingsScroll::Vertical),
+        content: FixtureContent::Settings {
+            section,
+            state: Box::new(state),
+        },
+    }
+}
+
 fn settings_fixtures() -> Vec<Fixture> {
+    let default_size = (SETTINGS_DEFAULT_WIDTH, SETTINGS_DEFAULT_HEIGHT);
+    let compact_size = (SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT);
     vec![
-        Fixture {
-            id: "settings-default-general",
-            group: FixtureSurface::Settings,
-            label: "General (680×460)",
-            subtitle: "Default Settings window size",
-            viewport_width: SETTINGS_DEFAULT_WIDTH,
-            viewport_height: SETTINGS_DEFAULT_HEIGHT,
-            scrolls: false,
-            content: FixtureContent::Settings {
-                section: SettingsSection::General,
-                state: Box::default(),
-            },
-        },
-        Fixture {
-            id: "settings-default-model-backend",
-            group: FixtureSurface::Settings,
-            label: "Model / Backend (680×460)",
-            subtitle: "None selected with both providers healthy",
-            viewport_width: SETTINGS_DEFAULT_WIDTH,
-            viewport_height: SETTINGS_DEFAULT_HEIGHT,
-            scrolls: false,
-            content: FixtureContent::Settings {
-                section: SettingsSection::ModelBackend,
-                state: Box::new(healthy_model_backend_state(AiBackendChoice::None)),
-            },
-        },
-        Fixture {
-            id: "settings-default-apps-permissions",
-            group: FixtureSurface::Settings,
-            label: "Apps & Permissions (680×460)",
-            subtitle: "Default Settings window size",
-            viewport_width: SETTINGS_DEFAULT_WIDTH,
-            viewport_height: SETTINGS_DEFAULT_HEIGHT,
-            scrolls: false,
-            content: FixtureContent::Settings {
-                section: SettingsSection::AppsAndPermissions,
-                state: Box::default(),
-            },
-        },
-        Fixture {
-            id: "settings-compact-general",
-            group: FixtureSurface::Settings,
-            label: "General (560×380)",
-            subtitle: "Compact minimum Settings size",
-            viewport_width: SETTINGS_MIN_WIDTH,
-            viewport_height: SETTINGS_MIN_HEIGHT,
-            scrolls: false,
-            content: FixtureContent::Settings {
-                section: SettingsSection::General,
-                state: Box::default(),
-            },
-        },
-        Fixture {
-            id: "settings-compact-model-backend",
-            group: FixtureSurface::Settings,
-            label: "Model / Backend (560×380)",
-            subtitle: "Compact minimum size with Claude selected",
-            viewport_width: SETTINGS_MIN_WIDTH,
-            viewport_height: SETTINGS_MIN_HEIGHT,
-            scrolls: true,
-            content: FixtureContent::Settings {
-                section: SettingsSection::ModelBackend,
-                state: Box::new(healthy_model_backend_state(AiBackendChoice::Claude)),
-            },
-        },
-        Fixture {
-            id: "settings-model-backend-unavailable",
-            group: FixtureSurface::Settings,
-            label: "Model / Backend (Unavailable)",
-            subtitle: "Apple Intelligence unavailable and Claude unconfigured",
-            viewport_width: SETTINGS_DEFAULT_WIDTH,
-            viewport_height: SETTINGS_DEFAULT_HEIGHT,
-            scrolls: false,
-            content: FixtureContent::Settings {
-                section: SettingsSection::ModelBackend,
-                state: Box::new(unavailable_model_backend_state()),
-            },
-        },
-        Fixture {
-            id: "settings-compact-apps-permissions",
-            group: FixtureSurface::Settings,
-            label: "Apps & Permissions (560×380)",
-            subtitle: "Compact minimum Settings size",
-            viewport_width: SETTINGS_MIN_WIDTH,
-            viewport_height: SETTINGS_MIN_HEIGHT,
-            scrolls: false,
-            content: FixtureContent::Settings {
-                section: SettingsSection::AppsAndPermissions,
-                state: Box::default(),
-            },
-        },
+        settings_fixture(
+            "settings-default-general",
+            "General (680×460)",
+            "Healthy General defaults",
+            default_size,
+            SettingsScroll::Vertical,
+            SettingsSection::General,
+            healthy_general_state(),
+        ),
+        settings_fixture(
+            "settings-default-model-backend",
+            "Model / Backend (680×460)",
+            "None selected with both providers healthy",
+            default_size,
+            SettingsScroll::Fixed,
+            SettingsSection::ModelBackend,
+            healthy_model_backend_state(AiBackendChoice::None),
+        ),
+        settings_fixture(
+            "settings-default-apps-permissions",
+            "Apps & Permissions (680×460)",
+            "Trusted with running, offline apps, and excluded hosts",
+            default_size,
+            SettingsScroll::Vertical,
+            SettingsSection::AppsAndPermissions,
+            default_apps_permissions_state(),
+        ),
+        settings_fixture(
+            "settings-compact-general",
+            "General (560×380)",
+            "Compact minimum General size",
+            compact_size,
+            SettingsScroll::Vertical,
+            SettingsSection::General,
+            healthy_general_state(),
+        ),
+        settings_fixture(
+            "settings-general-degraded",
+            "General (Degraded)",
+            "Approval needed, hotkey unavailable, and update error",
+            default_size,
+            SettingsScroll::Vertical,
+            SettingsSection::General,
+            degraded_general_state(),
+        ),
+        settings_fixture(
+            "settings-compact-model-backend",
+            "Model / Backend (560×380)",
+            "Compact minimum size with Claude selected",
+            compact_size,
+            SettingsScroll::Vertical,
+            SettingsSection::ModelBackend,
+            healthy_model_backend_state(AiBackendChoice::Claude),
+        ),
+        settings_fixture(
+            "settings-model-backend-unavailable",
+            "Model / Backend (Unavailable)",
+            "Apple Intelligence unavailable and Claude unconfigured",
+            default_size,
+            SettingsScroll::Fixed,
+            SettingsSection::ModelBackend,
+            unavailable_model_backend_state(),
+        ),
+        settings_fixture(
+            "settings-compact-apps-permissions",
+            "Apps & Permissions (560×380)",
+            "Compact size with long IDs and reset confirm open",
+            compact_size,
+            SettingsScroll::Vertical,
+            SettingsSection::AppsAndPermissions,
+            compact_apps_permissions_state(),
+        ),
+        settings_fixture(
+            "settings-apps-permissions-empty-untrusted",
+            "Apps & Permissions (Empty / Untrusted)",
+            "Accessibility untrusted with empty lists",
+            default_size,
+            SettingsScroll::Vertical,
+            SettingsSection::AppsAndPermissions,
+            empty_untrusted_apps_permissions_state(),
+        ),
     ]
 }
 
@@ -982,7 +1120,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 48, "expected 48 fixtures in catalog");
+        assert_eq!(fixtures.len(), 50, "expected 50 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {
@@ -1182,7 +1320,7 @@ mod tests {
     #[test]
     fn settings_fixtures_cover_all_sections_at_default_and_compact_sizes() {
         let settings = fixtures_for_surface(FixtureSurface::Settings);
-        assert_eq!(settings.len(), 7);
+        assert_eq!(settings.len(), 9);
 
         for (width, height) in [(680_u16, 460_u16), (560_u16, 380_u16)] {
             for section in SettingsSection::ALL {
@@ -1200,10 +1338,16 @@ mod tests {
                 );
             }
         }
-        assert!(
-            find_fixture(&settings, "settings-model-backend-unavailable").is_some(),
-            "missing settings-model-backend-unavailable fixture"
-        );
+        for id in [
+            "settings-general-degraded",
+            "settings-model-backend-unavailable",
+            "settings-apps-permissions-empty-untrusted",
+        ] {
+            assert!(
+                find_fixture(&settings, id).is_some(),
+                "missing {id} fixture"
+            );
+        }
     }
 
     #[test]

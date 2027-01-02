@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSRunningApplication, NSScreen, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSScreen, NSWorkspace};
 use objc2_foundation::NSString;
 
 /// Bundle IDs of Chromium-based browsers that need `AXEnhancedUserInterface = true`
@@ -67,6 +67,50 @@ pub(crate) fn frontmost_app() -> Option<RunningApp> {
 /// Returns `true` when `bundle_id` is currently the frontmost application.
 pub(crate) fn is_frontmost_bundle(bundle_id: &str) -> bool {
     frontmost_app().is_some_and(|app| app.bundle_id == bundle_id)
+}
+
+/// Lists all currently running regular macOS applications, excluding `exclude_bundle_id`,
+/// deduplicated by bundle ID and sorted alphabetically by display name (case-insensitive).
+pub(crate) fn running_regular_apps(exclude_bundle_id: Option<&str>) -> Vec<RunningApp> {
+    let raw: Vec<RunningApp> = NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+        .filter_map(|app| running_app_from_ns(&app))
+        .collect();
+    sort_and_dedup_regular_apps(raw, exclude_bundle_id)
+}
+
+fn sort_and_dedup_regular_apps(
+    apps: Vec<RunningApp>,
+    exclude_bundle_id: Option<&str>,
+) -> Vec<RunningApp> {
+    let excluded = exclude_bundle_id.map(str::trim).filter(|id| !id.is_empty());
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<RunningApp> = apps
+        .into_iter()
+        .filter(|app| {
+            let id = app.bundle_id.trim();
+            !id.is_empty() && excluded != Some(id) && seen.insert(id.to_owned())
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let name_a = app_sort_name(a);
+        let name_b = app_sort_name(b);
+        name_a
+            .to_ascii_lowercase()
+            .cmp(&name_b.to_ascii_lowercase())
+            .then_with(|| a.bundle_id.cmp(&b.bundle_id))
+    });
+    out
+}
+
+fn app_sort_name(app: &RunningApp) -> &str {
+    app.localized_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&app.bundle_id)
 }
 
 /// Lists all currently running instances matching `bundle_id`.
@@ -223,5 +267,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sorts_dedups_and_excludes_regular_apps() {
+        let sample = vec![
+            RunningApp {
+                pid: 1,
+                bundle_id: String::from("com.slacker.app"),
+                localized_name: Some(String::from("Slacker")),
+                bundle_path: None,
+            },
+            RunningApp {
+                pid: 2,
+                bundle_id: String::from("com.tinyspeck.slackmacgap"),
+                localized_name: Some(String::from("Slack")),
+                bundle_path: None,
+            },
+            RunningApp {
+                pid: 3,
+                bundle_id: String::from("com.apple.Notes"),
+                localized_name: Some(String::from("notes")),
+                bundle_path: None,
+            },
+            RunningApp {
+                pid: 4,
+                bundle_id: String::from("com.apple.Notes"),
+                localized_name: Some(String::from("Notes Duplicate")),
+                bundle_path: None,
+            },
+            RunningApp {
+                pid: 5,
+                bundle_id: String::from("com.example.Alpha"),
+                localized_name: Some(String::from("  ")),
+                bundle_path: None,
+            },
+        ];
+
+        let sorted = sort_and_dedup_regular_apps(sample, Some("com.slacker.app"));
+        let ids: Vec<&str> = sorted.iter().map(|a| a.bundle_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "com.example.Alpha",
+                "com.apple.Notes",
+                "com.tinyspeck.slackmacgap",
+            ]
+        );
     }
 }

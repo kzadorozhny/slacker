@@ -13,9 +13,19 @@
       "fix_panel.dismiss",
       "fix_panel.ignore",
       "settings.section_changed",
+      "settings.set_launch_at_login",
+      "settings.open_login_items",
+      "settings.set_trigger_mode",
+      "settings.set_auto_updates",
+      "settings.check_updates",
       "settings.set_ai_backend",
       "settings.open_apple_intelligence_settings",
-      "settings.recheck_claude"
+      "settings.recheck_claude",
+      "settings.set_app_enabled",
+      "settings.add_excluded_host",
+      "settings.remove_excluded_host",
+      "settings.open_accessibility_settings",
+      "settings.reset_accessibility"
     ]
   }
 }

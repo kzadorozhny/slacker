@@ -30,9 +30,14 @@ use nsh_platform_macos::{
 use slacker_ui::{
     AiBackendChoice, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
     SETTINGS_EVENT_SELECT_SECTION, SETTINGS_EVENT_SYNC_STATE, SETTINGS_MIN_HEIGHT,
-    SETTINGS_MIN_WIDTH, SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
-    SETTINGS_POST_RECHECK_CLAUDE, SETTINGS_POST_SECTION_CHANGED, SETTINGS_POST_SET_AI_BACKEND,
-    SettingsSection, SettingsSyncState, SettingsView, settings_capabilities,
+    SETTINGS_MIN_WIDTH, SETTINGS_POST_ADD_EXCLUDED_HOST, SETTINGS_POST_CHECK_UPDATES,
+    SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS, SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
+    SETTINGS_POST_OPEN_LOGIN_ITEMS, SETTINGS_POST_RECHECK_CLAUDE,
+    SETTINGS_POST_REMOVE_EXCLUDED_HOST, SETTINGS_POST_RESET_ACCESSIBILITY,
+    SETTINGS_POST_SECTION_CHANGED, SETTINGS_POST_SET_AI_BACKEND, SETTINGS_POST_SET_APP_ENABLED,
+    SETTINGS_POST_SET_AUTO_UPDATES, SETTINGS_POST_SET_LAUNCH_AT_LOGIN,
+    SETTINGS_POST_SET_TRIGGER_MODE, SettingsSection, SettingsSyncState, SettingsView,
+    TriggerModeChoice, settings_capabilities,
 };
 
 /// Window title shown in the macOS title bar.
@@ -57,6 +62,11 @@ fn settings_root() -> Root {
 /// Callback invoked on the main thread when the user selects a section in the UI.
 type SectionChangeCallback = Rc<dyn Fn(SettingsSection)>;
 
+/// Callback fired when the user toggles or removes an app opt-in entry.
+type AppToggleCallback = Rc<dyn Fn(String, bool)>;
+/// Callback fired when the user adds or removes an excluded website hostname.
+type HostCallback = Rc<dyn Fn(String)>;
+
 /// Host callbacks invoked on the main thread for Settings pane actions and refreshes.
 #[derive(Default)]
 #[expect(
@@ -65,21 +75,65 @@ type SectionChangeCallback = Rc<dyn Fn(SettingsSection)>;
 )]
 pub(crate) struct SettingsHooks {
     pub(crate) on_refresh: Option<Rc<dyn Fn()>>,
+    pub(crate) on_set_launch_at_login: Option<Rc<dyn Fn(bool)>>,
+    pub(crate) on_open_login_items: Option<Rc<dyn Fn()>>,
+    pub(crate) on_set_trigger_mode: Option<Rc<dyn Fn(TriggerModeChoice)>>,
+    pub(crate) on_set_auto_updates: Option<Rc<dyn Fn(bool)>>,
+    pub(crate) on_check_updates: Option<Rc<dyn Fn()>>,
     pub(crate) on_set_ai_backend: Option<Rc<dyn Fn(AiBackendChoice)>>,
     pub(crate) on_open_apple_intelligence_settings: Option<Rc<dyn Fn()>>,
     pub(crate) on_recheck_claude: Option<Rc<dyn Fn()>>,
+    pub(crate) on_set_app_enabled: Option<AppToggleCallback>,
+    pub(crate) on_add_excluded_host: Option<HostCallback>,
+    pub(crate) on_remove_excluded_host: Option<HostCallback>,
+    pub(crate) on_open_accessibility_settings: Option<Rc<dyn Fn()>>,
+    pub(crate) on_reset_accessibility: Option<Rc<dyn Fn()>>,
 }
 
 impl fmt::Debug for SettingsHooks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SettingsHooks")
             .field("has_on_refresh", &self.on_refresh.is_some())
+            .field(
+                "has_on_set_launch_at_login",
+                &self.on_set_launch_at_login.is_some(),
+            )
+            .field(
+                "has_on_open_login_items",
+                &self.on_open_login_items.is_some(),
+            )
+            .field(
+                "has_on_set_trigger_mode",
+                &self.on_set_trigger_mode.is_some(),
+            )
+            .field(
+                "has_on_set_auto_updates",
+                &self.on_set_auto_updates.is_some(),
+            )
+            .field("has_on_check_updates", &self.on_check_updates.is_some())
             .field("has_on_set_ai_backend", &self.on_set_ai_backend.is_some())
             .field(
                 "has_on_open_apple_intelligence_settings",
                 &self.on_open_apple_intelligence_settings.is_some(),
             )
             .field("has_on_recheck_claude", &self.on_recheck_claude.is_some())
+            .field("has_on_set_app_enabled", &self.on_set_app_enabled.is_some())
+            .field(
+                "has_on_add_excluded_host",
+                &self.on_add_excluded_host.is_some(),
+            )
+            .field(
+                "has_on_remove_excluded_host",
+                &self.on_remove_excluded_host.is_some(),
+            )
+            .field(
+                "has_on_open_accessibility_settings",
+                &self.on_open_accessibility_settings.is_some(),
+            )
+            .field(
+                "has_on_reset_accessibility",
+                &self.on_reset_accessibility.is_some(),
+            )
             .finish()
     }
 }
@@ -180,17 +234,171 @@ impl SettingsState {
     }
 
     fn register_handlers(&self, app_view: &AppView) {
-        let id = self.id;
-        app_view
-            .host()
-            .handle(SETTINGS_POST_SECTION_CHANGED, move |call| {
-                if let Some(section) = SettingsSection::from_json(call.data()) {
-                    DispatchQueue::main().exec_async(move || {
-                        with_settings_state(id, |state| state.handle_section_change(section));
-                    });
-                }
-            });
+        self.register_general_handlers(app_view);
+        self.register_model_backend_handlers(app_view);
+        self.register_apps_permissions_handlers(app_view);
+    }
 
+    fn register_apps_permissions_handlers(&self, app_view: &AppView) {
+        self.on_post(app_view, SETTINGS_POST_SET_APP_ENABLED, |state, data| {
+            if let (Some(bundle_id), Some(enabled)) = (
+                data.get("bundleId").and_then(serde_json::Value::as_str),
+                data.get("enabled").and_then(serde_json::Value::as_bool),
+            ) && let Some(cb) = state
+                .hooks
+                .borrow()
+                .on_set_app_enabled
+                .as_ref()
+                .map(Rc::clone)
+            {
+                cb(bundle_id.to_owned(), enabled);
+            }
+        });
+        self.on_post(app_view, SETTINGS_POST_ADD_EXCLUDED_HOST, |state, data| {
+            if let Some(host) = data.get("host").and_then(serde_json::Value::as_str)
+                && let Some(cb) = state
+                    .hooks
+                    .borrow()
+                    .on_add_excluded_host
+                    .as_ref()
+                    .map(Rc::clone)
+            {
+                cb(host.to_owned());
+            }
+        });
+        self.on_post(
+            app_view,
+            SETTINGS_POST_REMOVE_EXCLUDED_HOST,
+            |state, data| {
+                if let Some(host) = data.get("host").and_then(serde_json::Value::as_str)
+                    && let Some(cb) = state
+                        .hooks
+                        .borrow()
+                        .on_remove_excluded_host
+                        .as_ref()
+                        .map(Rc::clone)
+                {
+                    cb(host.to_owned());
+                }
+            },
+        );
+        self.on_post(
+            app_view,
+            SETTINGS_POST_OPEN_ACCESSIBILITY_SETTINGS,
+            |state, _| {
+                if let Some(cb) = state
+                    .hooks
+                    .borrow()
+                    .on_open_accessibility_settings
+                    .as_ref()
+                    .map(Rc::clone)
+                {
+                    cb();
+                }
+            },
+        );
+        self.on_post(app_view, SETTINGS_POST_RESET_ACCESSIBILITY, |state, _| {
+            if let Some(cb) = state
+                .hooks
+                .borrow()
+                .on_reset_accessibility
+                .as_ref()
+                .map(Rc::clone)
+            {
+                cb();
+            }
+        });
+    }
+
+    fn register_general_handlers(&self, app_view: &AppView) {
+        self.on_post(app_view, SETTINGS_POST_SECTION_CHANGED, |state, data| {
+            if let Some(section) = SettingsSection::from_json(data) {
+                state.handle_section_change(section);
+            }
+        });
+        self.on_post(
+            app_view,
+            SETTINGS_POST_SET_LAUNCH_AT_LOGIN,
+            |state, data| {
+                if let Some(enabled) = data.get("enabled").and_then(serde_json::Value::as_bool)
+                    && let Some(cb) = state
+                        .hooks
+                        .borrow()
+                        .on_set_launch_at_login
+                        .as_ref()
+                        .map(Rc::clone)
+                {
+                    cb(enabled);
+                }
+            },
+        );
+        self.on_post(app_view, SETTINGS_POST_OPEN_LOGIN_ITEMS, |state, _| {
+            if let Some(cb) = state
+                .hooks
+                .borrow()
+                .on_open_login_items
+                .as_ref()
+                .map(Rc::clone)
+            {
+                cb();
+            }
+        });
+        self.on_post(app_view, SETTINGS_POST_SET_TRIGGER_MODE, |state, data| {
+            if let Some(mode) = data
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .and_then(TriggerModeChoice::from_id)
+                && let Some(cb) = state
+                    .hooks
+                    .borrow()
+                    .on_set_trigger_mode
+                    .as_ref()
+                    .map(Rc::clone)
+            {
+                cb(mode);
+            }
+        });
+        self.on_post(app_view, SETTINGS_POST_SET_AUTO_UPDATES, |state, data| {
+            if let Some(enabled) = data.get("enabled").and_then(serde_json::Value::as_bool)
+                && let Some(cb) = state
+                    .hooks
+                    .borrow()
+                    .on_set_auto_updates
+                    .as_ref()
+                    .map(Rc::clone)
+            {
+                cb(enabled);
+            }
+        });
+        self.on_post(app_view, SETTINGS_POST_CHECK_UPDATES, |state, _| {
+            if let Some(cb) = state
+                .hooks
+                .borrow()
+                .on_check_updates
+                .as_ref()
+                .map(Rc::clone)
+            {
+                cb();
+            }
+        });
+    }
+
+    fn on_post(
+        &self,
+        app_view: &AppView,
+        event: &'static str,
+        handler: fn(&SettingsState, &serde_json::Value),
+    ) {
+        let id = self.id;
+        app_view.host().handle(event, move |call| {
+            let data = call.data().clone();
+            DispatchQueue::main().exec_async(move || {
+                with_settings_state(id, |state| handler(state, &data));
+            });
+        });
+    }
+
+    fn register_model_backend_handlers(&self, app_view: &AppView) {
         let id = self.id;
         app_view
             .host()
@@ -376,7 +584,6 @@ impl SettingsWindow {
     }
 
     /// Returns whether the Settings window has been created and is currently visible.
-    #[expect(dead_code, reason = "kept for Settings live-sync callers")]
     pub(crate) fn is_open(&self) -> bool {
         self.state
             .live
