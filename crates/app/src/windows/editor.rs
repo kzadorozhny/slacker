@@ -5,9 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 use nsh_platform_macos::{
     AppOptions, AppView, Root,
     objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained},
-    objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
-    },
+    objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask},
     objc2_foundation::{NSPoint, NSRect, NSSize, NSString},
 };
 use slacker_ui::{EDITOR_DEFAULT_HEIGHT, EDITOR_DEFAULT_WIDTH, EditorView};
@@ -114,11 +112,7 @@ impl EditorWindow {
         if live.window.isMiniaturized() {
             live.window.deminiaturize(None);
         }
-        // `NSApplication::activate()` brings an `LSUIElement` (`Accessory`) app
-        // forward cleanly on macOS 14+ without the deprecated `ignoringOtherApps`.
-        NSApplication::sharedApplication(self.mtm).activate();
-        live.window.makeKeyAndOrderFront(None);
-        live.window.orderFrontRegardless();
+        super::activate_app_for_window(self.mtm, &live.window);
     }
 }
 

@@ -20,7 +20,7 @@ use nsh_platform_macos::{
         runtime::ProtocolObject,
     },
     objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+        NSBackingStoreType, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
         NSWindowStyleMask,
     },
     objc2_foundation::{
@@ -437,10 +437,23 @@ impl SettingsState {
         if live.window.isMiniaturized() {
             live.window.deminiaturize(None);
         }
-        // `NSApplication::activate()` brings an `LSUIElement` (`Accessory`) app
-        // forward cleanly on macOS 14+ without the deprecated `ignoringOtherApps`.
-        NSApplication::sharedApplication(self.mtm).activate();
-        live.window.makeKeyAndOrderFront(None);
+        super::activate_app_for_window(self.mtm, &live.window);
+        // Re-assert activation after `NSMenu` tracking teardown finishes on the
+        // current run-loop turn if synchronous activation was ignored.
+        let id = self.id;
+        DispatchQueue::main().exec_async(move || {
+            with_settings_state(id, SettingsState::refocus_if_not_key);
+        });
+    }
+
+    fn refocus_if_not_key(&self) {
+        let borrow = self.live.borrow();
+        let Some(live) = borrow.as_ref() else {
+            return;
+        };
+        if live.window.isVisible() && !live.window.isKeyWindow() {
+            super::activate_app_for_window(self.mtm, &live.window);
+        }
     }
 
     fn trigger_refresh(&self) {
