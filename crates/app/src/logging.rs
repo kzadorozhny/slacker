@@ -3,7 +3,7 @@
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 
-use log::{LevelFilter, Log as _};
+use log::{LevelFilter, Log};
 use nsh_engine::logging::{LogOptions, install, log_dir};
 use oslog::OsLogger;
 
@@ -39,11 +39,19 @@ fn build_log_options(directory: Option<PathBuf>, mirror_stderr: StderrMirror) ->
     // Use `Trace` so `oslog` forwards every record already accepted by
     // `nsh_engine::logging`'s `RUST_LOG` filter without double-filtering.
     let os_logger = OsLogger::new(LOG_SUBSYSTEM).level_filter(LevelFilter::Trace);
+    build_log_options_with_sink(os_logger, directory, mirror_stderr)
+}
+
+fn build_log_options_with_sink(
+    sink: impl Log + 'static,
+    directory: Option<PathBuf>,
+    mirror_stderr: StderrMirror,
+) -> LogOptions {
     let mut options = LogOptions::default();
     options.development = cfg!(debug_assertions);
     options.directory = directory;
     options.output = Some(Box::new(move |record| {
-        os_logger.log(record);
+        sink.log(record);
         if mirror_stderr == StderrMirror::Enabled {
             let _ = writeln!(
                 io::stderr(),
@@ -59,9 +67,37 @@ fn build_log_options(directory: Option<PathBuf>, mirror_stderr: StderrMirror) ->
 
 #[cfg(test)]
 mod tests {
-    use log::{Level, Record};
+    use std::sync::{Arc, Mutex};
 
-    use super::{LOG_SUBSYSTEM, StderrMirror, build_log_options};
+    use log::{Level, Log, Metadata, Record};
+
+    use super::{LOG_SUBSYSTEM, StderrMirror, build_log_options, build_log_options_with_sink};
+
+    type LogEntry = (Level, String, String);
+
+    struct RecordingLogger {
+        records: Arc<Mutex<Vec<LogEntry>>>,
+    }
+
+    impl Log for RecordingLogger {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &Record<'_>) {
+            let entry = (
+                record.level(),
+                record.target().to_owned(),
+                record.args().to_string(),
+            );
+            self.records
+                .lock()
+                .expect("recording logger mutex should not be poisoned")
+                .push(entry);
+        }
+
+        fn flush(&self) {}
+    }
 
     #[test]
     fn subsystem_matches_bundle_identifier() {
@@ -93,8 +129,12 @@ mod tests {
     }
 
     #[test]
-    fn output_sink_forwards_record_without_panicking() {
-        let options = build_log_options(None, StderrMirror::Disabled);
+    fn output_sink_forwards_record_to_logger() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let logger = RecordingLogger {
+            records: Arc::clone(&records),
+        };
+        let options = build_log_options_with_sink(logger, None, StderrMirror::Disabled);
         let output = options.output.expect("output sink should be present");
         let record = Record::builder()
             .level(Level::Info)
@@ -102,5 +142,17 @@ mod tests {
             .args(format_args!("unit test log record"))
             .build();
         output(&record);
+
+        let captured = records
+            .lock()
+            .expect("recording logger mutex should not be poisoned");
+        assert_eq!(
+            captured.as_slice(),
+            &[(
+                Level::Info,
+                "slacker::logging::tests".to_owned(),
+                "unit test log record".to_owned(),
+            )]
+        );
     }
 }
