@@ -2,6 +2,7 @@
 
 - **Date:** 2027-01-01
 - **Amends:** [0004](0004-rust-and-nsh-for-further-ui.md): adopts `harper-core` for offline local checking; [0012](0012-three-state-ai-backend-selection.md): always runs `harper-core` for live underlines and limits the 3-state AI backend selection to on-demand AI rewrites, gracefully hiding AI rewrites when unset/`None`
+- **Amended by:** [0019](0019-live-ai-rewrite-underlines-alongside-harper.md): runs the enabled AI backend asynchronously in parallel with `harper-core` and merges non-overlapping AI rewrite underlines live as soon as ready
 - **Related:** [0008](0008-model-backend-abstraction.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [0016](0016-omit-ai-disabled-status-indicator.md), [design.md](../design.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md), [fix-panel.md](../specs/ui/fix-panel.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
 
 ## Context

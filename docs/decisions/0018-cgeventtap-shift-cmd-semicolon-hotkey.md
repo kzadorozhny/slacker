@@ -3,7 +3,7 @@
 - **Date:** 2027-01-01
 - **Supersedes:** [0002](0002-carbon-hotkey.md)
 - **Amends:** [0015](0015-hotkey-keyboard-correction-workflow.md): global hotkey mechanism and default chord (`CGEventTap` `⇧⌘;` with per-app passthrough instead of Carbon `RegisterEventHotKey`)
-- **Related:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [design.md](../design.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
+- **Related:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0019](0019-live-ai-rewrite-underlines-alongside-harper.md), [design.md](../design.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
 
 ## Context
 

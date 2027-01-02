@@ -4,7 +4,7 @@
 - **Amends:** [0003](0003-nsurlsession-gateway.md): optional on-device Apple Intelligence backend alongside the gateway
 - **Amended by:** [0012](0012-three-state-ai-backend-selection.md): 3-state backend selection defaulting to None (AI disabled) and claude module naming
 - **Depends on:** [0007](0007-tokio-async-gateway.md)
-- **Related:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [0016](0016-omit-ai-disabled-status-indicator.md), [0017](0017-harper-live-underlines-and-optional-ai-rewrites.md), [design.md](../design.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
+- **Related:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [0016](0016-omit-ai-disabled-status-indicator.md), [0017](0017-harper-live-underlines-and-optional-ai-rewrites.md), [0019](0019-live-ai-rewrite-underlines-alongside-harper.md), [design.md](../design.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
 
 ## Context
 
