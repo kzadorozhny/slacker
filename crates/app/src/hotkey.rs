@@ -1,130 +1,105 @@
-//! Carbon global hotkey registration via `RegisterEventHotKey`.
+//! Global hotkey interception via `CGEventTap` with per-app passthrough (ADR 0018).
 //!
-//! Uses Carbon's `extern "C"` API directly per ADR 0002 so the hotkey consumes
-//! keypresses without Input Monitoring permission. Under ADR 0015, pressing the
-//! global hotkey (`⌃⌥G`) drives keyboard active-editor corrections and inline AI
-//! rewrites (amending ADR 0009); outside opted-in active text fields it does nothing.
+//! Replaces Carbon `RegisterEventHotKey` (ADR 0002) so the default shortcut
+//! (`⇧⌘;`) passes through untouched whenever Slacker is disabled for the frontmost
+//! app, Accessibility trust is missing, or Secure Input is active. Under ADR 0015,
+//! pressing the global hotkey inside an opted-in active text field drives keyboard
+//! active-editor corrections and inline AI rewrites.
 
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     ffi::c_void,
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
-    ptr,
+    ptr::{self, NonNull},
+    rc::{Rc, Weak},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
+use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
+use objc2_core_foundation::{
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+};
+use slacker_ui::TrustStatus;
 
-/// Carbon `FourCC` event class `'keyb'`.
-pub(crate) const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
-/// Carbon event kind `kEventHotKeyPressed`.
-pub(crate) const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
-/// Carbon event parameter `kEventParamDirectObject` (`'----'`).
-pub(crate) const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
-/// Carbon event parameter type `typeEventHotKeyID` (`'hkid'`).
-pub(crate) const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
-/// Slacker's Carbon hotkey signature (`'SLKR'`).
-pub(crate) const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"SLKR");
-/// Identifier for the primary editor-opening hotkey.
-pub(crate) const DEFAULT_HOTKEY_ID: u32 = 1;
+use crate::{ax::frontmost_app, menu::check_accessibility_trust};
 
-/// Carbon modifier mask for Control (`controlKey`).
-pub(crate) const CONTROL_KEY: u32 = 0x1000;
-/// Carbon modifier mask for Option (`optionKey`).
-pub(crate) const OPTION_KEY: u32 = 0x0800;
-/// macOS virtual key code for `G` (`kVK_ANSI_G`).
-pub(crate) const K_VK_ANSI_G: u32 = 5;
+/// macOS virtual key code for `;` (`kVK_ANSI_Semicolon`).
+pub(crate) const K_VK_ANSI_SEMICOLON: u16 = 0x29;
 
-const NO_ERR: i32 = 0;
-const EVENT_NOT_HANDLED_ERR: i32 = -9874;
+/// Tag written to `CGEventField::EventSourceUserData` on Slacker-synthesized events (`'SLKR'`).
+///
+/// Any event carrying this tag is passed through immediately at the top of the tap
+/// callback to prevent re-injection loops.
+pub(crate) const SYNTHETIC_EVENT_TAG: i64 = 0x534C_4B52;
 
-type EventTargetRef = *mut c_void;
-type EventHandlerCallRef = *mut c_void;
-type EventRef = *mut c_void;
-type EventHandlerRef = *mut c_void;
-type EventHotKeyRef = *mut c_void;
-type EventHandlerProc = unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> i32;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct EventTypeSpec {
-    event_class: u32,
-    event_kind: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EventHotKeyID {
-    signature: u32,
-    id: u32,
-}
+/// Modifier bits considered significant when matching a hotkey chord.
+///
+/// Masks out Caps Lock (`MaskAlphaShift`), numpad (`MaskNumericPad`), `MaskSecondaryFn`,
+/// `MaskHelp`, and device-specific flags so those states never break shortcut matching.
+const SIGNIFICANT_MODIFIER_MASK: CGEventFlags = CGEventFlags::from_bits_retain(
+    CGEventFlags::MaskShift.bits()
+        | CGEventFlags::MaskControl.bits()
+        | CGEventFlags::MaskAlternate.bits()
+        | CGEventFlags::MaskCommand.bits(),
+);
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    fn GetApplicationEventTarget() -> EventTargetRef;
-    fn InstallEventHandler(
-        in_target: EventTargetRef,
-        in_handler: EventHandlerProc,
-        in_num_types: usize,
-        in_list: *const EventTypeSpec,
-        in_user_data: *mut c_void,
-        out_ref: *mut EventHandlerRef,
-    ) -> i32;
-    fn RemoveEventHandler(in_handler_ref: EventHandlerRef) -> i32;
-    fn RegisterEventHotKey(
-        in_hot_key_code: u32,
-        in_hot_key_modifiers: u32,
-        in_hot_key_id: EventHotKeyID,
-        in_target: EventTargetRef,
-        in_options: u32,
-        out_ref: *mut EventHotKeyRef,
-    ) -> i32;
-    fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> i32;
-    fn GetEventParameter(
-        in_event: EventRef,
-        in_name: u32,
-        in_desired_type: u32,
-        out_actual_type: *mut u32,
-        in_buffer_size: usize,
-        out_actual_size: *mut usize,
-        out_data: *mut c_void,
-    ) -> i32;
+    fn IsSecureEventInputEnabled() -> bool;
 }
 
-/// Key code and Carbon modifier mask defining a global shortcut.
+/// Returns `true` when macOS Secure Event Input is active (e.g., password fields).
+fn is_secure_event_input_enabled() -> bool {
+    // SAFETY: `IsSecureEventInputEnabled` is a thread-safe, zero-argument Carbon query.
+    unsafe { IsSecureEventInputEnabled() }
+}
+
+/// Key code and CoreGraphics modifier mask defining a global shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HotkeySpec {
-    pub(crate) key_code: u32,
-    pub(crate) modifiers: u32,
+    pub(crate) key_code: u16,
+    pub(crate) modifiers: CGEventFlags,
 }
 
 impl HotkeySpec {
-    /// Default Slacker global hotkey (`⌃⌥G`).
+    /// Default Slacker global hotkey (`⇧⌘;`).
     pub(crate) const DEFAULT: Self = Self {
-        key_code: K_VK_ANSI_G,
-        modifiers: CONTROL_KEY | OPTION_KEY,
+        key_code: K_VK_ANSI_SEMICOLON,
+        modifiers: CGEventFlags::from_bits_retain(
+            CGEventFlags::MaskShift.bits() | CGEventFlags::MaskCommand.bits(),
+        ),
     };
 }
 
-/// Error returned when registering the Carbon global hotkey fails.
+/// Error returned when installing the `CGEventTap` global hotkey fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HotkeyError {
-    /// `GetApplicationEventTarget` returned null.
-    TargetUnavailable,
-    /// `InstallEventHandler` returned a non-zero `OSStatus`.
-    InstallHandlerFailed(i32),
-    /// `RegisterEventHotKey` returned a non-zero `OSStatus`.
-    RegisterFailed(i32),
+    /// `CGEvent::tap_create` returned `None` (commonly missing Accessibility trust).
+    TapCreateFailed,
+    /// `CFMachPort::new_run_loop_source` returned `None`.
+    RunLoopSourceUnavailable,
+    /// `CFRunLoop::main` returned `None`.
+    MainRunLoopUnavailable,
 }
 
 impl fmt::Display for HotkeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TargetUnavailable => f.write_str("Carbon application event target unavailable"),
-            Self::InstallHandlerFailed(status) => {
-                write!(f, "InstallEventHandler failed (OSStatus {status})")
+            Self::TapCreateFailed => {
+                f.write_str("CGEventTap creation failed (check Accessibility permission)")
             }
-            Self::RegisterFailed(status) => {
-                write!(f, "RegisterEventHotKey failed (OSStatus {status})")
+            Self::RunLoopSourceUnavailable => {
+                f.write_str("CFMachPort run loop source unavailable for global hotkey tap")
+            }
+            Self::MainRunLoopUnavailable => {
+                f.write_str("Main CFRunLoop unavailable for global hotkey tap")
             }
         }
     }
@@ -132,240 +107,613 @@ impl fmt::Display for HotkeyError {
 
 impl std::error::Error for HotkeyError {}
 
-struct CallbackBox {
-    on_press: Box<dyn Fn()>,
+/// Inputs describing whether the current frontmost context permits hotkey interception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InterceptContext<'a> {
+    pub(crate) secure_input_enabled: bool,
+    pub(crate) trust: TrustStatus,
+    pub(crate) frontmost_bundle_id: Option<&'a str>,
 }
 
-/// Live registration for a Carbon global hotkey.
+/// Decides whether the global hotkey should be intercepted for the given context.
 ///
-/// Dropping this value unregisters the hotkey, removes the Carbon event handler,
-/// and frees the boxed callback in that order.
-pub(crate) struct GlobalHotkey {
+/// Fails open (`false`, passthrough) when Secure Input is active, Accessibility trust
+/// is missing, the frontmost bundle ID is unknown or blank, or the app is disabled.
+pub(crate) fn should_intercept_for_context(
+    ctx: InterceptContext<'_>,
+    is_app_enabled: impl FnOnce(&str) -> bool,
+) -> bool {
+    if ctx.secure_input_enabled || ctx.trust != TrustStatus::Trusted {
+        return false;
+    }
+    let Some(bundle_id) = ctx
+        .frontmost_bundle_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    is_app_enabled(bundle_id)
+}
+
+/// Normalized keyboard event fields fed to [`HotkeyTapState::handle_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TapEvent {
+    pub(crate) event_type: CGEventType,
+    pub(crate) key_code: u16,
+    pub(crate) flags: CGEventFlags,
+    pub(crate) is_autorepeat: bool,
+    pub(crate) user_data: i64,
+}
+
+/// Pure routing decision returned by [`HotkeyTapState::handle_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HotkeyDecision {
+    /// Return the original `CGEvent` untouched so the target app handles it normally.
+    PassThrough,
+    /// Suppress the event without triggering Slacker's action (e.g. matching `KeyUp` or autorepeat).
+    SwallowOnly,
+    /// Suppress the event and dispatch Slacker's global hotkey action asynchronously.
+    SwallowAndTrigger,
+}
+
+/// Pure state machine tracking swallowed key-down chords so matching auto-repeats
+/// and key-up events are suppressed cleanly without leaving stuck key state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HotkeyTapState {
     spec: HotkeySpec,
-    hotkey_ref: EventHotKeyRef,
-    handler_ref: EventHandlerRef,
-    callback_ptr: *mut CallbackBox,
+    swallowed_key_down: bool,
+}
+
+impl HotkeyTapState {
+    pub(crate) const fn new(spec: HotkeySpec) -> Self {
+        Self {
+            spec,
+            swallowed_key_down: false,
+        }
+    }
+
+    pub(crate) const fn matches_initial_key_down(self, event: TapEvent) -> bool {
+        event.user_data != SYNTHETIC_EVENT_TAG
+            && event.event_type.0 == CGEventType::KeyDown.0
+            && !event.is_autorepeat
+            && event.key_code == self.spec.key_code
+            && (event.flags.bits() & SIGNIFICANT_MODIFIER_MASK.bits()) == self.spec.modifiers.bits()
+    }
+
+    pub(crate) fn handle_event(
+        &mut self,
+        event: TapEvent,
+        should_intercept: impl FnOnce() -> bool,
+    ) -> HotkeyDecision {
+        if event.user_data == SYNTHETIC_EVENT_TAG {
+            return HotkeyDecision::PassThrough;
+        }
+
+        if event.event_type == CGEventType::KeyUp {
+            // Match by keycode alone so releasing Shift or Command before `;` still
+            // swallows the paired KeyUp and prevents stuck key state in Electron/Chromium.
+            if event.key_code == self.spec.key_code && self.swallowed_key_down {
+                self.swallowed_key_down = false;
+                return HotkeyDecision::SwallowOnly;
+            }
+            return HotkeyDecision::PassThrough;
+        }
+
+        if event.event_type != CGEventType::KeyDown {
+            return HotkeyDecision::PassThrough;
+        }
+
+        let mods_match = (event.flags & SIGNIFICANT_MODIFIER_MASK) == self.spec.modifiers;
+        if event.key_code != self.spec.key_code || !mods_match {
+            return HotkeyDecision::PassThrough;
+        }
+
+        if event.is_autorepeat {
+            return if self.swallowed_key_down {
+                HotkeyDecision::SwallowOnly
+            } else {
+                HotkeyDecision::PassThrough
+            };
+        }
+
+        if should_intercept() {
+            self.swallowed_key_down = true;
+            HotkeyDecision::SwallowAndTrigger
+        } else {
+            self.swallowed_key_down = false;
+            HotkeyDecision::PassThrough
+        }
+    }
+}
+
+type AppEnabledFn = Rc<dyn Fn(&str) -> bool>;
+type OnPressFn = Rc<dyn Fn()>;
+
+static NEXT_GLOBAL_HOTKEY_ID: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static GLOBAL_HOTKEY_REGISTRY: RefCell<HashMap<usize, Weak<RefCell<GlobalHotkeyInner>>>> =
+        RefCell::new(HashMap::new());
+}
+
+struct GlobalHotkeyInner {
+    state: HotkeyTapState,
+    is_app_enabled: AppEnabledFn,
+    on_press: OnPressFn,
+    port: Option<CFRetained<CFMachPort>>,
+    source: Option<CFRetained<CFRunLoopSource>>,
+}
+
+/// Live `CGEventTap` registration for Slacker's global hotkey.
+///
+/// Dropping this value removes its registry entry, detaches the run loop source,
+/// and invalidates the `CFMachPort`.
+pub(crate) struct GlobalHotkey {
+    id: usize,
+    spec: HotkeySpec,
+    inner: Rc<RefCell<GlobalHotkeyInner>>,
 }
 
 impl fmt::Debug for GlobalHotkey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GlobalHotkey")
+            .field("id", &self.id)
             .field("spec", &self.spec)
             .finish_non_exhaustive()
     }
 }
 
+const fn event_mask_for_type(event_type: CGEventType) -> CGEventMask {
+    1_u64 << event_type.0
+}
+
+fn live_should_intercept(is_app_enabled: &dyn Fn(&str) -> bool) -> bool {
+    if is_secure_event_input_enabled() {
+        return false;
+    }
+    let trust = check_accessibility_trust();
+    if trust != TrustStatus::Trusted {
+        return false;
+    }
+    let frontmost = frontmost_app();
+    let ctx = InterceptContext {
+        secure_input_enabled: false,
+        trust,
+        frontmost_bundle_id: frontmost.as_ref().map(|app| app.bundle_id.as_str()),
+    };
+    should_intercept_for_context(ctx, is_app_enabled)
+}
+
+unsafe extern "C-unwind" fn global_hotkey_tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: NonNull<CGEvent>,
+    user_info: *mut c_void,
+) -> *mut CGEvent {
+    let tap_id = user_info.addr();
+    let Some(inner_rc) = GLOBAL_HOTKEY_REGISTRY
+        .with_borrow(|registry| registry.get(&tap_id).and_then(Weak::upgrade))
+    else {
+        return event.as_ptr();
+    };
+
+    if event_type == CGEventType::TapDisabledByTimeout
+        || event_type == CGEventType::TapDisabledByUserInput
+    {
+        if let Ok(inner) = inner_rc.try_borrow()
+            && let Some(port) = inner.port.as_ref()
+        {
+            CGEvent::tap_enable(port, true);
+        }
+        return event.as_ptr();
+    }
+
+    // SAFETY: CoreGraphics passes a valid `CGEvent` pointer for the duration of the callback.
+    let event_ref = unsafe { event.as_ref() };
+    let user_data =
+        CGEvent::integer_value_field(Some(event_ref), CGEventField::EventSourceUserData);
+    if user_data == SYNTHETIC_EVENT_TAG {
+        return event.as_ptr();
+    }
+
+    let raw_code =
+        CGEvent::integer_value_field(Some(event_ref), CGEventField::KeyboardEventKeycode);
+    let Ok(key_code) = u16::try_from(raw_code) else {
+        return event.as_ptr();
+    };
+    let is_autorepeat =
+        CGEvent::integer_value_field(Some(event_ref), CGEventField::KeyboardEventAutorepeat) != 0;
+    let flags = CGEvent::flags(Some(event_ref));
+
+    let tap_event = TapEvent {
+        event_type,
+        key_code,
+        flags,
+        is_autorepeat,
+        user_data,
+    };
+
+    let (state_snapshot, is_app_enabled) = {
+        let Ok(inner) = inner_rc.try_borrow() else {
+            return event.as_ptr();
+        };
+        (inner.state, Rc::clone(&inner.is_app_enabled))
+    };
+
+    // Evaluate app opt-in, trust, and Secure Input outside the `RefCell` borrow.
+    let allow = state_snapshot.matches_initial_key_down(tap_event)
+        && live_should_intercept(&*is_app_enabled);
+
+    let decision = {
+        let Ok(mut inner) = inner_rc.try_borrow_mut() else {
+            return event.as_ptr();
+        };
+        inner.state.handle_event(tap_event, || allow)
+    };
+
+    match decision {
+        HotkeyDecision::PassThrough => event.as_ptr(),
+        HotkeyDecision::SwallowOnly => ptr::null_mut(),
+        HotkeyDecision::SwallowAndTrigger => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                DispatchQueue::main().exec_async(move || {
+                    let cb = GLOBAL_HOTKEY_REGISTRY.with_borrow(|registry| {
+                        registry
+                            .get(&tap_id)
+                            .and_then(Weak::upgrade)
+                            .and_then(|rc| {
+                                rc.try_borrow().ok().map(|inner| Rc::clone(&inner.on_press))
+                            })
+                    });
+                    if let Some(cb) = cb {
+                        let result = catch_unwind(AssertUnwindSafe(|| cb()));
+                        if result.is_err() {
+                            log::error!("Panic escaped global hotkey callback");
+                        }
+                    }
+                });
+            }));
+            ptr::null_mut()
+        }
+    }
+}
+
 impl GlobalHotkey {
-    /// Installs a Carbon event handler and registers `spec` on the main application target.
+    /// Installs a `CGEventTap` for `spec` on the main run loop with per-app passthrough.
     ///
     /// # Errors
     ///
-    /// Returns [`HotkeyError`] if the event target is unavailable or Carbon rejects
-    /// handler installation or hotkey registration.
+    /// Returns [`HotkeyError`] if CoreGraphics refuses tap creation (for example when
+    /// Accessibility permission is missing) or if the main run loop source cannot be attached.
     pub(crate) fn register(
         _mtm: MainThreadMarker,
         spec: HotkeySpec,
+        is_app_enabled: impl Fn(&str) -> bool + 'static,
         on_press: impl Fn() + 'static,
     ) -> Result<Self, HotkeyError> {
-        // SAFETY: Called on the main thread (witnessed by `_mtm`) during NSApplication setup.
-        let target = unsafe { GetApplicationEventTarget() };
-        if target.is_null() {
-            return Err(HotkeyError::TargetUnavailable);
-        }
-
-        let callback_ptr = Box::into_raw(Box::new(CallbackBox {
-            on_press: Box::new(on_press),
+        let id = NEXT_GLOBAL_HOTKEY_ID.fetch_add(1, Ordering::Relaxed);
+        let inner = Rc::new(RefCell::new(GlobalHotkeyInner {
+            state: HotkeyTapState::new(spec),
+            is_app_enabled: Rc::new(is_app_enabled),
+            on_press: Rc::new(on_press),
+            port: None,
+            source: None,
         }));
-        let event_spec = EventTypeSpec {
-            event_class: K_EVENT_CLASS_KEYBOARD,
-            event_kind: K_EVENT_HOT_KEY_PRESSED,
-        };
-        let mut handler_ref: EventHandlerRef = ptr::null_mut();
+        GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
+            registry.insert(id, Rc::downgrade(&inner));
+        });
 
-        // SAFETY: `target` is non-null, `event_spec` is valid for the duration of the call,
-        // `callback_ptr` stays alive until after `RemoveEventHandler` in `Drop`, and
-        // `handler_ref` is a valid out-pointer.
-        let install_status = unsafe {
-            InstallEventHandler(
-                target,
-                hotkey_handler,
-                1,
-                &raw const event_spec,
-                callback_ptr.cast::<c_void>(),
-                &raw mut handler_ref,
+        let mask =
+            event_mask_for_type(CGEventType::KeyDown) | event_mask_for_type(CGEventType::KeyUp);
+        // SAFETY: `SessionEventTap` with `Default` is a public CoreGraphics API. `id` is a
+        // strict-provenance integer key looked up in `GLOBAL_HOTKEY_REGISTRY`, and `Drop`
+        // removes the registry entry before invalidating the port.
+        let Some(port) = (unsafe {
+            CGEvent::tap_create(
+                CGEventTapLocation::SessionEventTap,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::Default,
+                mask,
+                Some(global_hotkey_tap_callback),
+                ptr::without_provenance_mut(id),
             )
+        }) else {
+            GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
+                registry.remove(&id);
+            });
+            return Err(HotkeyError::TapCreateFailed);
         };
-        if install_status != NO_ERR || handler_ref.is_null() {
-            // SAFETY: `InstallEventHandler` did not retain a live handler reference,
-            // so `callback_ptr` is uniquely owned here and safe to reclaim.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-            return Err(HotkeyError::InstallHandlerFailed(install_status));
-        }
 
-        let hotkey_id = EventHotKeyID {
-            signature: HOTKEY_SIGNATURE,
-            id: DEFAULT_HOTKEY_ID,
+        let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
+            port.invalidate();
+            GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
+                registry.remove(&id);
+            });
+            return Err(HotkeyError::RunLoopSourceUnavailable);
         };
-        let mut hotkey_ref: EventHotKeyRef = ptr::null_mut();
 
-        // SAFETY: `target` is non-null, `hotkey_id` is passed by value, and `hotkey_ref`
-        // is a valid out-pointer.
-        let register_status = unsafe {
-            RegisterEventHotKey(
-                spec.key_code,
-                spec.modifiers,
-                hotkey_id,
-                target,
-                0,
-                &raw mut hotkey_ref,
-            )
+        let Some(run_loop) = CFRunLoop::main() else {
+            port.invalidate();
+            GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
+                registry.remove(&id);
+            });
+            return Err(HotkeyError::MainRunLoopUnavailable);
         };
-        if register_status != NO_ERR || hotkey_ref.is_null() {
-            // SAFETY: `handler_ref` was returned non-null by `InstallEventHandler` above.
-            let _ = unsafe { RemoveEventHandler(handler_ref) };
-            // SAFETY: The handler has been removed, so `callback_ptr` is uniquely owned.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-            return Err(HotkeyError::RegisterFailed(register_status));
-        }
 
-        Ok(Self {
-            spec,
-            hotkey_ref,
-            handler_ref,
-            callback_ptr,
-        })
+        // SAFETY: `kCFRunLoopCommonModes` is an immutable CoreFoundation constant.
+        let common_modes = unsafe { kCFRunLoopCommonModes };
+        run_loop.add_source(Some(&source), common_modes);
+        CGEvent::tap_enable(&port, true);
+
+        let mut guard = inner.borrow_mut();
+        guard.port = Some(port);
+        guard.source = Some(source);
+        drop(guard);
+
+        Ok(Self { id, spec, inner })
     }
 }
 
 impl Drop for GlobalHotkey {
     fn drop(&mut self) {
-        if !self.hotkey_ref.is_null() {
-            // SAFETY: `hotkey_ref` was returned by `RegisterEventHotKey` and is unregistered once.
-            let _ = unsafe { UnregisterEventHotKey(self.hotkey_ref) };
+        GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
+            registry.remove(&self.id);
+        });
+        let (port, source) = {
+            let mut inner = self.inner.borrow_mut();
+            (inner.port.take(), inner.source.take())
+        };
+        if let Some(port) = port.as_ref() {
+            CGEvent::tap_enable(port, false);
         }
-        if !self.handler_ref.is_null() {
-            // SAFETY: `handler_ref` was returned by `InstallEventHandler` and is removed once
-            // before freeing `callback_ptr`.
-            let _ = unsafe { RemoveEventHandler(self.handler_ref) };
+        if let Some(source) = source
+            && let Some(run_loop) = CFRunLoop::main()
+        {
+            // SAFETY: `kCFRunLoopCommonModes` is an immutable CoreFoundation constant.
+            let mode = unsafe { kCFRunLoopCommonModes };
+            run_loop.remove_source(Some(&source), mode);
         }
-        if !self.callback_ptr.is_null() {
-            // SAFETY: The hotkey and event handler have already been unregistered/removed,
-            // so no further Carbon callbacks can dereference `callback_ptr`.
-            let _ = unsafe { Box::from_raw(self.callback_ptr) };
+        if let Some(port) = port {
+            port.invalidate();
         }
     }
-}
-
-unsafe extern "C" fn hotkey_handler(
-    _next_handler: EventHandlerCallRef,
-    event: EventRef,
-    user_data: *mut c_void,
-) -> i32 {
-    if event.is_null() || user_data.is_null() {
-        return EVENT_NOT_HANDLED_ERR;
-    }
-
-    let mut hotkey_id = EventHotKeyID {
-        signature: 0,
-        id: 0,
-    };
-    let mut actual_size: usize = 0;
-
-    // SAFETY: `event` is non-null for the duration of the Carbon callback, and
-    // `hotkey_id`/`actual_size` are valid writable pointers of matching size.
-    let status = unsafe {
-        GetEventParameter(
-            event,
-            K_EVENT_PARAM_DIRECT_OBJECT,
-            TYPE_EVENT_HOT_KEY_ID,
-            ptr::null_mut(),
-            size_of::<EventHotKeyID>(),
-            &raw mut actual_size,
-            (&raw mut hotkey_id).cast::<c_void>(),
-        )
-    };
-    if status != NO_ERR
-        || actual_size != size_of::<EventHotKeyID>()
-        || hotkey_id.signature != HOTKEY_SIGNATURE
-    {
-        return EVENT_NOT_HANDLED_ERR;
-    }
-
-    if hotkey_id.id != DEFAULT_HOTKEY_ID {
-        return EVENT_NOT_HANDLED_ERR;
-    }
-
-    // SAFETY: `user_data` was created from `Box::into_raw(Box<CallbackBox>)` in
-    // `GlobalHotkey::register` and remains valid until after `RemoveEventHandler`.
-    let callback = unsafe { &*(user_data.cast::<CallbackBox>()) };
-    let result = catch_unwind(AssertUnwindSafe(|| (callback.on_press)()));
-    if result.is_err() {
-        log::error!("Panic escaped global hotkey callback");
-    }
-    NO_ERR
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CONTROL_KEY, DEFAULT_HOTKEY_ID, HOTKEY_SIGNATURE, HotkeyError, HotkeySpec,
-        K_EVENT_CLASS_KEYBOARD, K_EVENT_HOT_KEY_PRESSED, K_EVENT_PARAM_DIRECT_OBJECT, K_VK_ANSI_G,
-        OPTION_KEY, TYPE_EVENT_HOT_KEY_ID,
-    };
+    use super::*;
 
-    #[test]
-    fn carbon_fourcc_constants_match_spec() {
-        assert_eq!(
-            K_EVENT_CLASS_KEYBOARD, 0x6B65_7962,
-            "expected 'keyb' FourCC constant"
-        );
-        assert_eq!(
-            K_EVENT_PARAM_DIRECT_OBJECT, 0x2D2D_2D2D,
-            "expected '----' FourCC constant"
-        );
-        assert_eq!(
-            TYPE_EVENT_HOT_KEY_ID, 0x686B_6964,
-            "expected 'hkid' FourCC constant"
-        );
-        assert_eq!(
-            HOTKEY_SIGNATURE, 0x534C_4B52,
-            "expected 'SLKR' FourCC constant"
-        );
-        assert_eq!(K_EVENT_HOT_KEY_PRESSED, 5, "expected kEventHotKeyPressed=5");
-        assert_eq!(DEFAULT_HOTKEY_ID, 1, "expected default hotkey id 1");
+    fn key_down(key_code: u16, flags: CGEventFlags) -> TapEvent {
+        TapEvent {
+            event_type: CGEventType::KeyDown,
+            key_code,
+            flags,
+            is_autorepeat: false,
+            user_data: 0,
+        }
+    }
+
+    fn key_up(key_code: u16, flags: CGEventFlags) -> TapEvent {
+        TapEvent {
+            event_type: CGEventType::KeyUp,
+            key_code,
+            flags,
+            is_autorepeat: false,
+            user_data: 0,
+        }
     }
 
     #[test]
-    fn default_hotkey_spec_is_control_option_g() {
+    fn default_hotkey_spec_is_shift_command_semicolon() {
         assert_eq!(
             HotkeySpec::DEFAULT,
             HotkeySpec {
-                key_code: K_VK_ANSI_G,
-                modifiers: CONTROL_KEY | OPTION_KEY,
+                key_code: K_VK_ANSI_SEMICOLON,
+                modifiers: CGEventFlags::MaskShift | CGEventFlags::MaskCommand,
             },
-            "default hotkey must be Ctrl+Option+G"
+            "default hotkey must be Shift+Cmd+;"
+        );
+        assert_eq!(K_VK_ANSI_SEMICOLON, 0x29, "kVK_ANSI_Semicolon is 0x29");
+    }
+
+    #[test]
+    fn modifier_mask_ignores_capslock_and_numpad_but_rejects_extra_modifiers() {
+        let mut state = HotkeyTapState::new(HotkeySpec::DEFAULT);
+        let with_noise = CGEventFlags::MaskShift
+            | CGEventFlags::MaskCommand
+            | CGEventFlags::MaskAlphaShift
+            | CGEventFlags::MaskNumericPad
+            | CGEventFlags::MaskSecondaryFn;
+
+        assert_eq!(
+            state.handle_event(key_down(K_VK_ANSI_SEMICOLON, with_noise), || true),
+            HotkeyDecision::SwallowAndTrigger,
+            "Caps Lock / numpad / fn flags should not prevent matching Shift+Cmd+;"
+        );
+        assert_eq!(
+            state.handle_event(key_up(K_VK_ANSI_SEMICOLON, CGEventFlags::empty()), || false),
+            HotkeyDecision::SwallowOnly,
+            "paired KeyUp should be swallowed even after modifiers were released"
+        );
+
+        let with_option =
+            CGEventFlags::MaskShift | CGEventFlags::MaskCommand | CGEventFlags::MaskAlternate;
+        let with_control =
+            CGEventFlags::MaskShift | CGEventFlags::MaskCommand | CGEventFlags::MaskControl;
+        assert_eq!(
+            state.handle_event(key_down(K_VK_ANSI_SEMICOLON, with_option), || true),
+            HotkeyDecision::PassThrough,
+            "Shift+Option+Cmd+; must pass through"
+        );
+        assert_eq!(
+            state.handle_event(key_down(K_VK_ANSI_SEMICOLON, with_control), || true),
+            HotkeyDecision::PassThrough,
+            "Ctrl+Shift+Cmd+; must pass through"
+        );
+    }
+
+    #[test]
+    fn synthetic_event_tag_always_passes_through() {
+        let mut state = HotkeyTapState::new(HotkeySpec::DEFAULT);
+        let mut event = key_down(K_VK_ANSI_SEMICOLON, HotkeySpec::DEFAULT.modifiers);
+        event.user_data = SYNTHETIC_EVENT_TAG;
+        assert_eq!(
+            state.handle_event(event, || true),
+            HotkeyDecision::PassThrough,
+            "Slacker-tagged synthetic events must bypass interception"
+        );
+    }
+
+    #[test]
+    fn context_gate_fails_open_on_secure_input_untrusted_unknown_or_disabled() {
+        let enabled_slack = |id: &str| id == "com.tinyspeck.slackmacgap";
+
+        assert!(should_intercept_for_context(
+            InterceptContext {
+                secure_input_enabled: false,
+                trust: TrustStatus::Trusted,
+                frontmost_bundle_id: Some("com.tinyspeck.slackmacgap"),
+            },
+            enabled_slack,
+        ));
+
+        assert!(
+            !should_intercept_for_context(
+                InterceptContext {
+                    secure_input_enabled: true,
+                    trust: TrustStatus::Trusted,
+                    frontmost_bundle_id: Some("com.tinyspeck.slackmacgap"),
+                },
+                enabled_slack,
+            ),
+            "must fail open when Secure Input is active"
+        );
+
+        assert!(
+            !should_intercept_for_context(
+                InterceptContext {
+                    secure_input_enabled: false,
+                    trust: TrustStatus::Untrusted,
+                    frontmost_bundle_id: Some("com.tinyspeck.slackmacgap"),
+                },
+                enabled_slack,
+            ),
+            "must fail open when Accessibility trust is missing"
+        );
+
+        assert!(
+            !should_intercept_for_context(
+                InterceptContext {
+                    secure_input_enabled: false,
+                    trust: TrustStatus::Trusted,
+                    frontmost_bundle_id: None,
+                },
+                enabled_slack,
+            ),
+            "must fail open when frontmost bundle ID is unknown"
+        );
+
+        assert!(
+            !should_intercept_for_context(
+                InterceptContext {
+                    secure_input_enabled: false,
+                    trust: TrustStatus::Trusted,
+                    frontmost_bundle_id: Some("   "),
+                },
+                enabled_slack,
+            ),
+            "must fail open when frontmost bundle ID is blank"
+        );
+
+        assert!(
+            !should_intercept_for_context(
+                InterceptContext {
+                    secure_input_enabled: false,
+                    trust: TrustStatus::Trusted,
+                    frontmost_bundle_id: Some("com.brave.Browser"),
+                },
+                enabled_slack,
+            ),
+            "must pass through for disabled apps"
+        );
+    }
+
+    #[test]
+    fn disabled_app_passes_through_keydown_repeat_and_keyup() {
+        let mut state = HotkeyTapState::new(HotkeySpec::DEFAULT);
+        let mods = HotkeySpec::DEFAULT.modifiers;
+
+        assert_eq!(
+            state.handle_event(key_down(K_VK_ANSI_SEMICOLON, mods), || false),
+            HotkeyDecision::PassThrough
+        );
+
+        let mut repeat = key_down(K_VK_ANSI_SEMICOLON, mods);
+        repeat.is_autorepeat = true;
+        assert_eq!(
+            state.handle_event(repeat, || true),
+            HotkeyDecision::PassThrough,
+            "autorepeat following a passed-through KeyDown must keep passing through"
+        );
+
+        assert_eq!(
+            state.handle_event(key_up(K_VK_ANSI_SEMICOLON, mods), || false),
+            HotkeyDecision::PassThrough,
+            "KeyUp following a passed-through KeyDown must pass through"
+        );
+    }
+
+    #[test]
+    fn enabled_app_swallows_keydown_autorepeat_and_matching_keyup_once() {
+        let mut state = HotkeyTapState::new(HotkeySpec::DEFAULT);
+        let mods = HotkeySpec::DEFAULT.modifiers;
+
+        assert_eq!(
+            state.handle_event(key_down(K_VK_ANSI_SEMICOLON, mods), || true),
+            HotkeyDecision::SwallowAndTrigger
+        );
+
+        let mut repeat = key_down(K_VK_ANSI_SEMICOLON, mods);
+        repeat.is_autorepeat = true;
+        assert_eq!(
+            state.handle_event(repeat, || true),
+            HotkeyDecision::SwallowOnly,
+            "autorepeat of a swallowed chord must be swallowed without re-triggering"
+        );
+
+        assert_eq!(
+            state.handle_event(key_up(K_VK_ANSI_SEMICOLON, CGEventFlags::empty()), || false),
+            HotkeyDecision::SwallowOnly,
+            "matching KeyUp must be swallowed even without modifiers"
+        );
+
+        assert_eq!(
+            state.handle_event(key_up(K_VK_ANSI_SEMICOLON, CGEventFlags::empty()), || false),
+            HotkeyDecision::PassThrough,
+            "subsequent unmatched KeyUp must pass through"
         );
     }
 
     #[test]
     fn hotkey_error_display_messages_are_descriptive() {
         assert!(
-            HotkeyError::TargetUnavailable
+            HotkeyError::TapCreateFailed
                 .to_string()
-                .contains("event target"),
-            "target unavailable display should mention event target"
+                .contains("Accessibility"),
+            "tap creation failure should mention Accessibility"
         );
         assert!(
-            HotkeyError::InstallHandlerFailed(-50)
+            HotkeyError::RunLoopSourceUnavailable
                 .to_string()
-                .contains("-50"),
-            "install failure display should include OSStatus"
+                .contains("run loop source"),
+            "run loop source failure should mention run loop source"
         );
         assert!(
-            HotkeyError::RegisterFailed(-9868)
+            HotkeyError::MainRunLoopUnavailable
                 .to_string()
-                .contains("-9868"),
-            "register failure display should include OSStatus"
+                .contains("Main CFRunLoop"),
+            "main run loop failure should mention Main CFRunLoop"
         );
     }
 }

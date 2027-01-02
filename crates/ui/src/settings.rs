@@ -28,7 +28,7 @@ pub const SETTINGS_MIN_HEIGHT: u16 = 380;
 /// Fixed navigation sidebar width in points.
 const SIDEBAR_WIDTH: f32 = 200.0;
 /// Default read-only global hotkey label.
-pub const DEFAULT_HOTKEY_SHORTCUT: &str = "⌃⌥G";
+pub const DEFAULT_HOTKEY_SHORTCUT: &str = "⇧⌘;";
 
 /// Accessible status colors matching `fix_panel.rs` contrast ratios (`>= 4.5:1` Light & Dark).
 const STATUS_OK_FG: AdaptiveColor = AdaptiveColor::rgb(0x16_65_34, 0x86_EF_AC);
@@ -464,9 +464,9 @@ impl LaunchAtLoginState {
 /// Live global hotkey status for the `General` pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyStatusState {
-    /// Read-only shortcut glyph string (e.g. `"⌃⌥G"`).
+    /// Read-only shortcut glyph string (e.g. `"⇧⌘;"`).
     pub shortcut: String,
-    /// Whether the Carbon hotkey registered cleanly.
+    /// Whether the global hotkey registered cleanly.
     pub ok: bool,
     /// Status text (`"OK"` or error such as `"Hotkey unavailable"`).
     pub status: String,

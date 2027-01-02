@@ -251,7 +251,7 @@ mod tests {
 
         app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "editor" }))
             .expect("send harness.show back to editor");
-        app.wait_for("Ready — press ⌃⌥G in an enabled app")
+        app.wait_for("Ready — press ⇧⌘; in an enabled app")
             .expect("expected EditorView after switching back");
         assert!(
             !app.shows("Slacker Storybook"),

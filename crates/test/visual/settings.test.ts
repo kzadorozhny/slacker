@@ -182,7 +182,7 @@ test("settings general pane handles degraded state and interactive controls clea
           status: "Requires approval in System Settings",
           error: null,
         },
-        hotkey: { shortcut: "⌃⌥G", ok: false, status: "Hotkey unavailable" },
+        hotkey: { shortcut: "⇧⌘;", ok: false, status: "Hotkey unavailable" },
         triggerMode: "right_click",
         appVersion: "0.1.0",
         autoUpdates: false,

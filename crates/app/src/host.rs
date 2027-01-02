@@ -52,8 +52,17 @@ pub(crate) fn run() {
 
     let coordinator_slot: Rc<RefCell<Option<Weak<ActiveEditorCoordinator>>>> =
         Rc::new(RefCell::new(None));
-    let hooks = build_menu_hooks(&coordinator_slot, &settings_window, &runtime_settings_state);
+    let status_menu_slot: Rc<RefCell<Option<Weak<StatusMenu>>>> = Rc::new(RefCell::new(None));
+    let hotkey_slot: Rc<RefCell<Option<GlobalHotkey>>> = Rc::new(RefCell::new(None));
+    let hooks = build_menu_hooks(
+        &coordinator_slot,
+        &status_menu_slot,
+        &hotkey_slot,
+        &settings_window,
+        &runtime_settings_state,
+    );
     let status_menu = Rc::new(StatusMenu::new(mtm, AppPrefs::standard(), hooks));
+    *status_menu_slot.borrow_mut() = Some(Rc::downgrade(&status_menu));
 
     let coordinator =
         match ActiveEditorCoordinator::new(mtm, Rc::clone(&status_menu), Rc::clone(&fix_panel)) {
@@ -69,6 +78,7 @@ pub(crate) fn run() {
         };
 
     let (hotkey, hotkey_status) = register_hotkey(mtm, &status_menu, &coordinator_slot);
+    *hotkey_slot.borrow_mut() = hotkey;
     runtime_settings_state.borrow_mut().hotkey = hotkey_status;
 
     install_settings_hooks(
@@ -88,7 +98,7 @@ pub(crate) fn run() {
     if let Some(coord) = coordinator {
         coord.shutdown();
     }
-    drop(hotkey);
+    drop(hotkey_slot.borrow_mut().take());
     log::info!("Slacker menu bar host exited");
 }
 
@@ -107,6 +117,8 @@ fn sync_settings_if_open(sw: &SettingsWindow, hs: &RefCell<SettingsHostState>) {
 
 fn build_menu_hooks(
     coordinator_slot: &Rc<RefCell<Option<Weak<ActiveEditorCoordinator>>>>,
+    status_menu_slot: &Rc<RefCell<Option<Weak<StatusMenu>>>>,
+    hotkey_slot: &Rc<RefCell<Option<GlobalHotkey>>>,
     settings_window: &Rc<SettingsWindow>,
     host_state: &Rc<RefCell<SettingsHostState>>,
 ) -> MenuHooks {
@@ -117,6 +129,8 @@ fn build_menu_hooks(
     let sw_host = Rc::clone(settings_window);
     let hs_host = Rc::clone(host_state);
     let coord_trust = Rc::clone(coordinator_slot);
+    let menu_trust = Rc::clone(status_menu_slot);
+    let hotkey_trust = Rc::clone(hotkey_slot);
     let sw_trust = Rc::clone(settings_window);
     let hs_trust = Rc::clone(host_state);
     let sw_menu = Rc::clone(settings_window);
@@ -139,6 +153,21 @@ fn build_menu_hooks(
         })),
         on_trust_change: Some(Rc::new(move |trust| {
             log::info!("Accessibility trust changed: {trust:?}");
+            if trust == TrustStatus::Trusted
+                && hotkey_trust.borrow().is_none()
+                && let Some(mtm) = MainThreadMarker::new()
+                && let Some(status_menu) = menu_trust.borrow().as_ref().and_then(Weak::upgrade)
+            {
+                let (reg, hotkey_status) = register_hotkey(mtm, &status_menu, &coord_trust);
+                if reg.is_some() {
+                    let prev_unavailable = hs_trust.borrow().hotkey.status == "Hotkey unavailable";
+                    if prev_unavailable {
+                        status_menu.set_last_failure(None);
+                    }
+                    *hotkey_trust.borrow_mut() = reg;
+                }
+                hs_trust.borrow_mut().hotkey = hotkey_status;
+            }
             if let Some(coord) = coord_trust.borrow().as_ref().and_then(Weak::upgrade) {
                 coord.on_trust_change();
             }
@@ -159,14 +188,20 @@ fn register_hotkey(
     status_menu: &Rc<StatusMenu>,
     coordinator_slot: &Rc<RefCell<Option<Weak<ActiveEditorCoordinator>>>>,
 ) -> (Option<GlobalHotkey>, HotkeyStatusState) {
+    let menu_for_tap = Rc::clone(status_menu);
     let coord_for_hotkey = Rc::clone(coordinator_slot);
-    match GlobalHotkey::register(mtm, HotkeySpec::DEFAULT, move || {
-        if let Some(coord) = coord_for_hotkey.borrow().as_ref().and_then(Weak::upgrade) {
-            coord.on_global_hotkey();
-        }
-    }) {
+    match GlobalHotkey::register(
+        mtm,
+        HotkeySpec::DEFAULT,
+        move |bundle_id| menu_for_tap.is_app_enabled(bundle_id),
+        move || {
+            if let Some(coord) = coord_for_hotkey.borrow().as_ref().and_then(Weak::upgrade) {
+                coord.on_global_hotkey();
+            }
+        },
+    ) {
         Ok(reg) => {
-            log::info!("Registered global hotkey (Ctrl+Option+G)");
+            log::info!("Registered global hotkey (Shift+Cmd+;)");
             (Some(reg), HotkeyStatusState::default())
         }
         Err(err) => {

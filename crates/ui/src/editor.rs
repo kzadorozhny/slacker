@@ -40,7 +40,7 @@ pub fn render_editor(font_size: Signal<f32>) -> impl IntoElement {
                 .text_color(move || theme().foreground),
         )
         .child(
-            text("Ready — press ⌃⌥G in an enabled app")
+            text("Ready — press ⇧⌘; in an enabled app")
                 .text_size(move || px(type_scale(font_size).body()))
                 .text_color(move || theme().muted_foreground),
         )

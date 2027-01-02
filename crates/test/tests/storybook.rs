@@ -2028,7 +2028,7 @@ fn storybook_overlay_hotkey_keyboard_navigation_and_reset() {
         "ignored span 1 underline bar must disappear"
     );
 
-    // Esc dismisses while keeping span 2 underline visible; Ctrl+Alt+G re-opens it.
+    // Esc dismisses while keeping span 2 underline visible; Shift+Cmd+; re-opens it.
     app.press_key("escape").expect("escape dismisses popup");
     app.wait_for("Popup dismissed")
         .expect("expected Popup dismissed status");
@@ -2036,8 +2036,8 @@ fn storybook_overlay_hotkey_keyboard_navigation_and_reset() {
         has_layout_test_id(app.screen(), "overlay-underline-bar-2"),
         "span 2 underline bar must stay visible after Esc"
     );
-    app.press_key("ctrl+alt+g")
-        .expect("ctrl+alt+g re-opens remaining span 2");
+    app.press_key("cmd+shift+;")
+        .expect("cmd+shift+; re-opens remaining span 2");
     app.wait_for("Popup above span")
         .expect("expected span 2 popup re-opened");
     assert!(

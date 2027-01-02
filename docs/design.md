@@ -1,11 +1,11 @@
 # Slacker Design
 
-Slacker is a native macOS writing assistant with two modes: live, non-intrusive checking inside opted-in apps (underlines, pointer- or keyboard-driven non-activating suggestion popups, and hotkey-triggered inline AI rewrites, without a floating field badge), and a standalone editor window opened from the menu bar ([0002](decisions/0002-carbon-hotkey.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md)).
+Slacker is a native macOS writing assistant with two modes: live, non-intrusive checking inside opted-in apps (underlines, pointer- or keyboard-driven non-activating suggestion popups, and hotkey-triggered inline AI rewrites, without a floating field badge), and a standalone editor window opened from the menu bar ([0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md), [0018](decisions/0018-cgeventtap-shift-cmd-semicolon-hotkey.md)).
 
 ## Invariants & Trust Boundaries
 
-- **Opt-in active checking & keyboard workflow:** Slacker checks external apps only when explicitly opted in (off by default) via debounced Accessibility observation of the focused field — never permanent global keystroke monitoring. Inside opted-in active text fields, the global hotkey drives keyboard-first correction navigation and inline AI rewrites (and does nothing outside them); the standalone editor opens from the menu bar ([0002](decisions/0002-carbon-hotkey.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md)).
-- **Minimal permissions:** Relies on macOS Accessibility (verified live) and a global hotkey that does not leak keypresses into the target app ([0002](decisions/0002-carbon-hotkey.md)); never requires Input Monitoring.
+- **Opt-in active checking & keyboard workflow:** Slacker checks external apps only when explicitly opted in (off by default) via debounced Accessibility observation of the focused field — never permanent global keystroke monitoring. Inside opted-in active text fields, the `⇧⌘;` global hotkey (`CGEventTap`) drives keyboard-first correction navigation and inline AI rewrites, and passes through untouched outside opted-in apps, under Secure Input, or when Accessibility trust is missing; the standalone editor opens from the menu bar ([0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md), [0018](decisions/0018-cgeventtap-shift-cmd-semicolon-hotkey.md)).
+- **Minimal permissions:** Relies on macOS Accessibility (verified live) and a session-level `CGEventTap` hotkey that passes events through untouched when disabled and swallows them only in opted-in apps ([0018](decisions/0018-cgeventtap-shift-cmd-semicolon-hotkey.md)); never requires Input Monitoring.
 - **Safe target filtering:** Refuses non-editable, non-prose, sensitive, or placeholder-only fields per [active-editor-overlay.md](specs/ui/active-editor-overlay.md) — including secure/password inputs, search bars, toolbars, and disabled or read-only controls.
 - **Clipboard purity:** Never reads from or silently overwrites the system clipboard. Copying a proposed fix is always an explicit user action.
 - **No-flash, non-disruptive UX:** Reading drafts and replacing plain text avoid visible text selection ([0001](decisions/0001-plain-draft-write-only.md)). Active-editor overlays are limited to click-through underlines and non-activating suggestion popups — no floating field button or badge, and no focus theft ([0006](decisions/0006-rich-draft-caret-keys-and-fix-panel.md), [0009](decisions/0009-editor-hotkey-and-live-active-editor.md)).
@@ -53,7 +53,7 @@ Pure UI components are isolated from macOS host, Accessibility, and model-backen
 ## Open Questions
 
 - **Partial selections:** How plain-draft whole-field replacement should behave when the user has a partial text selection remains open.
-- **System hotkey conflicts:** macOS does not reliably report registration errors when a chosen global hotkey collides with a system-assigned shortcut, so conflict detection only catches hard registration failures.
+- **Spelling panel & app-specific hotkey interaction:** Verify live how `⇧⌘;` interacts with macOS's Spelling & Grammar panel (`⇧⌘:`, open and closed) and keymap handling across Slack, Zed, Brave, Discord, and Signal ([0018](decisions/0018-cgeventtap-shift-cmd-semicolon-hotkey.md)).
 
 ## Related
 
@@ -74,6 +74,7 @@ Pure UI components are isolated from macOS host, Accessibility, and model-backen
 - [0015: Use the global hotkey for keyboard-driven active-editor corrections and inline AI rewrites](decisions/0015-hotkey-keyboard-correction-workflow.md)
 - [0016: Omit AI-disabled status indicators in the menu bar and Settings](decisions/0016-omit-ai-disabled-status-indicator.md)
 - [0017: Always use harper-core for live underlines and keep AI backends for on-demand rewrites](decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)
+- [0018: Use CGEventTap with Shift+Cmd+; and per-app passthrough for the global hotkey](decisions/0018-cgeventtap-shift-cmd-semicolon-hotkey.md)
 - [active-editor-overlay.md](specs/ui/active-editor-overlay.md)
 - [fix-panel.md](specs/ui/fix-panel.md)
 - [menu-bar.md](specs/ui/menu-bar.md)

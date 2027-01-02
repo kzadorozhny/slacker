@@ -118,3 +118,4 @@ Every row has a matching kebab-case fixture in `crates/test/src/fixtures.rs` (re
 - [0015: Use the global hotkey for keyboard-driven active-editor corrections and inline AI rewrites](../../decisions/0015-hotkey-keyboard-correction-workflow.md)
 - [0016: Omit AI-disabled status indicators in the menu bar and Settings](../../decisions/0016-omit-ai-disabled-status-indicator.md)
 - [0017: Always use harper-core for live underlines and keep AI backends for on-demand rewrites](../../decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)
+- [0018: Use CGEventTap with Shift+Cmd+; and per-app passthrough for the global hotkey](../../decisions/0018-cgeventtap-shift-cmd-semicolon-hotkey.md)

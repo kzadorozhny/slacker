@@ -33,7 +33,7 @@ fn root_renders_title_and_status() {
         "expected heading 'Slacker' in rendered texts: {texts:?}"
     );
     assert!(
-        texts.iter().any(|line| line.contains("⌃⌥G")),
+        texts.iter().any(|line| line.contains("⇧⌘;")),
         "expected hotkey hint in rendered texts: {texts:?}"
     );
 
@@ -46,7 +46,7 @@ fn root_renders_title_and_status() {
         .0;
     let hint_pt = app
         .screen()
-        .span_style("text:⌃⌥G")
+        .span_style("text:⇧⌘;")
         .expect("read hint span style")
         .font_size
         .0;
@@ -88,7 +88,7 @@ fn app_passes_coretext_layout_contrast_a11y_and_render_work() {
     );
     let (light_hint_fg, _) = assert_text_contrast(
         app.screen(),
-        "text:⌃⌥G",
+        "text:⇧⌘;",
         "id:app-root",
         WCAG_AA_NORMAL,
         "EditorView Light status hint",
@@ -113,7 +113,7 @@ fn app_passes_coretext_layout_contrast_a11y_and_render_work() {
     );
     let (dark_hint_fg, _) = assert_text_contrast(
         app.screen(),
-        "text:⌃⌥G",
+        "text:⇧⌘;",
         "id:app-root",
         WCAG_AA_NORMAL,
         "EditorView Dark status hint",

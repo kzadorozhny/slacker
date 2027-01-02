@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use objc2_application_services::{AXError as RawAxError, AXTextMarkerRange, AXUIElement};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
-    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGKeyCode,
-    CGPreflightPostEventAccess,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGKeyCode, CGPreflightPostEventAccess,
 };
 
 use crate::ax::draft::{
@@ -46,6 +46,14 @@ const MAX_MENTION_DEPTH: usize = 8;
 /// Default maximum UTF-16 code units sent in one Unicode `CGEvent`.
 const DEFAULT_UNICODE_CHUNK_UNITS: usize = 20;
 
+/// Modifier flags that could still be held from a global hotkey chord.
+const HOTKEY_MODIFIER_MASK: CGEventFlags = CGEventFlags::from_bits_retain(
+    CGEventFlags::MaskShift.bits()
+        | CGEventFlags::MaskControl.bits()
+        | CGEventFlags::MaskAlternate.bits()
+        | CGEventFlags::MaskCommand.bits(),
+);
+
 /// Timing and chunking configuration for [`write_rich_draft`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CaretKeysConfig {
@@ -53,7 +61,7 @@ pub(crate) struct CaretKeysConfig {
     pub(crate) settle_timeout: Duration,
     /// Maximum wait for the composer's marker string to reflect an applied hunk.
     pub(crate) text_wait_timeout: Duration,
-    /// Maximum wait for Control/Option modifiers (from the hotkey) to be released.
+    /// Maximum wait for Shift/Control/Option/Command modifiers (from the hotkey) to be released.
     pub(crate) modifier_wait: Duration,
     /// Sleep interval while polling caret settle, text arrival, or modifiers.
     pub(crate) poll_interval: Duration,
@@ -180,6 +188,14 @@ impl AlignedText {
         }
         let prev_end = self.unit_to_marker[start - 1] + 1;
         let next_start = self.unit_to_marker[start];
+        if next_start < prev_end {
+            if marker_units.get(next_start) == Some(&PLACEHOLDER_UNIT) {
+                return Err(RichFallbackReason::EmbeddedObject {
+                    range: Some((next_start, next_start + 1)),
+                });
+            }
+            return Ok((next_start, next_start));
+        }
         if self.omitted_placeholders && contains_placeholder(marker_units, prev_end, next_start) {
             let pos = first_placeholder(marker_units, prev_end, next_start);
             return Err(RichFallbackReason::EmbeddedObject {
@@ -236,11 +252,19 @@ pub(crate) fn align_text_to_marker(
     if let Some(aligned) = try_align(&source_units, &marker_units, PlaceholderMode::Match) {
         return Ok(aligned);
     }
-    if marker_units.contains(&PLACEHOLDER_UNIT)
-        && let Some(aligned) =
+    if marker_units.contains(&PLACEHOLDER_UNIT) {
+        if let Some(aligned) =
             try_align(&source_units, &marker_units, PlaceholderMode::AllowOmitted)
-    {
-        return Ok(aligned);
+        {
+            return Ok(aligned);
+        }
+        if let Some(aligned) = try_align(
+            &source_units,
+            &marker_units,
+            PlaceholderMode::AllowLineBreakSubstituted,
+        ) {
+            return Ok(aligned);
+        }
     }
 
     let diff = first_utf16_diff(&source_units, &marker_units);
@@ -257,6 +281,14 @@ pub(crate) fn align_text_to_marker(
 enum PlaceholderMode {
     Match,
     AllowOmitted,
+    AllowLineBreakSubstituted,
+}
+
+fn count_leading_structural(units: &[u16], start: usize) -> usize {
+    units[start..]
+        .iter()
+        .take_while(|&&unit| is_structural_unit(unit))
+        .count()
 }
 
 fn try_align(
@@ -284,6 +316,25 @@ fn try_align(
                 skipped_placeholder = true;
                 mi += 1;
             }
+        } else if mode == PlaceholderMode::AllowLineBreakSubstituted
+            && marker_units.get(mi) == Some(&PLACEHOLDER_UNIT)
+        {
+            let ph_mi = mi;
+            skipped_placeholder = true;
+            while matches!(marker_units.get(mi), Some(&(PLACEHOLDER_UNIT | BOM_UNIT))) {
+                mi += 1;
+            }
+            let marker_breaks = count_leading_structural(marker_units, mi);
+            let source_breaks = count_leading_structural(source_units, si);
+            let consumed = source_breaks.saturating_sub(marker_breaks);
+            for _ in 0..consumed {
+                unit_to_marker.push(ph_mi);
+                si += 1;
+            }
+            if consumed > 0 {
+                content_end = mi;
+            }
+            continue;
         }
 
         match (source_units.get(si), marker_units.get(mi)) {
@@ -1084,12 +1135,12 @@ fn wait_for_modifiers_released(timeout: Duration, poll_interval: Duration) -> Re
     let deadline = Instant::now() + timeout;
     loop {
         let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
-        if !flags.intersects(CGEventFlags::MaskControl | CGEventFlags::MaskAlternate) {
+        if !flags.intersects(HOTKEY_MODIFIER_MASK) {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "control or option still held after {timeout:?}; not posting keys"
+                "modifier keys still held after {timeout:?}; not posting keys"
             ));
         }
         thread::sleep(poll_interval);
@@ -1112,6 +1163,11 @@ fn post_backspaces_and_unicode(
             let event = CGEvent::new_keyboard_event(source.as_deref(), KEY_BACKSPACE, key_down)
                 .ok_or_else(|| "CGEventCreateKeyboardEvent failed for Backspace".to_owned())?;
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::EventSourceUserData,
+                crate::hotkey::SYNTHETIC_EVENT_TAG,
+            );
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         }
     }
@@ -1121,6 +1177,11 @@ fn post_backspaces_and_unicode(
             let event = CGEvent::new_keyboard_event(source.as_deref(), 0, key_down)
                 .ok_or_else(|| "CGEventCreateKeyboardEvent failed for Unicode".to_owned())?;
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::EventSourceUserData,
+                crate::hotkey::SYNTHETIC_EVENT_TAG,
+            );
             // SAFETY: `chunk` holds `len` valid UTF-16 code units for the duration of the call.
             unsafe {
                 CGEvent::keyboard_set_unicode_string(Some(&event), len, chunk.as_ptr());
@@ -1589,6 +1650,114 @@ mod tests {
             RichFallbackReason::EmbeddedObject {
                 range: Some((3, 4))
             }
+        );
+    }
+
+    #[test]
+    fn aligns_and_plans_edits_when_ax_value_substitutes_line_breaks_for_emoji() {
+        for marker in [
+            "type somthing \u{FFFC} cute",
+            "type somthing \u{FEFF}\u{FFFC}\u{FEFF} cute",
+        ] {
+            let source = "type somthing \n\n cute";
+            let aligned = align_text_to_marker(source, marker)
+                .expect("synthetic \\n\\n around U+FFFC should align");
+            assert!(aligned.omitted_placeholders);
+
+            let snap = RichDraftSnapshot {
+                bundle_id: "com.tinyspeck.slackmacgap".to_owned(),
+                source_text: source.to_owned(),
+                marker_text: marker.to_owned(),
+                ax_value: Some(source.to_owned()),
+                mention_ranges: Vec::new(),
+                placeholder_ranges: collect_placeholder_ranges(marker),
+                structural_boundaries: collect_structural_boundaries(marker),
+            };
+
+            let before = plan_caret_keys_hunks(&snap, "type something \n\n cute")
+                .expect("edit before emoji should succeed");
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].start, 8);
+            assert_eq!(before[0].end, 8);
+            assert_eq!(before[0].delete_chars, 0);
+            assert_eq!(before[0].replacement, "e");
+
+            let after_marker_offset = marker.encode_utf16().count() - 4;
+            let after_snap = RichDraftSnapshot {
+                source_text: "type somthing \n\n cuet".to_owned(),
+                marker_text: marker.replace("cute", "cuet"),
+                ax_value: Some("type somthing \n\n cuet".to_owned()),
+                placeholder_ranges: collect_placeholder_ranges(&marker.replace("cute", "cuet")),
+                structural_boundaries: collect_structural_boundaries(
+                    &marker.replace("cute", "cuet"),
+                ),
+                ..snap.clone()
+            };
+            let after = plan_caret_keys_hunks(&after_snap, "type somthing \n\n cute")
+                .expect("edit after emoji should map past U+FFFC");
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].start, after_marker_offset + 2);
+            assert_eq!(after[0].end, after_marker_offset + 4);
+            assert_eq!(after[0].delete_chars, 2);
+            assert_eq!(after[0].replacement, "te");
+        }
+    }
+
+    #[test]
+    fn aligns_emoji_before_real_paragraph_break_and_trailing_emoji() {
+        let marker_para = "hi \u{FFFC}\nhello";
+        let source_para = "hi \n\n\nhello";
+        let aligned_para = align_text_to_marker(source_para, marker_para)
+            .expect("emoji followed by real paragraph break should align");
+        let para_units: Vec<u16> = marker_para.encode_utf16().collect();
+        assert!(aligned_para.omitted_placeholders);
+        assert_eq!(aligned_para.map_span(0, 2, &para_units), Ok((0, 2)));
+        assert_eq!(aligned_para.map_span(6, 11, &para_units), Ok((5, 10)));
+
+        let marker_trailing = "type somthing \u{FFFC}";
+        let source_trailing = "type somthing \n\n";
+        let aligned_trailing = align_text_to_marker(source_trailing, marker_trailing)
+            .expect("trailing emoji should align");
+        let trailing_units: Vec<u16> = marker_trailing.encode_utf16().collect();
+        assert_eq!(
+            aligned_trailing.map_span(
+                source_trailing.len(),
+                source_trailing.len(),
+                &trailing_units
+            ),
+            Ok((trailing_units.len(), trailing_units.len())),
+            "end-of-draft content_end must remain past trailing U+FFFC"
+        );
+    }
+
+    #[test]
+    fn refuses_edits_inside_substituted_placeholder_and_stray_line_breaks() {
+        let source = "type somthing \n\n cute";
+        let marker = "type somthing \u{FFFC} cute";
+        let snap = RichDraftSnapshot {
+            bundle_id: "com.tinyspeck.slackmacgap".to_owned(),
+            source_text: source.to_owned(),
+            marker_text: marker.to_owned(),
+            ax_value: Some(source.to_owned()),
+            mention_ranges: Vec::new(),
+            placeholder_ranges: collect_placeholder_ranges(marker),
+            structural_boundaries: collect_structural_boundaries(marker),
+        };
+
+        let insert_inside = plan_caret_keys_hunks(&snap, "type somthing \nx\n cute")
+            .expect_err("inserting inside substituted \\n\\n span must be refused");
+        assert_eq!(
+            insert_inside,
+            RichFallbackReason::EmbeddedObject {
+                range: Some((14, 15))
+            }
+        );
+
+        let stray = align_text_to_marker("hello\n\nworld", "hello world")
+            .expect_err("stray \\n mismatch without U+FFFC must fail alignment");
+        assert!(
+            matches!(stray, RichFallbackReason::MarkerOrFocusFailed { .. }),
+            "unexpected error: {stray:?}"
         );
     }
 }

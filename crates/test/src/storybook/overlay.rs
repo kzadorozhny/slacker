@@ -188,7 +188,7 @@ pub enum OverlayInteractionMode {
     #[default]
     Pointer,
     /// Interactive keyboard-driven correction simulation (`Left`/`Right`, `Up`/`Down`,
-    /// `Enter`, `Backspace`/`Delete`, `Esc`, and `⌃⌥G` re-trigger/reset).
+    /// `Enter`, `Backspace`/`Delete`, `Esc`, and `⇧⌘;` re-trigger/reset).
     Hotkey,
 }
 
@@ -1570,9 +1570,9 @@ fn hotkey_reset_button_label(state: &OverlayPreviewState) -> &'static str {
     if state.is_popup_open() {
         "Reset"
     } else if state.has_remaining_spans() {
-        "Hotkey ⌃⌥G"
+        "Hotkey ⇧⌘;"
     } else {
-        "Reset ⌃⌥G"
+        "Reset ⇧⌘;"
     }
 }
 
@@ -1580,7 +1580,7 @@ fn hotkey_reset_button(
     state: Signal<OverlayPreviewState>,
     font_size: Signal<f32>,
 ) -> impl IntoElement {
-    on_key_with("ctrl+alt+g", hotkey_key_options(), move |_| {
+    on_key_with("cmd+shift+;", hotkey_key_options(), move |_| {
         state.update(OverlayPreviewState::trigger_hotkey_or_reset);
     });
     button()
@@ -1597,9 +1597,7 @@ fn hotkey_reset_button(
                 }
             })))
         })
-        .accessibility_hint(
-            "Press Ctrl+Option+G to re-open the active issue or reset resolved spans",
-        )
+        .accessibility_hint("Press Shift+Cmd+; to re-open the active issue or reset resolved spans")
         .on_press(move || {
             state.update(|s| {
                 if !s.is_popup_open() && s.has_remaining_spans() {
