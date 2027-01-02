@@ -480,6 +480,25 @@ impl StatusMenu {
         self.rebuild_now();
     }
 
+    /// Reloads preferences, refreshes Accessibility trust and AI backend state,
+    /// updates the status icon, and rebuilds the menu.
+    pub(crate) fn refresh_from_prefs(&self) {
+        let (trust, callback, effective) = {
+            let mut controller = self.controller.borrow_mut();
+            let (trust, changed) = controller.refresh_trust();
+            controller.refresh_backend_state();
+            let callback = changed
+                .then(|| controller.hooks.on_trust_change.as_ref().map(Rc::clone))
+                .flatten();
+            (trust, callback, controller.effective_state())
+        };
+        if let Some(callback) = callback {
+            callback(trust);
+        }
+        self.flash.set_default_icon(effective.icon_appearance());
+        self.rebuild_now();
+    }
+
     /// Re-checks Accessibility trust immediately and updates the menu.
     #[expect(
         dead_code,

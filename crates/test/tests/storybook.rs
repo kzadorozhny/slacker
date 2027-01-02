@@ -184,7 +184,7 @@ fn storybook_logs_all_host_actions_and_clears_log() {
 
     app.press("role:tab[Model / Backend]")
         .expect("switch Settings tab inside preview stage");
-    app.wait_for(SettingsSection::ModelBackend.placeholder_heading())
+    app.wait_for("AI Provider")
         .expect("expected Settings Model / Backend pane rendered");
     app.wait_for(SETTINGS_POST_SECTION_CHANGED)
         .expect("expected settings.section_changed logged");

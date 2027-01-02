@@ -16,7 +16,9 @@ use nsh_core::{
 use serde_json::{Value as JsonValue, json};
 use slacker_ui::{
     EditorView, FIX_PANEL_POST_APPLY, FIX_PANEL_POST_COPY, FIX_PANEL_POST_DISMISS,
-    FIX_PANEL_POST_IGNORE, FixPanelView, SETTINGS_POST_SECTION_CHANGED, SettingsView,
+    FIX_PANEL_POST_IGNORE, FixPanelView, SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
+    SETTINGS_POST_RECHECK_CLAUDE, SETTINGS_POST_SECTION_CHANGED, SETTINGS_POST_SET_AI_BACKEND,
+    SettingsView,
 };
 
 use crate::lint::viewport;
@@ -72,6 +74,9 @@ pub fn harness_capabilities() -> Capabilities {
             FIX_PANEL_POST_DISMISS,
             FIX_PANEL_POST_IGNORE,
             SETTINGS_POST_SECTION_CHANGED,
+            SETTINGS_POST_SET_AI_BACKEND,
+            SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
+            SETTINGS_POST_RECHECK_CLAUDE,
         ]
     });
     Capabilities::from_json(&grants)
@@ -220,13 +225,13 @@ mod tests {
             SettingsSection::ModelBackend.to_json(),
         )
         .expect("send settings.select_section payload");
-        app.wait_for(SettingsSection::ModelBackend.placeholder_heading())
-            .expect("expected SettingsView pane after switching via harness.show");
+        app.wait_for("AI Provider")
+            .expect("expected SettingsView Model / Backend pane after switching via harness.show");
 
         app.send_host_event(HARNESS_EVENT_SHOW, json!({ "view": "nonexistent" }))
             .expect("send ignored harness.show event");
         assert!(
-            app.shows(SettingsSection::ModelBackend.placeholder_heading()),
+            app.shows("AI Provider"),
             "expected unknown harness.show view to leave current view mounted"
         );
 

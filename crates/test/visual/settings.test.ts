@@ -23,7 +23,7 @@ const SECTIONS: SectionSpec[] = [
     id: "model-backend",
     title: "Model / Backend",
     tabTestId: "settings-tab-model-backend",
-    placeholderHeading: "Model backend settings plug in here",
+    placeholderHeading: "AI Provider",
   },
   {
     id: "apps-permissions",
@@ -106,4 +106,47 @@ test("settings supports keyboard arrow navigation across all sections", async ()
   await app.keyboard.press("down");
   await app.waitFor(SECTIONS[0].placeholderHeading);
   assertSettingsA11y(app.accessibility() as A11yNode | null, SECTIONS[0]);
+});
+
+test("model-backend pane handles sync state and unavailable providers cleanly", async () => {
+  for (const scheme of ["light", "dark"] as Scheme[]) {
+    const app = await open("..", {
+      width: 680,
+      height: 460,
+      colorScheme: scheme,
+      platform: "macos",
+    });
+
+    await app.host.send("harness.show", { view: "settings" });
+    await app.host.send("settings.select_section", { section: "model-backend" });
+    await app.host.send("settings.sync_state", {
+      modelBackend: {
+        selected: "apple_intelligence",
+        appleIntelligence: {
+          available: false,
+          status: "Unavailable",
+          detail: "Apple Intelligence is not enabled in System Settings",
+        },
+        claude: {
+          configured: false,
+          status: "Not configured",
+          detail: "missing env.ANTHROPIC_BASE_URL in ~/.claude/settings.json",
+        },
+      },
+    });
+    await app.waitFor("Not configured");
+
+    await app.press("id:settings-backend-claude");
+    await app.press("id:settings-open-apple-intelligence-settings");
+    await app.press("id:settings-claude-recheck");
+
+    assertCleanLayoutTree(
+      app.layoutTree() as LayoutNode[],
+      "settings-root",
+      680,
+      460,
+      `model-backend-unavailable-${scheme}`,
+    );
+    await app.screenshot(`artifacts/settings-model-backend-unavailable-${scheme}.png`);
+  }
 });

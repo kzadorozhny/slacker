@@ -16,3 +16,6 @@ mod soft_ignore;
 mod writeback;
 
 pub(crate) use coordinator::ActiveEditorCoordinator;
+pub(crate) use engine::{
+    CachedParagraph, CheckFuture, CheckParagraphFuture, ParagraphSpan, TextChecker,
+};

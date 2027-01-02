@@ -75,11 +75,30 @@ impl std::error::Error for AppleIntelligenceError {}
 
 /// Returns `true` when Apple Intelligence is available for content transforms.
 pub(crate) fn is_available() -> bool {
-    SystemLanguageModel::with_use_case(
+    availability_detail().is_ok()
+}
+
+/// Returns `Ok(())` when on-device Apple Intelligence is available, or a
+/// user-facing explanation of why it is currently unavailable.
+pub(crate) fn availability_detail() -> Result<(), String> {
+    let model = SystemLanguageModel::with_use_case(
         UseCase::General,
         Guardrails::PermissiveContentTransformations,
     )
-    .is_ok_and(|model| model.is_available())
+    .map_err(|err| format_availability_error(&err))?;
+    map_availability(model.availability()).map_err(|err| match err {
+        AppleIntelligenceError::Unavailable(reason) => reason,
+        other => other.to_string(),
+    })
+}
+
+fn format_availability_error(err: &FMError) -> String {
+    let msg = err.message().trim();
+    if msg.is_empty() {
+        String::from("on-device model is unavailable")
+    } else {
+        msg.to_owned()
+    }
 }
 
 /// Best-effort prewarm of the on-device model to reduce first-check latency.
@@ -488,6 +507,28 @@ mod tests {
                 "unexpected label for {reason:?}"
             );
         }
+        assert_eq!(
+            map_availability(Availability::Unavailable(Unavailability::DeviceNotEligible))
+                .expect_err("not eligible")
+                .to_string(),
+            "apple intelligence unavailable: device is not eligible for Apple Intelligence"
+        );
+        assert_eq!(
+            map_availability(Availability::Unavailable(
+                Unavailability::AppleIntelligenceNotEnabled
+            ))
+            .expect_err("not enabled")
+            .to_string(),
+            "apple intelligence unavailable: Apple Intelligence is not enabled in System Settings"
+        );
+        assert_eq!(
+            format_availability_error(&FMError::AssetsUnavailable("  ".into())),
+            "on-device model is unavailable"
+        );
+        assert_eq!(
+            format_availability_error(&FMError::AssetsUnavailable("  downloading ".into())),
+            "downloading"
+        );
     }
 
     #[test]

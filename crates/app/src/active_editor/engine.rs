@@ -51,6 +51,18 @@ pub(crate) struct SuggestionSpan {
     pub(crate) end_utf16: usize,
     pub(crate) original: String,
     pub(crate) replacement: String,
+    pub(crate) alternatives: Vec<String>,
+    pub(crate) category: UnderlineCategory,
+}
+
+/// Localized edit suggestion anchored in paragraph-local UTF-16 offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParagraphSpan {
+    pub(crate) start_utf16: usize,
+    pub(crate) end_utf16: usize,
+    pub(crate) original: String,
+    pub(crate) replacement: String,
+    pub(crate) alternatives: Vec<String>,
     pub(crate) category: UnderlineCategory,
 }
 
@@ -171,9 +183,22 @@ pub(crate) enum ObserverEvent {
 pub(crate) type CheckFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Correction, FixError>> + Send + 'a>>;
 
+/// Boxed `Send` future returned by [`TextChecker::check_paragraph`].
+pub(crate) type CheckParagraphFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<CachedParagraph, FixError>> + Send + 'a>>;
+
 /// Async text-checking backend abstracted so unit tests can inject controllable fakes.
 pub(crate) trait TextChecker: Send + Sync {
     fn check<'a>(&'a self, text: &'a str) -> CheckFuture<'a>;
+
+    fn check_paragraph<'a>(&'a self, text: &'a str) -> CheckParagraphFuture<'a> {
+        let original = text.to_owned();
+        let fut = self.check(text);
+        Box::pin(async move {
+            let correction = fut.await?;
+            Ok(CachedParagraph::from_correction(&original, correction))
+        })
+    }
 }
 
 impl TextChecker for FixBackend {
@@ -185,8 +210,42 @@ impl TextChecker for FixBackend {
 /// Cached correction result for a single paragraph string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CachedParagraph {
-    pub(crate) corrected: String,
-    pub(crate) large_rewrite: bool,
+    pub(crate) spans: Vec<ParagraphSpan>,
+    pub(crate) large_rewrite: Option<String>,
+}
+
+impl CachedParagraph {
+    /// Builds a [`CachedParagraph`] by diffing a full-paragraph [`Correction`] against `original`.
+    pub(crate) fn from_correction(original: &str, correction: Correction) -> Self {
+        let spans = if original == correction.text {
+            Vec::new()
+        } else {
+            let orig_units: Vec<u16> = original.encode_utf16().collect();
+            word_edits(original, &correction.text)
+                .into_iter()
+                .filter_map(|edit| {
+                    let orig_slice = utf16_slice(&orig_units, edit.start, edit.end);
+                    if orig_slice == edit.replacement {
+                        return None;
+                    }
+                    let category = classify_suggestion_category(&orig_slice, &edit.replacement);
+                    Some(ParagraphSpan {
+                        start_utf16: edit.start,
+                        end_utf16: edit.end,
+                        original: orig_slice,
+                        replacement: edit.replacement,
+                        alternatives: Vec::new(),
+                        category,
+                    })
+                })
+                .collect()
+        };
+        let large_rewrite = correction.large_rewrite.then_some(correction.text);
+        Self {
+            spans,
+            large_rewrite,
+        }
+    }
 }
 
 /// Bounded FIFO cache mapping unchanged paragraph text to its last correction.
@@ -236,6 +295,7 @@ impl ParagraphCache {
         self.entries.insert(paragraph, value);
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -249,6 +309,7 @@ impl ParagraphCache {
 
 /// Maps per-paragraph original/corrected pairs into localized UTF-16 [`SuggestionSpan`]s
 /// anchored against `paragraphs.join("\n")`.
+#[cfg(test)]
 pub(crate) fn diff_paragraph_suggestions(
     paragraphs: &[String],
     corrected_paragraphs: &[String],
@@ -276,6 +337,7 @@ pub(crate) fn diff_paragraph_suggestions(
                 end_utf16: joined_offset(&lengths, paragraph_index, edit.end),
                 original: orig_slice,
                 replacement: edit.replacement,
+                alternatives: Vec::new(),
                 category,
             });
         }
@@ -287,6 +349,7 @@ enum EngineCommand {
     DraftObserved(DraftSnapshot),
     FocusCleared,
     Preparing(AppInstance),
+    #[cfg(test)]
     SetChecker(Option<Arc<dyn TextChecker>>),
 }
 
@@ -345,6 +408,7 @@ impl ActiveEditorEngine {
 
     /// Swaps or disables the active checker, cancels in-flight checks, clears the
     /// paragraph cache, and emits [`ObserverEvent::Cleared`] when disabled.
+    #[cfg(test)]
     pub(crate) fn set_checker(&self, checker: Option<Arc<dyn TextChecker>>) {
         let _ = self.cmd_tx.send(EngineCommand::SetChecker(checker));
     }
@@ -437,6 +501,7 @@ impl Coordinator {
             EngineCommand::Preparing(app) => {
                 let _ = self.event_tx.send(ObserverEvent::Preparing(app));
             }
+            #[cfg(test)]
             EngineCommand::SetChecker(checker) => {
                 self.generation = self.generation.wrapping_add(1);
                 self.cancel_in_flight();
@@ -503,15 +568,9 @@ impl Coordinator {
         let task = tokio::spawn(async move {
             let mut results = Vec::with_capacity(uncached.len());
             for paragraph in uncached {
-                match checker.check(&paragraph).await {
-                    Ok(correction) => {
-                        results.push((
-                            paragraph,
-                            CachedParagraph {
-                                corrected: correction.text,
-                                large_rewrite: correction.large_rewrite,
-                            },
-                        ));
+                match checker.check_paragraph(&paragraph).await {
+                    Ok(cached) => {
+                        results.push((paragraph, cached));
                     }
                     Err(error) => {
                         let _ = done_tx.send(CheckCompletion {
@@ -554,27 +613,40 @@ impl Coordinator {
     }
 
     fn emit_snapshot_from_cache(&mut self, draft: DraftSnapshot) {
+        let lengths = paragraph_lengths(&draft.paragraphs);
         let mut any_large_rewrite = false;
-        let corrected_paragraphs: Vec<String> = draft
-            .paragraphs
-            .iter()
-            .map(|paragraph| {
-                if paragraph.trim().is_empty() {
-                    return paragraph.clone();
-                }
-                if let Some(cached) = self.cache.get(paragraph) {
-                    if cached.large_rewrite {
-                        any_large_rewrite = true;
-                    }
-                    cached.corrected.clone()
-                } else {
-                    paragraph.clone()
-                }
-            })
-            .collect();
+        let mut suggestions = Vec::new();
+        let mut rewritten_paragraphs = Vec::with_capacity(draft.paragraphs.len());
 
-        let large_rewrite = any_large_rewrite.then(|| corrected_paragraphs.join("\n"));
-        let suggestions = diff_paragraph_suggestions(&draft.paragraphs, &corrected_paragraphs);
+        for (paragraph_index, paragraph) in draft.paragraphs.iter().enumerate() {
+            if paragraph.trim().is_empty() {
+                rewritten_paragraphs.push(paragraph.as_str());
+                continue;
+            }
+            if let Some(cached) = self.cache.get(paragraph) {
+                if let Some(rewritten) = cached.large_rewrite.as_deref() {
+                    any_large_rewrite = true;
+                    rewritten_paragraphs.push(rewritten);
+                } else {
+                    rewritten_paragraphs.push(paragraph.as_str());
+                }
+                for span in &cached.spans {
+                    suggestions.push(SuggestionSpan {
+                        paragraph_index,
+                        start_utf16: joined_offset(&lengths, paragraph_index, span.start_utf16),
+                        end_utf16: joined_offset(&lengths, paragraph_index, span.end_utf16),
+                        original: span.original.clone(),
+                        replacement: span.replacement.clone(),
+                        alternatives: span.alternatives.clone(),
+                        category: span.category,
+                    });
+                }
+            } else {
+                rewritten_paragraphs.push(paragraph.as_str());
+            }
+        }
+
+        let large_rewrite = any_large_rewrite.then(|| rewritten_paragraphs.join("\n"));
         self.last_checked = Some((draft.app.clone(), draft.field_id, draft.full_text.clone()));
 
         let snapshot = SuggestionSnapshot {
@@ -934,22 +1006,22 @@ mod tests {
         cache.insert(
             String::from("a"),
             CachedParagraph {
-                corrected: String::from("A"),
-                large_rewrite: false,
+                spans: Vec::new(),
+                large_rewrite: None,
             },
         );
         cache.insert(
             String::from("b"),
             CachedParagraph {
-                corrected: String::from("B"),
-                large_rewrite: false,
+                spans: Vec::new(),
+                large_rewrite: None,
             },
         );
         cache.insert(
             String::from("c"),
             CachedParagraph {
-                corrected: String::from("C"),
-                large_rewrite: false,
+                spans: Vec::new(),
+                large_rewrite: None,
             },
         );
         assert_eq!(cache.len(), 2, "cache should respect capacity");
@@ -984,6 +1056,7 @@ mod tests {
                     end_utf16: 6,
                     original: String::from("teh"),
                     replacement: String::from("the"),
+                    alternatives: Vec::new(),
                     category: UnderlineCategory::Spelling,
                 },
                 SuggestionSpan {
@@ -992,6 +1065,7 @@ mod tests {
                     end_utf16: 18,
                     original: String::from("plz"),
                     replacement: String::from("please"),
+                    alternatives: Vec::new(),
                     category: UnderlineCategory::Spelling,
                 },
             ],

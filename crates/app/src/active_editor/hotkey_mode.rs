@@ -397,6 +397,7 @@ pub(crate) fn advance_snapshot_after_apply(
                     end_utf16: end,
                     original: span.original.clone(),
                     replacement: span.replacement.clone(),
+                    alternatives: span.alternatives.clone(),
                     category: span.category,
                 })
             } else {
@@ -957,6 +958,7 @@ mod tests {
             end_utf16: end,
             original: orig.to_owned(),
             replacement: repl.to_owned(),
+            alternatives: Vec::new(),
             category: UnderlineCategory::Spelling,
         }
     }

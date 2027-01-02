@@ -17,6 +17,9 @@ use objc2_foundation::{NSBundle, NSError, NSString, NSURL};
 /// System Settings deep link for Privacy & Security → Accessibility.
 pub(crate) const ACCESSIBILITY_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+/// System Settings deep link for Apple Intelligence & Siri.
+pub(crate) const APPLE_INTELLIGENCE_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.Siri-Settings.extension";
 
 /// Required URL scheme prefix for System Settings deep links.
 const SYSTEM_SETTINGS_URL_PREFIX: &str = "x-apple.systempreferences:";
@@ -201,6 +204,15 @@ pub(crate) fn current_bundle_id() -> Option<String> {
 /// Returns [`SystemError`] if the URL is invalid or `NSWorkspace` fails to open it.
 pub(crate) fn open_accessibility_settings() -> Result<(), SystemError> {
     open_system_settings_url(ACCESSIBILITY_SETTINGS_URL)
+}
+
+/// Opens macOS System Settings to Apple Intelligence & Siri.
+///
+/// # Errors
+///
+/// Returns [`SystemError`] if the URL is invalid or `NSWorkspace` fails to open it.
+pub(crate) fn open_apple_intelligence_settings() -> Result<(), SystemError> {
+    open_system_settings_url(APPLE_INTELLIGENCE_SETTINGS_URL)
 }
 
 /// Opens System Settings using a validated `x-apple.systempreferences:` URL via `NSWorkspace`.
@@ -481,9 +493,9 @@ fn build_launch_at_login_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCESSIBILITY_SETTINGS_URL, LaunchAtLoginStatus, SystemError, TccExit,
-        build_launch_at_login_error, check_tcc_output, map_sm_status, normalize_bundle_id,
-        tcc_reset_command_args, validate_system_settings_url,
+        ACCESSIBILITY_SETTINGS_URL, APPLE_INTELLIGENCE_SETTINGS_URL, LaunchAtLoginStatus,
+        SystemError, TccExit, build_launch_at_login_error, check_tcc_output, map_sm_status,
+        normalize_bundle_id, tcc_reset_command_args, validate_system_settings_url,
     };
 
     #[test]
@@ -499,6 +511,14 @@ mod tests {
         assert_eq!(
             validate_system_settings_url(&format!("  {ACCESSIBILITY_SETTINGS_URL}\n")),
             Ok(ACCESSIBILITY_SETTINGS_URL)
+        );
+        assert_eq!(
+            validate_system_settings_url(APPLE_INTELLIGENCE_SETTINGS_URL),
+            Ok(APPLE_INTELLIGENCE_SETTINGS_URL)
+        );
+        assert_eq!(
+            APPLE_INTELLIGENCE_SETTINGS_URL,
+            "x-apple.systempreferences:com.apple.Siri-Settings.extension"
         );
     }
 

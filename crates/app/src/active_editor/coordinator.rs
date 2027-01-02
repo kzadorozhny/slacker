@@ -17,8 +17,9 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
 use slacker_ui::{
-    FallbackReason, FixPanelContent, FixPanelPayload, HighlightsAvailability, SuggestionBadge,
-    SuggestionContent, SuggestionVariantsContent,
+    DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
+    HighlightsAvailability, MAX_DICTIONARY_CHOICES, SuggestionBadge, SuggestionContent,
+    SuggestionVariantsContent, UnderlineCategory,
 };
 use tokio::{
     runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle},
@@ -42,8 +43,8 @@ use crate::{
         overlay::{OverlayWindowInfo, UnderlineOverlay, offset_mode_for_snapshot},
         soft_ignore::SoftIgnoreTracker,
         writeback::{
-            WritebackRequest, WritebackResult, apply_utf16_replacement, execute_writeback,
-            large_rewrite_fallback, read_live_draft_state, stale_text_fallback,
+            RewriteGuard, WritebackRequest, WritebackResult, apply_utf16_replacement,
+            execute_writeback, large_rewrite_fallback, read_live_draft_state, stale_text_fallback,
         },
     },
     ax::{
@@ -178,6 +179,36 @@ pub(crate) fn build_panel_payload_for_span(
     ai_backend: Option<BackendKind>,
     extra_ai_variants: &[String],
 ) -> FixPanelPayload {
+    if span.category == UnderlineCategory::Spelling
+        && !span.alternatives.is_empty()
+        && is_single_word(&span.original)
+        && is_single_word(&span.replacement)
+        && span.alternatives.iter().all(|alt| is_single_word(alt))
+    {
+        let mut choices =
+            Vec::with_capacity((1 + span.alternatives.len()).min(MAX_DICTIONARY_CHOICES));
+        choices.push(span.replacement.clone());
+        for alt in &span.alternatives {
+            if choices.len() >= MAX_DICTIONARY_CHOICES {
+                break;
+            }
+            if !choices.iter().any(|existing| existing == alt) {
+                choices.push(alt.clone());
+            }
+        }
+        if choices.len() > 1 {
+            return FixPanelPayload::DictionaryChoices(DictionaryChoicesContent {
+                paragraph_index: span.paragraph_index,
+                span_index,
+                start_utf16: span.start_utf16,
+                end_utf16: span.end_utf16,
+                original: span.original.clone(),
+                choices,
+                explanation: DictionaryChoicesContent::default_explanation(&span.original),
+                detail: None,
+            });
+        }
+    }
     let primary = build_suggestion_content(span_index, span);
     if let Some(backend) = ai_backend
         && (!extra_ai_variants.is_empty() || is_sentence_or_selection_rewrite(span))
@@ -340,7 +371,7 @@ pub(crate) struct ActiveEditorCoordinator {
     hover_dismiss_gen: Cell<u64>,
     soft_ignores: RefCell<SoftIgnoreTracker>,
     ai_backend: Cell<Option<BackendKind>>,
-    checker: RefCell<Option<Arc<dyn TextChecker>>>,
+    ai_rewriter: RefCell<Option<Arc<FixBackend>>>,
     runtime_handle: RuntimeHandle,
     hotkey_session: RefCell<HotkeySession>,
     hotkey_tap: RefCell<Option<HotkeyKeyTap>>,
@@ -376,9 +407,10 @@ impl ActiveEditorCoordinator {
 
         let runtime = RuntimeBuilder::new_current_thread().enable_all().build()?;
         let runtime_handle = runtime.handle().clone();
-        let checker = activate_checker(ai_backend);
+        let live_checker: Arc<dyn TextChecker> = Arc::new(crate::harper::HarperChecker::new());
+        let ai_rewriter = activate_ai_backend(ai_backend);
         let (engine, mut event_rx) =
-            ActiveEditorEngine::new(checker.clone(), DEFAULT_DEBOUNCE, runtime.handle());
+            ActiveEditorEngine::new(Some(live_checker), DEFAULT_DEBOUNCE, runtime.handle());
 
         let id = NEXT_COORDINATOR_ID.fetch_add(1, Ordering::Relaxed);
         let forwarder_task = runtime.handle().spawn(async move {
@@ -426,7 +458,7 @@ impl ActiveEditorCoordinator {
             hover_dismiss_gen: Cell::new(0),
             soft_ignores: RefCell::new(SoftIgnoreTracker::new()),
             ai_backend: Cell::new(ai_backend),
-            checker: RefCell::new(checker),
+            ai_rewriter: RefCell::new(ai_rewriter),
             runtime_handle,
             hotkey_session: RefCell::new(HotkeySession::new()),
             hotkey_tap: RefCell::new(None),
@@ -445,28 +477,25 @@ impl ActiveEditorCoordinator {
         Ok(coord)
     }
 
-    /// Switches the active AI backend (`None`, `Claude`, or `AppleIntelligence`) per ADR 0012.
-    #[expect(dead_code, reason = "wired into Settings backend selector")]
+    /// Switches the optional AI rewrite backend (`None`, `Claude`, or `AppleIntelligence`)
+    /// without disrupting live offline Harper checking (ADR 0012, ADR 0017).
     pub(crate) fn set_ai_backend(&self, backend: Option<BackendKind>) {
         if self.ai_backend.replace(backend) == backend {
             return;
         }
-        let checker = activate_checker(backend);
-        (*self.checker.borrow_mut()).clone_from(&checker);
-        self.exit_hotkey_mode();
-        if backend.is_none() {
-            self.overlay.borrow_mut().clear();
-            self.status_menu
-                .set_highlights_availability(HighlightsAvailability::Available);
+        *self.ai_rewriter.borrow_mut() = activate_ai_backend(backend);
+        if backend.is_none()
+            && (self.ai_rewrite_task.borrow().is_some()
+                || self.active_rewrite_context.borrow().is_some())
+        {
+            self.exit_hotkey_mode();
             self.fix_panel.hide();
-            self.active_snapshot.borrow_mut().take();
             let _ = self
                 .trigger_state
                 .borrow_mut()
                 .on_dismiss(DismissCause::CloseButton);
             self.cancel_hover_dismiss();
         }
-        self.observer.borrow().set_checker(checker);
     }
 
     /// Updates the active fix-panel trigger/dismissal mode (`Hover` or `RightClick`).
@@ -1036,12 +1065,10 @@ impl ActiveEditorCoordinator {
     }
 
     fn start_inline_ai_rewrite(self: &Rc<Self>, request: InlineRewriteRequest) {
-        let Some(checker) = self.checker.borrow().as_ref().map(Arc::clone) else {
+        let Some(rewriter) = self.ai_rewriter.borrow().as_ref().map(Arc::clone) else {
             return;
         };
-        let Some(backend) = self.ai_backend.get() else {
-            return;
-        };
+        let backend = rewriter.kind();
         let generation = self.rewrite_gen.get().wrapping_add(1);
         self.rewrite_gen.set(generation);
         if let Some(prev) = self.ai_rewrite_task.borrow_mut().take() {
@@ -1054,7 +1081,7 @@ impl ActiveEditorCoordinator {
 
         let coord_id = self.id;
         let task = self.runtime_handle.spawn(async move {
-            let outcome = checker.check(&request.text).await;
+            let outcome = rewriter.fix(&request.text).await;
             let completion = InlineRewriteCompletion {
                 generation,
                 request,
@@ -1538,6 +1565,7 @@ impl ActiveEditorCoordinator {
             kind: target_kind,
             checked_text,
             corrected_text: corrected_text.clone(),
+            rewrite_guard: RewriteGuard::UserConfirmed,
         };
         // Pause key interception synchronously so caret_keys synthetic backspaces pass through.
         self.set_hotkey_tap_mode(InterceptMode::Paused);
@@ -1732,10 +1760,12 @@ impl Drop for ActiveEditorCoordinator {
     }
 }
 
-fn activate_checker(backend: Option<BackendKind>) -> Option<Arc<dyn TextChecker>> {
-    let kind = backend?;
-    let checker: Arc<dyn TextChecker> = Arc::new(FixBackend::activate(kind));
-    Some(checker)
+fn activate_ai_backend(backend: Option<BackendKind>) -> Option<Arc<FixBackend>> {
+    backend.map(|kind| Arc::new(FixBackend::activate(kind)))
+}
+
+fn is_single_word(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_whitespace)
 }
 
 fn strategy_for_instance(app: &AppInstance) -> BoundsStrategy {
@@ -1768,8 +1798,6 @@ const fn panel_rect_from_ns(rect: objc2_foundation::NSRect) -> PanelRect {
 
 #[cfg(test)]
 mod tests {
-    use slacker_ui::UnderlineCategory;
-
     use crate::ax::AppInstance;
 
     use super::*;
@@ -1793,6 +1821,7 @@ mod tests {
                 end_utf16: 3,
                 original: String::from("teh"),
                 replacement: String::from("the"),
+                alternatives: Vec::new(),
                 category: UnderlineCategory::Spelling,
             }],
             large_rewrite: large_rewrite.map(str::to_owned),
@@ -2009,6 +2038,7 @@ mod tests {
             end_utf16: 15,
             original: String::from("teh"),
             replacement: String::from("the"),
+            alternatives: Vec::new(),
             category: UnderlineCategory::Spelling,
         };
         let content = build_suggestion_content(3, &span);
@@ -2032,6 +2062,7 @@ mod tests {
             end_utf16: 3,
             original: String::from("teh"),
             replacement: String::from("the"),
+            alternatives: Vec::new(),
             category: UnderlineCategory::Spelling,
         };
         let sentence = SuggestionSpan {
@@ -2040,6 +2071,7 @@ mod tests {
             end_utf16: 24,
             original: String::from("this sentence are broken"),
             replacement: String::from("this sentence is fixed"),
+            alternatives: Vec::new(),
             category: UnderlineCategory::Clarity,
         };
 
@@ -2170,6 +2202,83 @@ mod tests {
             resolve_apply_fallback_anchor(None, None),
             DEFAULT_ANCHOR,
             "falls back to DEFAULT_ANCHOR when neither span nor field frame exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn harper_runs_always_and_ai_backend_is_optional_for_rewrites() {
+        assert!(
+            activate_ai_backend(None).is_none(),
+            "ai_rewriter must be None when aiBackend is unset (ADR 0017)"
+        );
+        assert!(
+            activate_ai_backend(Some(BackendKind::Claude)).is_some(),
+            "ai_rewriter activates FixBackend when Claude is selected"
+        );
+        let harper = crate::harper::HarperChecker::new();
+        let cached = harper
+            .check_paragraph("teh cat")
+            .await
+            .expect("local Harper checker must succeed");
+        assert!(
+            !cached.spans.is_empty(),
+            "local Harper checker must detect 'teh'"
+        );
+        assert_eq!(
+            cached.large_rewrite, None,
+            "local Harper checker never emits AI large_rewrite"
+        );
+    }
+
+    #[test]
+    fn builds_dictionary_choices_for_multi_option_spelling_span() {
+        let multi = SuggestionSpan {
+            paragraph_index: 0,
+            start_utf16: 0,
+            end_utf16: 3,
+            original: String::from("teh"),
+            replacement: String::from("the"),
+            alternatives: vec![String::from("ten"), String::from("tea")],
+            category: UnderlineCategory::Spelling,
+        };
+        match build_panel_payload_for_span(0, &multi, None, &[]) {
+            FixPanelPayload::DictionaryChoices(dict) => {
+                assert_eq!(dict.original, "teh", "original word preserved");
+                assert_eq!(
+                    dict.choices,
+                    vec![
+                        String::from("the"),
+                        String::from("ten"),
+                        String::from("tea"),
+                    ],
+                    "primary replacement and alternatives ordered cleanly"
+                );
+            }
+            other => panic!("expected DictionaryChoices, got {other:?}"),
+        }
+
+        let single = SuggestionSpan {
+            alternatives: Vec::new(),
+            ..multi.clone()
+        };
+        assert!(
+            matches!(
+                build_panel_payload_for_span(0, &single, None, &[]),
+                FixPanelPayload::Suggestion(_)
+            ),
+            "single spelling option stays Suggestion"
+        );
+
+        let grammar = SuggestionSpan {
+            category: UnderlineCategory::Grammar,
+            ..multi
+        };
+        assert!(
+            matches!(
+                build_panel_payload_for_span(0, &grammar, None, &[]),
+                FixPanelPayload::Suggestion(_)
+            ),
+            "non-spelling multi-option span stays Suggestion"
         );
     }
 }

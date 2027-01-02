@@ -18,6 +18,15 @@ use crate::{
     backend::{is_large_rewrite, word_edit_distance_percent},
 };
 
+/// Whether `plan_writeback` enforces the `>30%` word-edit-distance guardrail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RewriteGuard {
+    /// Enforce `>30%` word edit distance (for unreviewed whole-draft rewrites).
+    CheckLargeRewrite,
+    /// Skip `>30%` rejection because the user explicitly previewed and confirmed the fix in `FixPanel`.
+    UserConfirmed,
+}
+
 /// Verified target editor state required to apply a localized edit or draft fix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WritebackRequest {
@@ -26,6 +35,7 @@ pub(crate) struct WritebackRequest {
     pub(crate) kind: DraftKind,
     pub(crate) checked_text: String,
     pub(crate) corrected_text: String,
+    pub(crate) rewrite_guard: RewriteGuard,
 }
 
 /// Live draft state re-read from Accessibility immediately before writing.
@@ -154,7 +164,9 @@ pub(crate) fn plan_writeback(request: &WritebackRequest, live: &LiveDraftState) 
         }
     };
 
-    if is_large_rewrite(&request.checked_text, &request.corrected_text) {
+    if request.rewrite_guard == RewriteGuard::CheckLargeRewrite
+        && is_large_rewrite(&request.checked_text, &request.corrected_text)
+    {
         return WritebackPlan::Fallback(large_rewrite_fallback(
             &request.checked_text,
             &request.corrected_text,
@@ -363,6 +375,7 @@ mod tests {
             kind,
             checked_text: checked.to_owned(),
             corrected_text: corrected.to_owned(),
+            rewrite_guard: RewriteGuard::CheckLargeRewrite,
         }
     }
 
@@ -563,6 +576,35 @@ mod tests {
                 WritebackPlan::ApplyPlain { .. }
             ),
             "exact 30% word edit distance must still apply in place"
+        );
+    }
+
+    #[test]
+    fn user_confirmed_apply_bypasses_large_rewrite_guard_on_short_drafts() {
+        let two_word_req = WritebackRequest {
+            rewrite_guard: RewriteGuard::UserConfirmed,
+            ..request(DraftKind::Plain, "type smthing", "type something")
+        };
+        let two_word_live = LiveDraftState::Plain(vec![String::from("type smthing")]);
+        assert!(
+            matches!(
+                plan_writeback(&two_word_req, &two_word_live),
+                WritebackPlan::ApplyPlain { .. }
+            ),
+            "50% user-confirmed single-word fix on a 2-word draft must apply in place"
+        );
+
+        let one_word_req = WritebackRequest {
+            rewrite_guard: RewriteGuard::UserConfirmed,
+            ..request(DraftKind::Plain, "smthing", "something")
+        };
+        let one_word_live = LiveDraftState::Plain(vec![String::from("smthing")]);
+        assert!(
+            matches!(
+                plan_writeback(&one_word_req, &one_word_live),
+                WritebackPlan::ApplyPlain { .. }
+            ),
+            "100% user-confirmed fix on a 1-word draft must apply in place"
         );
     }
 

@@ -15,16 +15,24 @@ use std::{
 use dispatch2::DispatchQueue;
 use nsh_platform_macos::{
     AppOptions, AppView, Root,
-    objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained},
-    objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    objc2::{
+        DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+        runtime::ProtocolObject,
     },
-    objc2_foundation::{NSPoint, NSRect, NSSize, NSString},
+    objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+        NSWindowStyleMask,
+    },
+    objc2_foundation::{
+        NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    },
 };
 use slacker_ui::{
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
-    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
-    SettingsView, settings_capabilities,
+    AiBackendChoice, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
+    SETTINGS_EVENT_SELECT_SECTION, SETTINGS_EVENT_SYNC_STATE, SETTINGS_MIN_HEIGHT,
+    SETTINGS_MIN_WIDTH, SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
+    SETTINGS_POST_RECHECK_CLAUDE, SETTINGS_POST_SECTION_CHANGED, SETTINGS_POST_SET_AI_BACKEND,
+    SettingsSection, SettingsSyncState, SettingsView, settings_capabilities,
 };
 
 /// Window title shown in the macOS title bar.
@@ -49,8 +57,70 @@ fn settings_root() -> Root {
 /// Callback invoked on the main thread when the user selects a section in the UI.
 type SectionChangeCallback = Rc<dyn Fn(SettingsSection)>;
 
+/// Host callbacks invoked on the main thread for Settings pane actions and refreshes.
+#[derive(Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "callback hook fields intentionally use the on_* naming convention"
+)]
+pub(crate) struct SettingsHooks {
+    pub(crate) on_refresh: Option<Rc<dyn Fn()>>,
+    pub(crate) on_set_ai_backend: Option<Rc<dyn Fn(AiBackendChoice)>>,
+    pub(crate) on_open_apple_intelligence_settings: Option<Rc<dyn Fn()>>,
+    pub(crate) on_recheck_claude: Option<Rc<dyn Fn()>>,
+}
+
+impl fmt::Debug for SettingsHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsHooks")
+            .field("has_on_refresh", &self.on_refresh.is_some())
+            .field("has_on_set_ai_backend", &self.on_set_ai_backend.is_some())
+            .field(
+                "has_on_open_apple_intelligence_settings",
+                &self.on_open_apple_intelligence_settings.is_some(),
+            )
+            .field("has_on_recheck_claude", &self.on_recheck_claude.is_some())
+            .finish()
+    }
+}
+
+struct DelegateIvars {
+    window_id: u64,
+}
+
+define_class!(
+    // SAFETY:
+    // - `NSObject` has no subclassing requirements.
+    // - `SettingsWindowDelegate` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DelegateIvars]
+    #[name = "SlackerSettingsWindowDelegate"]
+    struct SettingsWindowDelegate;
+
+    unsafe impl NSObjectProtocol for SettingsWindowDelegate {}
+
+    unsafe impl NSWindowDelegate for SettingsWindowDelegate {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            let id = self.ivars().window_id;
+            with_settings_state(id, SettingsState::trigger_refresh);
+        }
+    }
+);
+
+impl SettingsWindowDelegate {
+    fn new(mtm: MainThreadMarker, window_id: u64) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(DelegateIvars { window_id });
+        // SAFETY: `NSObject::init` is valid to call on a freshly allocated subclass instance.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 struct LiveWindow {
     window: Retained<NSWindow>,
+    // Retained alongside `window` because `NSWindow.delegate` is weak/assign.
+    _delegate: Retained<SettingsWindowDelegate>,
     app_view: Rc<AppView>,
 }
 
@@ -59,7 +129,9 @@ struct SettingsState {
     mtm: MainThreadMarker,
     live: RefCell<Option<LiveWindow>>,
     selected_section: RefCell<SettingsSection>,
+    latest_state: RefCell<Option<SettingsSyncState>>,
     on_section_change: RefCell<Option<SectionChangeCallback>>,
+    hooks: RefCell<SettingsHooks>,
 }
 
 impl SettingsState {
@@ -68,6 +140,10 @@ impl SettingsState {
             return;
         }
         let window = create_settings_window(self.mtm);
+        let delegate = SettingsWindowDelegate::new(self.mtm, self.id);
+        let proto: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(&*delegate);
+        window.setDelegate(Some(proto));
+
         let app_view = AppView::new(
             self.mtm,
             AppOptions {
@@ -79,6 +155,31 @@ impl SettingsState {
                 ..AppOptions::default()
             },
         );
+        self.register_handlers(&app_view);
+
+        let initial_section = *self.selected_section.borrow();
+        if initial_section != SettingsSection::default() {
+            // Best effort: the engine channel only rejects after shutdown or a full queue.
+            let _ = app_view
+                .host()
+                .send(SETTINGS_EVENT_SELECT_SECTION, initial_section.to_json());
+        }
+        if let Some(snapshot) = self.latest_state.borrow().as_ref() {
+            let _ = app_view
+                .host()
+                .send(SETTINGS_EVENT_SYNC_STATE, snapshot.to_json());
+        }
+        app_view.load(settings_root().into());
+        window.setContentView(Some(&app_view.view()));
+
+        *self.live.borrow_mut() = Some(LiveWindow {
+            window,
+            _delegate: delegate,
+            app_view,
+        });
+    }
+
+    fn register_handlers(&self, app_view: &AppView) {
         let id = self.id;
         app_view
             .host()
@@ -89,17 +190,35 @@ impl SettingsState {
                     });
                 }
             });
-        let initial_section = *self.selected_section.borrow();
-        if initial_section != SettingsSection::default() {
-            // Best effort: the engine channel only rejects after shutdown or a full queue.
-            let _ = app_view
-                .host()
-                .send(SETTINGS_EVENT_SELECT_SECTION, initial_section.to_json());
-        }
-        app_view.load(settings_root().into());
-        window.setContentView(Some(&app_view.view()));
 
-        *self.live.borrow_mut() = Some(LiveWindow { window, app_view });
+        let id = self.id;
+        app_view
+            .host()
+            .handle(SETTINGS_POST_SET_AI_BACKEND, move |call| {
+                if let Some(choice) = AiBackendChoice::from_json(call.data()) {
+                    DispatchQueue::main().exec_async(move || {
+                        with_settings_state(id, |state| state.handle_set_ai_backend(choice));
+                    });
+                }
+            });
+
+        let id = self.id;
+        app_view
+            .host()
+            .handle(SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS, move |_| {
+                DispatchQueue::main().exec_async(move || {
+                    with_settings_state(id, SettingsState::handle_open_apple_intelligence_settings);
+                });
+            });
+
+        let id = self.id;
+        app_view
+            .host()
+            .handle(SETTINGS_POST_RECHECK_CLAUDE, move |_| {
+                DispatchQueue::main().exec_async(move || {
+                    with_settings_state(id, SettingsState::handle_recheck_claude);
+                });
+            });
     }
 
     fn focus_window(&self) {
@@ -116,11 +235,54 @@ impl SettingsState {
         live.window.makeKeyAndOrderFront(None);
     }
 
+    fn trigger_refresh(&self) {
+        let cb = self.hooks.borrow().on_refresh.as_ref().map(Rc::clone);
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     fn handle_section_change(&self, section: SettingsSection) {
         *self.selected_section.borrow_mut() = section;
         let callback = self.on_section_change.borrow().as_ref().map(Rc::clone);
         if let Some(callback) = callback {
             callback(section);
+        }
+    }
+
+    fn handle_set_ai_backend(&self, choice: AiBackendChoice) {
+        let cb = self
+            .hooks
+            .borrow()
+            .on_set_ai_backend
+            .as_ref()
+            .map(Rc::clone);
+        if let Some(cb) = cb {
+            cb(choice);
+        }
+    }
+
+    fn handle_open_apple_intelligence_settings(&self) {
+        let cb = self
+            .hooks
+            .borrow()
+            .on_open_apple_intelligence_settings
+            .as_ref()
+            .map(Rc::clone);
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn handle_recheck_claude(&self) {
+        let cb = self
+            .hooks
+            .borrow()
+            .on_recheck_claude
+            .as_ref()
+            .map(Rc::clone);
+        if let Some(cb) = cb {
+            cb();
         }
     }
 }
@@ -139,7 +301,8 @@ impl fmt::Debug for SettingsWindow {
             .field("id", &self.state.id)
             .field("initialized", &self.state.live.borrow().is_some())
             .field("selected_section", &*self.state.selected_section.borrow())
-            .finish()
+            .field("hooks", &*self.state.hooks.borrow())
+            .finish_non_exhaustive()
     }
 }
 
@@ -152,7 +315,9 @@ impl SettingsWindow {
             mtm,
             live: RefCell::new(None),
             selected_section: RefCell::new(SettingsSection::default()),
+            latest_state: RefCell::new(None),
             on_section_change: RefCell::new(None),
+            hooks: RefCell::new(SettingsHooks::default()),
         });
         SETTINGS_REGISTRY.with_borrow_mut(|registry| {
             registry.insert(id, Rc::downgrade(&state));
@@ -160,10 +325,29 @@ impl SettingsWindow {
         Self { state }
     }
 
-    /// Opens the Settings window (creating it on first call), activates Slacker,
-    /// and brings the window to front with key focus.
+    /// Registers host action callbacks for Settings panes and live refreshes.
+    pub(crate) fn set_hooks(&self, hooks: SettingsHooks) {
+        *self.state.hooks.borrow_mut() = hooks;
+    }
+
+    /// Pushes the latest [`SettingsSyncState`] snapshot to the NSH view (and caches
+    /// it for lazy window creation).
+    pub(crate) fn sync_state(&self, snapshot: &SettingsSyncState) {
+        *self.state.latest_state.borrow_mut() = Some(snapshot.clone());
+        if let Some(live) = self.state.live.borrow().as_ref() {
+            // Best effort: the engine channel only rejects after shutdown or a full queue.
+            let _ = live
+                .app_view
+                .host()
+                .send(SETTINGS_EVENT_SYNC_STATE, snapshot.to_json());
+        }
+    }
+
+    /// Opens the Settings window (creating it on first call), triggers a live refresh,
+    /// activates Slacker, and brings the window to front with key focus.
     pub(crate) fn open(&self) {
         self.state.ensure_window();
+        self.state.trigger_refresh();
         self.state.focus_window();
     }
 
@@ -179,14 +363,12 @@ impl SettingsWindow {
                 .host()
                 .send(SETTINGS_EVENT_SELECT_SECTION, section.to_json());
         }
+        self.state.trigger_refresh();
         self.state.focus_window();
     }
 
     /// Hides the Settings window without destroying the single-instance engine.
-    #[expect(
-        dead_code,
-        reason = "wired into Settings panes and menu actions in slacker-mbu / slacker-3gj"
-    )]
+    #[expect(dead_code, reason = "kept for Settings window lifecycle callers")]
     pub(crate) fn close(&self) {
         if let Some(live) = self.state.live.borrow().as_ref() {
             live.window.orderOut(None);
@@ -194,10 +376,7 @@ impl SettingsWindow {
     }
 
     /// Returns whether the Settings window has been created and is currently visible.
-    #[expect(
-        dead_code,
-        reason = "wired into Settings panes and menu actions in slacker-mbu / slacker-3gj"
-    )]
+    #[expect(dead_code, reason = "kept for Settings live-sync callers")]
     pub(crate) fn is_open(&self) -> bool {
         self.state
             .live
@@ -207,19 +386,13 @@ impl SettingsWindow {
     }
 
     /// Returns the currently selected Settings section.
-    #[expect(
-        dead_code,
-        reason = "wired into Settings panes and menu actions in slacker-mbu / slacker-3gj"
-    )]
+    #[expect(dead_code, reason = "kept for Settings window lifecycle callers")]
     pub(crate) fn current_section(&self) -> SettingsSection {
         *self.state.selected_section.borrow()
     }
 
     /// Registers a callback fired on the main thread when the user changes sections.
-    #[expect(
-        dead_code,
-        reason = "wired into Settings panes and menu actions in slacker-mbu / slacker-3gj"
-    )]
+    #[expect(dead_code, reason = "kept for Settings window lifecycle callers")]
     pub(crate) fn on_section_change(&self, callback: impl Fn(SettingsSection) + 'static) {
         *self.state.on_section_change.borrow_mut() = Some(Rc::new(callback));
     }
@@ -231,6 +404,7 @@ impl Drop for SettingsWindow {
             registry.remove(&self.state.id);
         });
         if let Some(live) = self.state.live.borrow_mut().take() {
+            live.window.setDelegate(None);
             live.window.orderOut(None);
             live.app_view.stop();
         }

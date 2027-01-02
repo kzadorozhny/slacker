@@ -25,15 +25,18 @@ use nsh_platform_macos::{
     objc2::{
         AnyThread as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
         rc::Retained,
-        runtime::{AnyObject, NSObjectProtocol},
+        runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
     },
     objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua,
-        NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventPhase,
-        NSEventType, NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSWindow,
-        NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
+        NSEventPhase, NSEventType, NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSView,
+        NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
     },
-    objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, NSUserDefaults},
+    objc2_foundation::{
+        NSActivityOptions, NSObject, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+        NSUserDefaults,
+    },
 };
 use objc2_application_services::{AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFAttributedString, CFRange, CFString, CFType};
@@ -288,6 +291,11 @@ pub(crate) const fn is_escape_key(key_code: u16) -> bool {
 /// Returns `true` if screen point `(x, y)` falls inside `rect` (edges inclusive).
 pub(crate) const fn is_point_inside(rect: Rect, x: f64, y: f64) -> bool {
     rect.contains(x, y)
+}
+
+/// Converts an `AppKit` screen-space pointer location to panel-local coordinates.
+pub(crate) const fn screen_to_panel_local(frame: Rect, screen_x: f64, screen_y: f64) -> (f64, f64) {
+    (screen_x - frame.x, screen_y - frame.y)
 }
 
 /// Builds the NSH [`Root`] for [`FixPanelView`] with least-privilege host capabilities.
@@ -908,9 +916,11 @@ type DismissCallback = Rc<dyn Fn()>;
 type PanelHoverCallback = Rc<dyn Fn(PointerPresence)>;
 
 struct PanelState {
+    mtm: MainThreadMarker,
     panel: Retained<NonActivatingPanel>,
     app_view: Rc<AppView>,
     monitors: RefCell<EventMonitors>,
+    activity: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     payload: RefCell<Option<FixPanelPayload>>,
     target: RefCell<Option<PopupTarget>>,
     appearance: Cell<EditorAppearance>,
@@ -924,9 +934,31 @@ struct PanelState {
 }
 
 impl PanelState {
+    fn begin_interactive_activity(&self) {
+        if self.activity.borrow().is_some() {
+            return;
+        }
+        let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+            | NSActivityOptions::LatencyCritical;
+        let reason = NSString::from_str("Slacker fix panel interaction");
+        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason);
+        *self.activity.borrow_mut() = Some(token);
+    }
+
+    fn end_interactive_activity(&self) {
+        if let Some(token) = self.activity.borrow_mut().take() {
+            // SAFETY: `token` was returned by `beginActivityWithOptions_reason` on the
+            // shared `NSProcessInfo` instance and is ended exactly once.
+            unsafe {
+                NSProcessInfo::processInfo().endActivity(&token);
+            }
+        }
+    }
+
     fn hide(&self) {
         let monitors = self.monitors.borrow_mut().take_all();
         remove_monitors(monitors);
+        self.end_interactive_activity();
         *self.target.borrow_mut() = None;
         self.scroll_stepper.reset();
         if self.pointer_inside.replace(false)
@@ -953,6 +985,65 @@ impl PanelState {
                 PointerPresence::Outside
             };
             cb(presence);
+        }
+    }
+
+    /// Returns the embedded `NshView` subview inside `AppView::view()`'s plain `NSView` container.
+    fn nsh_root_view(&self) -> Option<Retained<NSView>> {
+        self.app_view.view().subviews().firstObject()
+    }
+
+    /// Forwards global `MouseMoved` / `MouseExited` events into `AppView`'s `NshView`
+    /// subview while Slacker is inactive so hover feedback bypasses `WindowServer`'s
+    /// inactive-app `NSTrackingArea` coalescing and throttling.
+    fn handle_global_mouse_moved(&self, event: &NSEvent) {
+        let was_inside = self.pointer_inside.get();
+        self.update_pointer_hover();
+        let is_inside = self.pointer_inside.get();
+        if !self.panel.isVisible() || NSApplication::sharedApplication(self.mtm).isActive() {
+            return;
+        }
+        let Some(target_view) = self.nsh_root_view() else {
+            return;
+        };
+        let frame = Rect::from_ns_rect(self.panel.frame());
+        let loc = NSEvent::mouseLocation();
+        let (lx, ly) = screen_to_panel_local(frame, loc.x, loc.y);
+        let local = NSPoint::new(lx, ly);
+        if is_inside {
+            let panel_event =
+                NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                    NSEventType::MouseMoved,
+                    local,
+                    event.modifierFlags(),
+                    event.timestamp(),
+                    self.panel.windowNumber(),
+                    None,
+                    0,
+                    0,
+                    0.0,
+                );
+            if let Some(panel_event) = panel_event {
+                target_view.mouseMoved(&panel_event);
+            }
+        } else if was_inside {
+            // SAFETY: `userData` is null and all other arguments are valid AppKit event fields.
+            let exit_event = unsafe {
+                NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+                    NSEventType::MouseExited,
+                    local,
+                    event.modifierFlags(),
+                    event.timestamp(),
+                    self.panel.windowNumber(),
+                    None,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if let Some(exit_event) = exit_event {
+                target_view.mouseExited(&exit_event);
+            }
         }
     }
 
@@ -1128,9 +1219,11 @@ impl PanelState {
         );
 
         let weak_move = Rc::downgrade(self);
-        let move_block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| {
+        let move_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
+            // SAFETY: AppKit passes a valid `NSEvent` pointer for the duration of the callback.
+            let event = unsafe { event_ptr.as_ref() };
             if let Some(state) = weak_move.upgrade() {
-                state.update_pointer_hover();
+                state.handle_global_mouse_moved(event);
             }
         });
         let global_move = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
@@ -1244,9 +1337,11 @@ impl FixPanel {
         panel.setContentView(Some(&app_view.view()));
 
         let state = Rc::new(PanelState {
+            mtm,
             panel,
             app_view,
             monitors: RefCell::new(EventMonitors::default()),
+            activity: RefCell::new(None),
             payload: RefCell::new(None),
             target: RefCell::new(None),
             appearance: Cell::new(EditorAppearance::System),
@@ -1378,6 +1473,7 @@ impl FixPanel {
         *self.state.payload.borrow_mut() = Some(payload);
         *self.state.target.borrow_mut() = target;
         self.state.scroll_stepper.reset();
+        self.state.begin_interactive_activity();
         // Best effort: the engine channel only rejects after shutdown or >256 queued events.
         let _ = self.state.app_view.host().send(FIX_PANEL_EVENT_SHOW, json);
 
@@ -1993,5 +2089,22 @@ mod tests {
         assert_eq!(super::PanelKeyAction::Apply.tag(), "apply");
         assert_eq!(super::PanelKeyAction::Ignore.tag(), "ignore");
         assert_eq!(super::PanelKeyAction::Dismiss.tag(), "dismiss");
+    }
+
+    #[test]
+    fn screen_to_panel_local_translates_origin() {
+        let frame = Rect::new(220.0, 410.0, 320.0, 120.0);
+        assert_eq!(
+            super::screen_to_panel_local(frame, 220.0, 410.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            super::screen_to_panel_local(frame, 250.5, 445.25),
+            (30.5, 35.25)
+        );
+        assert_eq!(
+            super::screen_to_panel_local(frame, 210.0, 400.0),
+            (-10.0, -10.0)
+        );
     }
 }

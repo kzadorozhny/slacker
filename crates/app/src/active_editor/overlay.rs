@@ -1265,6 +1265,7 @@ mod tests {
                 end_utf16: 3,
                 original: String::from("teh"),
                 replacement: String::from("the"),
+                alternatives: Vec::new(),
                 category: UnderlineCategory::Spelling,
             }],
             large_rewrite: None,
@@ -1486,6 +1487,7 @@ mod tests {
                 end_utf16: 3,
                 original: String::from("teh"),
                 replacement: String::from("the"),
+                alternatives: Vec::new(),
                 category: UnderlineCategory::Spelling,
             },
             SuggestionSpan {
@@ -1494,6 +1496,7 @@ mod tests {
                 end_utf16: 4,
                 original: String::new(),
                 replacement: String::from("very"),
+                alternatives: Vec::new(),
                 category: UnderlineCategory::Grammar,
             },
             SuggestionSpan {
@@ -1502,6 +1505,7 @@ mod tests {
                 end_utf16: 10,
                 original: String::from("extra"),
                 replacement: String::new(),
+                alternatives: Vec::new(),
                 category: UnderlineCategory::Clarity,
             },
         ];

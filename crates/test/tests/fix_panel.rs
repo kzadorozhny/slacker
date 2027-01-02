@@ -1146,9 +1146,20 @@ fn fix_panel_dictionary_rows_hover_apply_ignore_dismiss_and_cap_at_five() {
         "capped dictionary initial",
     );
 
-    // Hovering row 1 moves active highlight, inline diff, and Ignore icon to row 1.
-    app.hover("id:fix-panel-choice-row-1")
-        .expect("hover second dictionary row");
+    // Hovering row 1 moves active highlight, inline diff, and Ignore icon to row 1
+    // without rebuilding the other dictionary choice rows.
+    let ((), hover_work) = measure_work(&mut app, |app| {
+        app.hover("id:fix-panel-choice-row-1")
+            .expect("hover second dictionary row");
+    });
+    assert_eq!(
+        hover_work.commits, 1,
+        "dictionary hover must commit in a single frame: {hover_work:?}"
+    );
+    assert!(
+        hover_work.mount_items <= 24,
+        "dictionary hover must update only the two affected rows: {hover_work:?}"
+    );
     assert_active_dictionary_row(
         app.screen(),
         1,
@@ -1162,30 +1173,7 @@ fn fix_panel_dictionary_rows_hover_apply_ignore_dismiss_and_cap_at_five() {
         "hovering a dictionary row must not apply or dismiss"
     );
 
-    let nodes = app.screen().layout_nodes();
-    for idx in 0..MAX_DICTIONARY_CHOICES {
-        assert!(
-            nodes
-                .iter()
-                .any(|n| n.test_id.as_deref() == Some(&format!("fix-panel-choice-{idx}"))),
-            "expected choice fix-panel-choice-{idx}"
-        );
-    }
-    assert!(
-        nodes
-            .iter()
-            .all(|n| n.test_id.as_deref() != Some("fix-panel-choice-5")),
-        "must cap visible dictionary choices at {MAX_DICTIONARY_CHOICES}"
-    );
-    assert!(
-        nodes.iter().all(|n| {
-            !matches!(
-                n.test_id.as_deref(),
-                Some("fix-panel-prev-variant" | "fix-panel-next-variant")
-            )
-        }),
-        "dictionary mode must hide < / >"
-    );
+    assert_choice_cap_and_no_steppers(app.screen());
 
     let expected_choice = dict.suggestion_for_choice(2).expect("choice 2");
     app.press("id:fix-panel-choice-2")
@@ -1223,6 +1211,33 @@ fn fix_panel_dictionary_rows_hover_apply_ignore_dismiss_and_cap_at_five() {
     assert_eq!(
         *posts.dismissed.lock().expect("dismissed lock"),
         vec![Some(dict.primary_suggestion())]
+    );
+}
+
+fn assert_choice_cap_and_no_steppers(screen: &Screen) {
+    let nodes = screen.layout_nodes();
+    for idx in 0..MAX_DICTIONARY_CHOICES {
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.test_id.as_deref() == Some(&format!("fix-panel-choice-{idx}"))),
+            "expected choice fix-panel-choice-{idx}"
+        );
+    }
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n.test_id.as_deref() != Some("fix-panel-choice-5")),
+        "must cap visible dictionary choices at {MAX_DICTIONARY_CHOICES}"
+    );
+    assert!(
+        nodes.iter().all(|n| {
+            !matches!(
+                n.test_id.as_deref(),
+                Some("fix-panel-prev-variant" | "fix-panel-next-variant")
+            )
+        }),
+        "dictionary mode must hide < / >"
     );
 }
 

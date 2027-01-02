@@ -15,7 +15,7 @@ mod geometry;
 mod workspace;
 mod writer;
 
-pub(crate) use activation::{ActivationState, AppActivation, AppInstance};
+pub(crate) use activation::{ActivationState, AppActivation, AppInstance, TextAreaPresence};
 #[cfg(test)]
 pub(crate) use bounds::BoundsSource;
 pub(crate) use bounds::{

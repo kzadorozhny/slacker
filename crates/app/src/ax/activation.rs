@@ -42,10 +42,10 @@ pub(crate) enum ActivationState {
 }
 
 /// Whether an app's text area has appeared after Electron activation.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextAreaPresence {
     Present,
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
     Absent,
 }
 
@@ -171,7 +171,6 @@ impl AppActivation {
     }
 
     /// Updates an Electron instance's state based on whether its text area is visible.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by activation unit tests"))]
     pub(crate) fn refresh_electron_state(
         &mut self,
         instance: &AppInstance,

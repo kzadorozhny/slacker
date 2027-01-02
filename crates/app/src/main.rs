@@ -6,6 +6,7 @@ mod apple;
 mod ax;
 mod backend;
 mod claude;
+mod harper;
 mod host;
 mod hotkey;
 mod logging;

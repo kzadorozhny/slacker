@@ -41,9 +41,15 @@ pub use overlay::{
     UnderlineSegment, UnderlineSpanKind, position_popup_top_down,
 };
 pub use settings::{
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION,
-    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_SECTION_CHANGED, SettingsSection,
-    SettingsView, render_settings, render_settings_with_font_size, settings_capabilities,
+    AccessibilitySettingsState, AiBackendChoice, AppleIntelligenceStatusState, ClaudeStatusState,
+    DEFAULT_HOTKEY_SHORTCUT, GeneralSettingsState, HotkeyStatusState, LaunchAtLoginState,
+    ModelBackendSettingsState, OfflineAppEntry, RunningAppEntry, SETTINGS_DEFAULT_HEIGHT,
+    SETTINGS_DEFAULT_WIDTH, SETTINGS_EVENT_SELECT_SECTION, SETTINGS_EVENT_SYNC_STATE,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SETTINGS_POST_OPEN_APPLE_INTELLIGENCE_SETTINGS,
+    SETTINGS_POST_RECHECK_CLAUDE, SETTINGS_POST_SECTION_CHANGED, SETTINGS_POST_SET_AI_BACKEND,
+    SettingsSection, SettingsSyncState, SettingsView, TriggerModeChoice, UpdateCheckKind,
+    UpdateStatusState, render_settings, render_settings_with_font_size, render_settings_with_state,
+    settings_capabilities,
 };
 pub use typography::{
     DEFAULT_UI_FONT_SIZE, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, UI_FONT_SIZE_STEP, UiTypeScale,

@@ -8,11 +8,12 @@ use std::collections::BTreeSet;
 
 use nsh_core::geometry::{Points, Size};
 use slacker_ui::{
-    ActiveBrowserPage, AppInfo, AppState, DictionaryChoicesContent, FallbackReason,
-    FixPanelContent, FixPanelPayload, HighlightsAvailability, PanelPlacement,
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH,
-    SettingsSection, SnapshotInput, SuggestionBadge, SuggestionContent, SuggestionVariantsContent,
-    TrustStatus, build_snapshot, estimate_payload_size,
+    ActiveBrowserPage, AiBackendChoice, AppInfo, AppState, AppleIntelligenceStatusState,
+    ClaudeStatusState, DictionaryChoicesContent, FallbackReason, FixPanelContent, FixPanelPayload,
+    HighlightsAvailability, PanelPlacement, SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SettingsSection, SettingsSyncState, SnapshotInput,
+    SuggestionBadge, SuggestionContent, SuggestionVariantsContent, TrustStatus, build_snapshot,
+    estimate_payload_size,
 };
 
 use crate::storybook::menu_bar::{MenuBarPreviewPayload, default_status_icon_previews};
@@ -87,10 +88,12 @@ pub enum FixtureContent {
     },
     /// Status-item strip or open dropdown menu state driven by `slacker_ui::MenuSnapshot`.
     MenuBar(MenuBarPreviewPayload),
-    /// Active section state for [`slacker_ui::SettingsView`].
+    /// Active section and synced state for [`slacker_ui::SettingsView`].
     Settings {
         /// Section initially selected in the sidebar.
         section: SettingsSection,
+        /// Populated state snapshot rendered inside the pane.
+        state: Box<SettingsSyncState>,
     },
 }
 
@@ -519,72 +522,136 @@ fn fallback_fixtures() -> Vec<Fixture> {
     fixtures
 }
 
+fn healthy_model_backend_state(selected: AiBackendChoice) -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.model_backend.selected = selected;
+    state.model_backend.apple_intelligence = AppleIntelligenceStatusState {
+        available: true,
+        status: String::from("Available"),
+        detail: None,
+    };
+    state.model_backend.claude = ClaudeStatusState {
+        configured: true,
+        status: String::from("Ready"),
+        detail: Some(String::from("claude-haiku-5-5")),
+    };
+    state
+}
+
+fn unavailable_model_backend_state() -> SettingsSyncState {
+    let mut state = SettingsSyncState::default();
+    state.model_backend.selected = AiBackendChoice::AppleIntelligence;
+    state.model_backend.apple_intelligence = AppleIntelligenceStatusState {
+        available: false,
+        status: String::from("Unavailable"),
+        detail: Some(String::from(
+            "Apple Intelligence is not enabled in System Settings",
+        )),
+    };
+    state.model_backend.claude = ClaudeStatusState {
+        configured: false,
+        status: String::from("Not configured"),
+        detail: Some(String::from(
+            "missing env.ANTHROPIC_BASE_URL in ~/.claude/settings.json",
+        )),
+    };
+    state
+}
+
 fn settings_fixtures() -> Vec<Fixture> {
-    let entries = [
-        (
-            "settings-default-general",
-            "General (680×460)",
-            "Default Settings window size",
-            SETTINGS_DEFAULT_WIDTH,
-            SETTINGS_DEFAULT_HEIGHT,
-            SettingsSection::General,
-        ),
-        (
-            "settings-default-model-backend",
-            "Model / Backend (680×460)",
-            "Default Settings window size",
-            SETTINGS_DEFAULT_WIDTH,
-            SETTINGS_DEFAULT_HEIGHT,
-            SettingsSection::ModelBackend,
-        ),
-        (
-            "settings-default-apps-permissions",
-            "Apps & Permissions (680×460)",
-            "Default Settings window size",
-            SETTINGS_DEFAULT_WIDTH,
-            SETTINGS_DEFAULT_HEIGHT,
-            SettingsSection::AppsAndPermissions,
-        ),
-        (
-            "settings-compact-general",
-            "General (560×380)",
-            "Compact minimum Settings size",
-            SETTINGS_MIN_WIDTH,
-            SETTINGS_MIN_HEIGHT,
-            SettingsSection::General,
-        ),
-        (
-            "settings-compact-model-backend",
-            "Model / Backend (560×380)",
-            "Compact minimum Settings size",
-            SETTINGS_MIN_WIDTH,
-            SETTINGS_MIN_HEIGHT,
-            SettingsSection::ModelBackend,
-        ),
-        (
-            "settings-compact-apps-permissions",
-            "Apps & Permissions (560×380)",
-            "Compact minimum Settings size",
-            SETTINGS_MIN_WIDTH,
-            SETTINGS_MIN_HEIGHT,
-            SettingsSection::AppsAndPermissions,
-        ),
-    ];
-    entries
-        .into_iter()
-        .map(
-            |(id, label, subtitle, viewport_width, viewport_height, section)| Fixture {
-                id,
-                group: FixtureSurface::Settings,
-                label,
-                subtitle,
-                viewport_width,
-                viewport_height,
-                scrolls: false,
-                content: FixtureContent::Settings { section },
+    vec![
+        Fixture {
+            id: "settings-default-general",
+            group: FixtureSurface::Settings,
+            label: "General (680×460)",
+            subtitle: "Default Settings window size",
+            viewport_width: SETTINGS_DEFAULT_WIDTH,
+            viewport_height: SETTINGS_DEFAULT_HEIGHT,
+            scrolls: false,
+            content: FixtureContent::Settings {
+                section: SettingsSection::General,
+                state: Box::default(),
             },
-        )
-        .collect()
+        },
+        Fixture {
+            id: "settings-default-model-backend",
+            group: FixtureSurface::Settings,
+            label: "Model / Backend (680×460)",
+            subtitle: "None selected with both providers healthy",
+            viewport_width: SETTINGS_DEFAULT_WIDTH,
+            viewport_height: SETTINGS_DEFAULT_HEIGHT,
+            scrolls: false,
+            content: FixtureContent::Settings {
+                section: SettingsSection::ModelBackend,
+                state: Box::new(healthy_model_backend_state(AiBackendChoice::None)),
+            },
+        },
+        Fixture {
+            id: "settings-default-apps-permissions",
+            group: FixtureSurface::Settings,
+            label: "Apps & Permissions (680×460)",
+            subtitle: "Default Settings window size",
+            viewport_width: SETTINGS_DEFAULT_WIDTH,
+            viewport_height: SETTINGS_DEFAULT_HEIGHT,
+            scrolls: false,
+            content: FixtureContent::Settings {
+                section: SettingsSection::AppsAndPermissions,
+                state: Box::default(),
+            },
+        },
+        Fixture {
+            id: "settings-compact-general",
+            group: FixtureSurface::Settings,
+            label: "General (560×380)",
+            subtitle: "Compact minimum Settings size",
+            viewport_width: SETTINGS_MIN_WIDTH,
+            viewport_height: SETTINGS_MIN_HEIGHT,
+            scrolls: false,
+            content: FixtureContent::Settings {
+                section: SettingsSection::General,
+                state: Box::default(),
+            },
+        },
+        Fixture {
+            id: "settings-compact-model-backend",
+            group: FixtureSurface::Settings,
+            label: "Model / Backend (560×380)",
+            subtitle: "Compact minimum size with Claude selected",
+            viewport_width: SETTINGS_MIN_WIDTH,
+            viewport_height: SETTINGS_MIN_HEIGHT,
+            scrolls: true,
+            content: FixtureContent::Settings {
+                section: SettingsSection::ModelBackend,
+                state: Box::new(healthy_model_backend_state(AiBackendChoice::Claude)),
+            },
+        },
+        Fixture {
+            id: "settings-model-backend-unavailable",
+            group: FixtureSurface::Settings,
+            label: "Model / Backend (Unavailable)",
+            subtitle: "Apple Intelligence unavailable and Claude unconfigured",
+            viewport_width: SETTINGS_DEFAULT_WIDTH,
+            viewport_height: SETTINGS_DEFAULT_HEIGHT,
+            scrolls: false,
+            content: FixtureContent::Settings {
+                section: SettingsSection::ModelBackend,
+                state: Box::new(unavailable_model_backend_state()),
+            },
+        },
+        Fixture {
+            id: "settings-compact-apps-permissions",
+            group: FixtureSurface::Settings,
+            label: "Apps & Permissions (560×380)",
+            subtitle: "Compact minimum Settings size",
+            viewport_width: SETTINGS_MIN_WIDTH,
+            viewport_height: SETTINGS_MIN_HEIGHT,
+            scrolls: false,
+            content: FixtureContent::Settings {
+                section: SettingsSection::AppsAndPermissions,
+                state: Box::default(),
+            },
+        },
+    ]
 }
 
 fn overlay_fixtures() -> Vec<Fixture> {
@@ -915,7 +982,7 @@ mod tests {
     #[test]
     fn fixture_ids_are_unique_and_surfaces_are_populated() {
         let fixtures = all_fixtures();
-        assert_eq!(fixtures.len(), 47, "expected 47 fixtures in catalog");
+        assert_eq!(fixtures.len(), 48, "expected 48 fixtures in catalog");
 
         let mut seen = HashSet::new();
         for fixture in &fixtures {
@@ -1115,7 +1182,7 @@ mod tests {
     #[test]
     fn settings_fixtures_cover_all_sections_at_default_and_compact_sizes() {
         let settings = fixtures_for_surface(FixtureSurface::Settings);
-        assert_eq!(settings.len(), SettingsSection::ALL.len() * 2);
+        assert_eq!(settings.len(), 7);
 
         for (width, height) in [(680_u16, 460_u16), (560_u16, 380_u16)] {
             for section in SettingsSection::ALL {
@@ -1124,7 +1191,7 @@ mod tests {
                         && fixture.viewport_height == height
                         && matches!(
                             fixture.content,
-                            FixtureContent::Settings { section: active } if active == section
+                            FixtureContent::Settings { section: active, .. } if active == section
                         )
                 });
                 assert!(
@@ -1133,6 +1200,10 @@ mod tests {
                 );
             }
         }
+        assert!(
+            find_fixture(&settings, "settings-model-backend-unavailable").is_some(),
+            "missing settings-model-backend-unavailable fixture"
+        );
     }
 
     #[test]

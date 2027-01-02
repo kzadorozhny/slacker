@@ -23,8 +23,8 @@ use nsh_core::{
 use serde_json::{Value as JsonValue, json};
 use slacker_ui::{
     DEFAULT_UI_FONT_SIZE, FixPanelPayload, MAX_UI_FONT_SIZE, MIN_UI_FONT_SIZE, PanelPlacement,
-    SETTINGS_POST_SECTION_CHANGED, SettingsSection, UI_FONT_SIZE_STEP,
-    render_fix_panel_with_placement, render_settings_with_font_size,
+    SettingsSection, SettingsSyncState, UI_FONT_SIZE_STEP, render_fix_panel_with_placement,
+    render_settings_with_state,
 };
 
 pub(crate) mod menu_bar;
@@ -599,11 +599,17 @@ struct FixPanelPreviewSignals {
     placement: Signal<PanelPlacement>,
 }
 
+#[derive(Clone, Copy)]
+struct SettingsPreviewSignals {
+    section: Signal<SettingsSection>,
+    state: Signal<SettingsSyncState>,
+}
+
 fn sync_preview_signals(
     fixture: &Fixture,
     overlay_state: Signal<OverlayPreviewState>,
     fix_panel: FixPanelPreviewSignals,
-    settings_state: Signal<SettingsSection>,
+    settings_state: SettingsPreviewSignals,
     menu_bar_state: Signal<MenuBarPreviewPayload>,
 ) {
     match &fixture.content {
@@ -614,7 +620,10 @@ fn sync_preview_signals(
             fix_panel.payload.set(payload.clone());
             fix_panel.placement.set(*placement);
         }
-        FixtureContent::Settings { section } => settings_state.set(*section),
+        FixtureContent::Settings { section, state } => {
+            settings_state.section.set(*section);
+            settings_state.state.set((**state).clone());
+        }
         FixtureContent::MenuBar(payload) => menu_bar_state.set(payload.clone()),
     }
 }
@@ -688,10 +697,10 @@ pub fn StorybookView() -> impl IntoElement {
             | FixtureContent::MenuBar(_) => None,
         })
         .unwrap_or_else(|| (FixPanelPayload::default(), PanelPlacement::Above));
-    let initial_settings = fixtures
+    let (initial_settings_section, initial_settings_sync) = fixtures
         .iter()
-        .find_map(|fixture| match fixture.content {
-            FixtureContent::Settings { section } => Some(section),
+        .find_map(|fixture| match &fixture.content {
+            FixtureContent::Settings { section, state } => Some((*section, (**state).clone())),
             FixtureContent::ActiveEditorOverlay(_)
             | FixtureContent::FixPanel { .. }
             | FixtureContent::MenuBar(_) => None,
@@ -716,7 +725,10 @@ pub fn StorybookView() -> impl IntoElement {
         payload: signal(initial_fix_panel),
         placement: signal(initial_fix_panel_placement),
     };
-    let settings_state = signal(initial_settings);
+    let settings_state = SettingsPreviewSignals {
+        section: signal(initial_settings_section),
+        state: signal(initial_settings_sync),
+    };
     let menu_bar_state = signal(initial_menu_bar);
 
     let cancel_copy_feedback_timer = move || {
@@ -1430,7 +1442,7 @@ fn preview_stage(
     ui_font_size: Signal<f32>,
     overlay_state: Signal<OverlayPreviewState>,
     fix_panel: FixPanelPreviewSignals,
-    settings_state: Signal<SettingsSection>,
+    settings_state: SettingsPreviewSignals,
     menu_bar_state: Signal<MenuBarPreviewPayload>,
     log_action: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
@@ -1470,12 +1482,11 @@ fn preview_stage(
                                 log_action,
                             )
                             .into_element(),
-                            FixtureSurface::Settings => render_settings_with_font_size(
-                                settings_state,
+                            FixtureSurface::Settings => render_settings_with_state(
+                                settings_state.section,
+                                settings_state.state,
                                 ui_font_size,
-                                move |section| {
-                                    log_action(SETTINGS_POST_SECTION_CHANGED, section.to_json());
-                                },
+                                log_action,
                             )
                             .into_element(),
                             FixtureSurface::MenuBar => {

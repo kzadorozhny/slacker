@@ -19,11 +19,11 @@ use crate::{
     active_editor::engine::{ActiveEditorEngine, DraftKind, DraftSnapshot},
     ax::{
         ActivationState, AppActivation, AppInstance, AxEventSubscription, AxFieldEvent, Rect,
-        SurfaceOrigin, app_element, discover_focused_field, enclosing_clip_elements, frontmost_app,
-        has_text_area, has_web_area_ancestor, inspect_placeholder_signals,
-        is_placeholder_only_draft, is_supported_browser_bundle, is_trusted, is_web_or_electron_app,
-        paragraphs_to_text, read_active_browser_page, read_ax_value, read_plain_paragraphs,
-        split_paragraphs, visible_frame_cg, voice_over_state,
+        SurfaceOrigin, TextAreaPresence, app_element, discover_focused_field,
+        enclosing_clip_elements, frontmost_app, has_text_area, has_web_area_ancestor,
+        inspect_placeholder_signals, is_placeholder_only_draft, is_supported_browser_bundle,
+        is_trusted, is_web_or_electron_app, paragraphs_to_text, read_active_browser_page,
+        read_ax_value, read_plain_paragraphs, split_paragraphs, visible_frame_cg, voice_over_state,
     },
 };
 
@@ -187,6 +187,9 @@ impl ActiveEditorObserver {
             if !has_text_area(&app_el) {
                 return;
             }
+            let _ = self
+                .activation
+                .refresh_electron_state(&instance, TextAreaPresence::Present);
         } else if state == ActivationState::Failed {
             self.clear_focus();
             return;
@@ -276,15 +279,6 @@ impl ActiveEditorObserver {
     pub(crate) fn shutdown(&mut self) {
         self.clear_focus();
         self.activation.cleanup_all(voice_over_state());
-    }
-
-    /// Updates or disables the active text checker on the underlying engine.
-    #[expect(dead_code, reason = "wired into Settings backend selector")]
-    pub(crate) fn set_checker(
-        &self,
-        checker: Option<std::sync::Arc<dyn crate::active_editor::engine::TextChecker>>,
-    ) {
-        self.engine.set_checker(checker);
     }
 
     fn clear_focus(&mut self) {

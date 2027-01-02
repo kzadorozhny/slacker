@@ -12,14 +12,20 @@ use nsh_platform_macos::{
     set_ui_sets,
 };
 
+use slacker_ui::{
+    AiBackendChoice, AppleIntelligenceStatusState, ClaudeStatusState, SettingsSyncState,
+};
+
 use crate::{
     active_editor::ActiveEditorCoordinator,
-    app_test_hook,
+    app_test_hook, apple,
+    backend::BackendKind,
+    claude,
     hotkey::{GlobalHotkey, HotkeySpec},
     menu::{MenuHooks, StatusMenu},
     prefs::AppPrefs,
     system,
-    windows::{FixPanel, SettingsWindow},
+    windows::{FixPanel, SettingsHooks, SettingsWindow},
 };
 
 /// Launches the `AppKit` event loop as an `LSUIElement` menu bar app.
@@ -106,6 +112,8 @@ pub(crate) fn run() {
         }
     };
 
+    install_settings_hooks(&settings_window, &status_menu, &coordinator_slot);
+
     let _app_test_hook = app_test_hook::maybe_start(
         mtm,
         Rc::clone(&fix_panel),
@@ -118,4 +126,89 @@ pub(crate) fn run() {
     }
     drop(hotkey);
     log::info!("Slacker menu bar host exited");
+}
+
+fn install_settings_hooks(
+    settings_window: &Rc<SettingsWindow>,
+    status_menu: &Rc<StatusMenu>,
+    coordinator_slot: &Rc<RefCell<Option<Weak<ActiveEditorCoordinator>>>>,
+) {
+    let settings_for_refresh = Rc::clone(settings_window);
+    let settings_for_backend = Rc::clone(settings_window);
+    let menu_for_backend = Rc::clone(status_menu);
+    let coord_for_backend = Rc::clone(coordinator_slot);
+    let settings_for_claude = Rc::clone(settings_window);
+    let menu_for_claude = Rc::clone(status_menu);
+
+    settings_window.set_hooks(SettingsHooks {
+        on_refresh: Some(Rc::new(move || {
+            settings_for_refresh.sync_state(&build_settings_sync_state());
+        })),
+        on_set_ai_backend: Some(Rc::new(move |choice| {
+            let backend = ai_backend_from_choice(choice);
+            let mut prefs = AppPrefs::standard();
+            let _changed = prefs.set_ai_backend(backend);
+            if let Some(coord) = coord_for_backend.borrow().as_ref().and_then(Weak::upgrade) {
+                coord.set_ai_backend(backend);
+            }
+            menu_for_backend.refresh_from_prefs();
+            settings_for_backend.sync_state(&build_settings_sync_state());
+        })),
+        on_open_apple_intelligence_settings: Some(Rc::new(|| {
+            if let Err(err) = system::open_apple_intelligence_settings() {
+                log::warn!("Failed to open Apple Intelligence & Siri settings: {err}");
+            }
+        })),
+        on_recheck_claude: Some(Rc::new(move || {
+            menu_for_claude.refresh_from_prefs();
+            settings_for_claude.sync_state(&build_settings_sync_state());
+        })),
+    });
+}
+
+const fn ai_backend_from_choice(choice: AiBackendChoice) -> Option<BackendKind> {
+    match choice {
+        AiBackendChoice::None => None,
+        AiBackendChoice::Claude => Some(BackendKind::Claude),
+        AiBackendChoice::AppleIntelligence => Some(BackendKind::AppleIntelligence),
+    }
+}
+
+const fn ai_backend_to_choice(backend: Option<BackendKind>) -> AiBackendChoice {
+    match backend {
+        None => AiBackendChoice::None,
+        Some(BackendKind::Claude) => AiBackendChoice::Claude,
+        Some(BackendKind::AppleIntelligence) => AiBackendChoice::AppleIntelligence,
+    }
+}
+
+fn build_settings_sync_state() -> SettingsSyncState {
+    let prefs = AppPrefs::standard();
+    let mut state = SettingsSyncState::default();
+    state.model_backend.selected = ai_backend_to_choice(prefs.ai_backend());
+    state.model_backend.apple_intelligence = match apple::availability_detail() {
+        Ok(()) => AppleIntelligenceStatusState {
+            available: true,
+            status: String::from("Available"),
+            detail: None,
+        },
+        Err(reason) => AppleIntelligenceStatusState {
+            available: false,
+            status: String::from("Unavailable"),
+            detail: Some(reason),
+        },
+    };
+    state.model_backend.claude = match claude::check_user_settings() {
+        Ok(model) => ClaudeStatusState {
+            configured: true,
+            status: String::from("Ready"),
+            detail: Some(model),
+        },
+        Err(detail) => ClaudeStatusState {
+            configured: false,
+            status: String::from("Not configured"),
+            detail: Some(detail),
+        },
+    };
+    state
 }

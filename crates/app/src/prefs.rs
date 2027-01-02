@@ -238,10 +238,6 @@ impl AppPrefs {
     /// Updates and persists the 3-state AI backend selection.
     ///
     /// Returns `true` if the persisted backend changed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into Settings backend selector")
-    )]
     pub(crate) fn set_ai_backend(&mut self, backend: Option<BackendKind>) -> bool {
         if self.ai_backend == backend {
             return false;

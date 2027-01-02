@@ -1756,19 +1756,15 @@ fn render_action_band(
         .child(dynamic(move || {
             let payload = state.get();
             match payload {
-                FixPanelPayload::DictionaryChoices(dict) => {
-                    let active = active_choice.get();
-                    render_dictionary_choices(
-                        &dict,
-                        active,
-                        active_choice,
-                        state,
-                        active_variant,
-                        font_size,
-                        on_post,
-                    )
-                    .into_element()
-                }
+                FixPanelPayload::DictionaryChoices(dict) => render_dictionary_choices(
+                    &dict,
+                    active_choice,
+                    state,
+                    active_variant,
+                    font_size,
+                    on_post,
+                )
+                .into_element(),
                 FixPanelPayload::Suggestion(_) | FixPanelPayload::SuggestionVariants(_) => {
                     let idx = active_variant.get();
                     render_clickable_suggestion(state, active_variant, idx, font_size, on_post)
@@ -1934,7 +1930,6 @@ fn render_copy_button(
 
 fn render_dictionary_choices(
     dict: &DictionaryChoicesContent,
-    active_index: usize,
     active_choice: LinkedSignal<usize>,
     state: Signal<FixPanelPayload>,
     active_variant: LinkedSignal<usize>,
@@ -1942,11 +1937,7 @@ fn render_dictionary_choices(
     on_post: impl Fn(&'static str, JsonValue) + Copy + 'static,
 ) -> impl IntoElement {
     let visible = dict.visible_choices();
-    let active_idx = if visible.is_empty() {
-        0
-    } else {
-        active_index.min(visible.len() - 1)
-    };
+    let count = visible.len();
     let mut list = view().w_full().flex_col().gap(px(4.0));
     for (idx, choice) in visible.iter().enumerate() {
         let Some(suggestion) = dict.suggestion_for_choice(idx) else {
@@ -1955,19 +1946,25 @@ fn render_dictionary_choices(
         let label = format!("Apply \"{choice}\"");
         let row_test_id = format!("fix-panel-choice-row-{idx}");
         let choice_test_id = format!("fix-panel-choice-{idx}");
-        let is_active = idx == active_idx;
+        let choice_text = choice.clone();
+        let diff_segments = compute_char_diff(&dict.original, choice);
+        let row_active =
+            linked_signal(move || active_choice.get().min(count.saturating_sub(1)) == idx);
 
-        let content = if is_active {
-            render_choice_diff_text(&dict.original, choice, font_size).into_element()
-        } else {
-            text(choice.clone())
-                .w_full()
-                .number_of_lines(1)
-                .text_overflow(EllipsizeMode::Tail)
-                .text_size(move || px(type_scale(font_size).body()))
-                .text_color(move || theme().popover_foreground)
-                .into_element()
-        };
+        let content = dynamic(move || {
+            if row_active.get() {
+                render_diff_paragraph(diff_segments.clone(), DiffGranularity::Char, 1, font_size)
+                    .into_element()
+            } else {
+                text(choice_text.clone())
+                    .w_full()
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail)
+                    .text_size(move || px(type_scale(font_size).body()))
+                    .text_color(move || theme().popover_foreground)
+                    .into_element()
+            }
+        });
 
         let apply_btn = button()
             .test_id(&choice_test_id)
@@ -1988,7 +1985,7 @@ fn render_dictionary_choices(
             })
             .child(content);
 
-        let mut row = view()
+        let row = view()
             .test_id(&row_test_id)
             .w_full()
             .min_h(move || px(single_line_row_height(type_scale(font_size))))
@@ -1996,21 +1993,17 @@ fn render_dictionary_choices(
             .items_stretch()
             .gap(px(4.0))
             .rounded(px(8.0))
+            .style_when(move || row_active.get(), |s| s.bg(INTERACTIVE_HOVER_BG))
             .on_mouse_enter(move |_: &MouseEvent| {
                 if active_choice.get_untracked() != idx {
                     active_choice.set(idx);
                 }
             })
-            .child(apply_btn);
-
-        if is_active {
-            row = row.bg(INTERACTIVE_HOVER_BG).child(render_ignore_button(
-                state,
-                active_variant,
-                font_size,
-                on_post,
+            .child(apply_btn)
+            .child(when(
+                move || row_active.get(),
+                move || render_ignore_button(state, active_variant, font_size, on_post),
             ));
-        }
 
         list = list.child(row);
     }
@@ -2083,15 +2076,6 @@ fn render_diff_paragraph(
         }
     }
     paragraph
-}
-
-fn render_choice_diff_text(
-    original: &str,
-    choice: &str,
-    font_size: Signal<f32>,
-) -> impl IntoElement {
-    let segments = compute_char_diff(original, choice);
-    render_diff_paragraph(segments, DiffGranularity::Char, 1, font_size)
 }
 
 fn render_clickable_suggestion(

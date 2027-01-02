@@ -12,7 +12,10 @@
       "fix_panel.copy",
       "fix_panel.dismiss",
       "fix_panel.ignore",
-      "settings.section_changed"
+      "settings.section_changed",
+      "settings.set_ai_backend",
+      "settings.open_apple_intelligence_settings",
+      "settings.recheck_claude"
     ]
   }
 }

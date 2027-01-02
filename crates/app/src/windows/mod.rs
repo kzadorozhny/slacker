@@ -13,4 +13,4 @@ pub(crate) use fix_panel::{
     DismissCause, EditorAppearance, FixPanel, FixPanelTriggerState, FixPanelWindowInfo,
     PanelKeyAction, PopupTarget, Rect as PanelRect, TriggerAction, detect_editor_appearance,
 };
-pub(crate) use settings::SettingsWindow;
+pub(crate) use settings::{SettingsHooks, SettingsWindow};

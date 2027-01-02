@@ -103,6 +103,24 @@ impl SettingsStore {
     }
 }
 
+/// Checks user-level `~/.claude/settings.json` without exposing credentials (ADR 0003).
+///
+/// Returns the configured model name when ready, or a non-secret configuration
+/// error detail when missing or invalid.
+pub(crate) fn check_user_settings() -> Result<String, String> {
+    let Some(path) = SettingsStore::default_path() else {
+        return Err(String::from("HOME directory is not set"));
+    };
+    let mut store = SettingsStore::new(path);
+    store
+        .load()
+        .map(|(settings, _)| settings.model.clone())
+        .map_err(|err| match err {
+            ClaudeError::NotConfigured(detail) => detail,
+            other => other.to_string(),
+        })
+}
+
 fn read_and_parse(path: &Path) -> Result<Settings, ClaudeError> {
     let bytes = fs::read(path).map_err(|err| {
         ClaudeError::NotConfigured(format!("cannot read {}: {err}", path.display()))
