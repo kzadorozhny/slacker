@@ -1676,6 +1676,11 @@ impl ActiveEditorCoordinator {
         anchor: PanelRect,
         content: FixPanelContent,
     ) {
+        log::warn!(
+            "writeback fallback ({:?}): {}",
+            content.reason,
+            content.detail.as_deref().unwrap_or("no detail")
+        );
         if origin == ApplyOrigin::Hotkey {
             self.hotkey_session.borrow_mut().enter_fallback(field_id);
             self.set_hotkey_tap_mode(InterceptMode::AllSevenKeys);

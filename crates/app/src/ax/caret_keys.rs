@@ -285,7 +285,9 @@ enum PlaceholderMode {
 }
 
 fn count_leading_structural(units: &[u16], start: usize) -> usize {
-    units[start..]
+    units
+        .get(start..)
+        .unwrap_or_default()
         .iter()
         .take_while(|&&unit| is_structural_unit(unit))
         .count()
@@ -717,6 +719,7 @@ pub(crate) fn write_rich_draft(
     };
 
     let initial_caret = current_marker_caret(composer, &initial_table);
+    let _global_hotkey_pause = crate::hotkey::GlobalHotkeyPauseGuard::pause_all();
     let mut applied = 0;
 
     for (step, hunk) in hunks.iter().rev().enumerate() {
@@ -877,10 +880,15 @@ fn apply_single_hunk(
         config.text_wait_timeout,
         config.poll_interval,
     ) {
+        let live_units = read_marker_text(composer).as_deref().map(utf16_len);
         return Err(RichFallbackReason::MarkerOrFocusFailed {
             detail: format!(
-                "composer text did not reflect hunk {}..{} within {:?}",
-                hunk.start, hunk.end, config.text_wait_timeout
+                "composer text did not reflect hunk {}..{} within {:?} (expected {} units, live {:?} units)",
+                hunk.start,
+                hunk.end,
+                config.text_wait_timeout,
+                expected_units.len(),
+                live_units
             ),
         });
     }
@@ -1691,7 +1699,7 @@ mod tests {
                 structural_boundaries: collect_structural_boundaries(
                     &marker.replace("cute", "cuet"),
                 ),
-                ..snap.clone()
+                ..snap
             };
             let after = plan_caret_keys_hunks(&after_snap, "type somthing \n\n cute")
                 .expect("edit after emoji should map past U+FFFC");
@@ -1734,23 +1742,21 @@ mod tests {
     fn refuses_edits_inside_substituted_placeholder_and_stray_line_breaks() {
         let source = "type somthing \n\n cute";
         let marker = "type somthing \u{FFFC} cute";
-        let snap = RichDraftSnapshot {
-            bundle_id: "com.tinyspeck.slackmacgap".to_owned(),
-            source_text: source.to_owned(),
-            marker_text: marker.to_owned(),
-            ax_value: Some(source.to_owned()),
-            mention_ranges: Vec::new(),
-            placeholder_ranges: collect_placeholder_ranges(marker),
-            structural_boundaries: collect_structural_boundaries(marker),
-        };
+        let marker_units: Vec<u16> = marker.encode_utf16().collect();
+        let aligned =
+            align_text_to_marker(source, marker).expect("substituted \\n\\n should align");
 
-        let insert_inside = plan_caret_keys_hunks(&snap, "type somthing \nx\n cute")
-            .expect_err("inserting inside substituted \\n\\n span must be refused");
         assert_eq!(
-            insert_inside,
-            RichFallbackReason::EmbeddedObject {
+            aligned.map_span(15, 15, &marker_units),
+            Err(RichFallbackReason::EmbeddedObject {
                 range: Some((14, 15))
-            }
+            }),
+            "pure insertion inside substituted \\n\\n span must be refused"
+        );
+        assert_eq!(
+            aligned.map_span(14, 16, &marker_units),
+            Ok((14, 15)),
+            "span covering substituted \\n\\n must map onto protected U+FFFC range"
         );
 
         let stray = align_text_to_marker("hello\n\nworld", "hello world")

@@ -243,6 +243,70 @@ struct GlobalHotkeyInner {
     on_press: OnPressFn,
     port: Option<CFRetained<CFMachPort>>,
     source: Option<CFRetained<CFRunLoopSource>>,
+    pause_depth: usize,
+}
+
+/// Ref-counted guard that temporarily disables active [`GlobalHotkey`] `CGEventTap`s.
+///
+/// While Slacker posts synthetic keystrokes and blocks waiting for the target editor
+/// on the main thread, an enabled `CGEventTapOptions::Default` tap on `CFRunLoop::main()`
+/// deadlocks `WindowServer` delivery until the wait times out.
+pub(crate) struct GlobalHotkeyPauseGuard {
+    paused_ids: Vec<usize>,
+}
+
+impl GlobalHotkeyPauseGuard {
+    /// Pauses every live [`GlobalHotkey`] tap until the returned guard is dropped.
+    pub(crate) fn pause_all() -> Self {
+        let entries: Vec<(usize, Rc<RefCell<GlobalHotkeyInner>>)> = GLOBAL_HOTKEY_REGISTRY
+            .with_borrow(|registry| {
+                registry
+                    .iter()
+                    .filter_map(|(&id, weak)| weak.upgrade().map(|rc| (id, rc)))
+                    .collect()
+            });
+
+        let mut paused_ids = Vec::with_capacity(entries.len());
+        for (id, inner_rc) in entries {
+            let port_to_disable = {
+                let mut inner = inner_rc.borrow_mut();
+                let was_active = inner.pause_depth == 0;
+                inner.pause_depth = inner.pause_depth.saturating_add(1);
+                was_active.then(|| inner.port.clone()).flatten()
+            };
+            if let Some(port) = port_to_disable {
+                CGEvent::tap_enable(&port, false);
+            }
+            paused_ids.push(id);
+        }
+
+        Self { paused_ids }
+    }
+}
+
+impl Drop for GlobalHotkeyPauseGuard {
+    fn drop(&mut self) {
+        let ids = std::mem::take(&mut self.paused_ids);
+        let entries: Vec<Rc<RefCell<GlobalHotkeyInner>>> =
+            GLOBAL_HOTKEY_REGISTRY.with_borrow(|registry| {
+                ids.into_iter()
+                    .filter_map(|id| registry.get(&id).and_then(Weak::upgrade))
+                    .collect()
+            });
+
+        for inner_rc in entries {
+            let port_to_enable = {
+                let mut inner = inner_rc.borrow_mut();
+                inner.pause_depth = inner.pause_depth.saturating_sub(1);
+                (inner.pause_depth == 0)
+                    .then(|| inner.port.clone())
+                    .flatten()
+            };
+            if let Some(port) = port_to_enable {
+                CGEvent::tap_enable(&port, true);
+            }
+        }
+    }
 }
 
 /// Live `CGEventTap` registration for Slacker's global hotkey.
@@ -302,6 +366,7 @@ unsafe extern "C-unwind" fn global_hotkey_tap_callback(
         || event_type == CGEventType::TapDisabledByUserInput
     {
         if let Ok(inner) = inner_rc.try_borrow()
+            && inner.pause_depth == 0
             && let Some(port) = inner.port.as_ref()
         {
             CGEvent::tap_enable(port, true);
@@ -399,6 +464,7 @@ impl GlobalHotkey {
             on_press: Rc::new(on_press),
             port: None,
             source: None,
+            pause_depth: 0,
         }));
         GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
             registry.insert(id, Rc::downgrade(&inner));
@@ -715,5 +781,42 @@ mod tests {
                 .contains("Main CFRunLoop"),
             "main run loop failure should mention Main CFRunLoop"
         );
+    }
+
+    #[test]
+    fn pause_guard_tracks_nested_pause_depth_and_restores_on_drop() {
+        struct Cleanup(usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
+                    registry.remove(&self.0);
+                });
+            }
+        }
+
+        let id = NEXT_GLOBAL_HOTKEY_ID.fetch_add(1, Ordering::Relaxed);
+        let inner = Rc::new(RefCell::new(GlobalHotkeyInner {
+            state: HotkeyTapState::new(HotkeySpec::DEFAULT),
+            is_app_enabled: Rc::new(|_| true),
+            on_press: Rc::new(|| {}),
+            port: None,
+            source: None,
+            pause_depth: 0,
+        }));
+        GLOBAL_HOTKEY_REGISTRY.with_borrow_mut(|registry| {
+            registry.insert(id, Rc::downgrade(&inner));
+        });
+        let _cleanup = Cleanup(id);
+
+        assert_eq!(inner.borrow().pause_depth, 0);
+        let outer = GlobalHotkeyPauseGuard::pause_all();
+        assert_eq!(inner.borrow().pause_depth, 1);
+        {
+            let _inner_guard = GlobalHotkeyPauseGuard::pause_all();
+            assert_eq!(inner.borrow().pause_depth, 2);
+        }
+        assert_eq!(inner.borrow().pause_depth, 1);
+        drop(outer);
+        assert_eq!(inner.borrow().pause_depth, 0);
     }
 }
