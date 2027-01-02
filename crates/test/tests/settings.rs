@@ -11,8 +11,8 @@ use nsh_testing::Headless;
 use slacker_test::{
     LAYOUT_TOLERANCE, LayoutLintOptions, WCAG_AA_NORMAL, accessibility_tree, assert_clean_layout,
     assert_icon_button_tooltips, assert_labeled_controls, assert_text_contrast,
-    assert_theme_differs, find_accessibility_node, measure_work, set_color_scheme, start_core_text,
-    start_core_text_macos_windowed, viewport,
+    assert_theme_differs, collect_accessibility_nodes, find_accessibility_node, measure_work,
+    set_color_scheme, start_core_text, start_core_text_macos_windowed, viewport,
 };
 use slacker_ui::{
     AccessibilitySettingsState, AiBackendChoice, AppleIntelligenceStatusState, ClaudeStatusState,
@@ -566,10 +566,20 @@ fn model_backend_pane_renders_healthy_and_unavailable_states() {
             assert_clean_layout(app.screen(), size, &LayoutLintOptions::default());
             let a11y = accessibility_tree(app.screen(), None).expect("a11y root");
             assert_labeled_controls(&a11y);
-            assert!(
+            let radio_group =
                 find_accessibility_node(&a11y, AccessibilityRole::Radiogroup, "AI backend")
-                    .is_some(),
-                "{vp_label} {scheme:?}: expected AI backend Radiogroup"
+                    .unwrap_or_else(|| {
+                        panic!("{vp_label} {scheme:?}: expected AI backend Radiogroup")
+                    });
+            let radio_labels: Vec<&str> = collect_accessibility_nodes(radio_group)
+                .into_iter()
+                .filter(|node| node.role == Some(AccessibilityRole::Radio))
+                .map(|node| node.name.as_str())
+                .collect();
+            assert_eq!(
+                radio_labels,
+                vec!["None", "Apple Intelligence (On-Device)", "Claude"],
+                "{vp_label} {scheme:?}: expected AI backend radio order"
             );
             assert_text_contrast(
                 app.screen(),

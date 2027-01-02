@@ -202,7 +202,7 @@ pub enum AiBackendChoice {
 
 impl AiBackendChoice {
     /// All choices in radio-group display order.
-    pub const ALL: [Self; 3] = [Self::None, Self::Claude, Self::AppleIntelligence];
+    pub const ALL: [Self; 3] = [Self::None, Self::AppleIntelligence, Self::Claude];
 
     /// Stable wire/storage key.
     pub const fn id(self) -> &'static str {
@@ -1729,10 +1729,10 @@ fn model_backend_pane(
         .accessibility_label("AI backend")
         .flex_col()
         .child(provider_none_section(state, font_size, on_action))
-        .child(provider_claude_section(state, font_size, on_action))
         .child(provider_apple_intelligence_section(
             state, font_size, on_action,
-        ));
+        ))
+        .child(provider_claude_section(state, font_size, on_action));
 
     view()
         .test_id("settings-pane-model-backend")
