@@ -50,7 +50,7 @@
   - Checks Accessibility trust via `AXIsProcessTrusted` without prompting.
   - Checks the selected AI provider's availability (`~/.claude/settings.json` for `Claude`, live `apple::is_available()` for `Apple Intelligence`; skipped when AI is `None`).
   - Queries the frontmost external app via `NSWorkspace` (omitting Slacker itself) and reads the active browser host strictly via Accessibility (no Automation/AppleScript permission).
-  - Resolves effective state precedence as `AccessibilityNeeded` > selected backend notice (`ClaudeNotConfigured` / `AppleIntelligenceUnavailable`) > `HighlightsUnavailable` > `Ready`. When AI is `None`, Slacker operates as a local-only checker showing normal `Ready` with zero AI-disabled or backend-issue indicators ([0016](../../decisions/0016-omit-ai-disabled-status-indicator.md)).
+  - Resolves effective state precedence as `AccessibilityNeeded` > selected backend notice (`ClaudeNotConfigured` / `AppleIntelligenceUnavailable`) > `HighlightsUnavailable` > `Ready`. Live underlines always run locally via `harper-core`; when `aiBackend` is unset (`None`), AI rewrites are unavailable and the menu bar shows normal `Ready` with zero AI-disabled or backend-issue indicators ([0016](../../decisions/0016-omit-ai-disabled-status-indicator.md), [0017](../../decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)).
   - Updates the resting status-bar icon via `StatusIconFlash::set_default_icon`.
 - **Clickable status lines:**
   - `Accessibility permission needed` opens macOS System Settings → Privacy & Security → Accessibility.
@@ -117,3 +117,4 @@ Every row has a matching kebab-case fixture in `crates/test/src/fixtures.rs` (re
 - [0014: Track per-view UI contracts in two-part specs with read-only final status](../../decisions/0014-ui-spec-contract-and-workflow.md)
 - [0015: Use the global hotkey for keyboard-driven active-editor corrections and inline AI rewrites](../../decisions/0015-hotkey-keyboard-correction-workflow.md)
 - [0016: Omit AI-disabled status indicators in the menu bar and Settings](../../decisions/0016-omit-ai-disabled-status-indicator.md)
+- [0017: Always use harper-core for live underlines and keep AI backends for on-demand rewrites](../../decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)

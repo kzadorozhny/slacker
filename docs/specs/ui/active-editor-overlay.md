@@ -67,7 +67,7 @@
   - **Target selection on hotkey press (in priority order):**
     1. Non-empty text selection → request an inline AI rewrite for the selected text and open `FixPanel` anchored to the selection (falling back to the visible field frame if span bounds are unavailable).
     2. No selection and active underlines exist → open `FixPanel` in hotkey-activated mode anchored to the first active visible underline in document order (lowest `start_utf16` / `span_index`).
-    3. No selection and no active suggestions remain → request an inline AI rewrite for the entire editor field, or when the field text exceeds the active backend's length limit, the last paragraph (up to that limit) ending at the current cursor position, and open `FixPanel` with the rewrite variants (or Copy fallback if write-back is blocked or oversized). When the AI backend is `None`, no AI rewrite request is dispatched. In-flight AI rewrite requests cancel immediately on text edit, focus loss, app switch, or `Esc`.
+    3. No selection and no active suggestions remain → request an inline AI rewrite for the entire editor field, or when the field text exceeds the active backend's length limit, the last paragraph (up to that limit) ending at the current cursor position, and open `FixPanel` with the rewrite variants (or Copy fallback if write-back is blocked or oversized). Live underlines always run locally via `harper-core` regardless of `aiBackend`; when `aiBackend` is unset (`None`), AI rewrites are unavailable and not shown (no AI rewrite request is dispatched), while local underlines, pointer popups, and hotkey underline navigation work normally ([0017](../../decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)). In-flight AI rewrite requests cancel immediately on text edit, focus loss, app switch, or `Esc`.
   - **Key bindings in hotkey-activated mode (intercepted without leaking into the target editor; released immediately on exit):**
     - `Esc`: closes the panel and exits hotkey-activated mode without recording soft-ignore.
     - `Up` / `Down`: selects the previous / next suggestion variant (wrapping across dictionary choices; bounded across multi-word and AI rewrite variants; no-op on single-suggestion or fallback payloads).
@@ -130,5 +130,6 @@ Every row has a matching kebab-case fixture in `crates/test/src/fixtures.rs` (de
 - [0013: Add interactive Storybook, split `crates/test` layout, and gate Tier 3 `app-test` on an opt-in hook](../../decisions/0013-storybook-and-tier3-app-test-hook.md)
 - [0014: Track per-view UI contracts in two-part specs with read-only `final` status](../../decisions/0014-ui-spec-contract-and-workflow.md)
 - [0015: Use the global hotkey for keyboard-driven active-editor corrections and inline AI rewrites](../../decisions/0015-hotkey-keyboard-correction-workflow.md)
+- [0017: Always use harper-core for live underlines and keep AI backends for on-demand rewrites](../../decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)
 - [fix-panel.md](fix-panel.md)
 - [slack-composer.md](../../findings/slack-composer.md)

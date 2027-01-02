@@ -2,7 +2,7 @@
 
 - **Date:** 2027-01-01
 - **Amends:** [0012](0012-three-state-ai-backend-selection.md): omit AI-disabled status indicators in the menu bar and Settings when `None` is selected
-- **Related:** [0008](0008-model-backend-abstraction.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [design.md](../design.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
+- **Related:** [0008](0008-model-backend-abstraction.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [0017](0017-harper-live-underlines-and-optional-ai-rewrites.md), [design.md](../design.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
 
 ## Context
 

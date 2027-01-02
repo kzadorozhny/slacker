@@ -1,7 +1,7 @@
 # 0004: Stay with Rust, and prefer NSH when more UI is needed
 
 - **Date:** 2026-12-25
-- **Amended by:** [0009](0009-editor-hotkey-and-live-active-editor.md): commits to the editor window and live active-editor overlays
+- **Amended by:** [0009](0009-editor-hotkey-and-live-active-editor.md): commits to the editor window and live active-editor overlays; [0017](0017-harper-live-underlines-and-optional-ai-rewrites.md): adopts `harper-core` for offline local checking
 - **Required by:** [0006](0006-rich-draft-caret-keys-and-fix-panel.md), [0010](0010-three-tier-visual-testing-and-ui-crate.md), [0014](0014-ui-spec-contract-and-workflow.md)
 - **Related:** [0001](0001-plain-draft-write-only.md), [0005](0005-mise-and-cargo-build-tooling.md), [0007](0007-tokio-async-gateway.md), [0011](0011-workspace-crate-naming.md), [0013](0013-storybook-and-tier3-app-test-hook.md), [design.md](../design.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
 

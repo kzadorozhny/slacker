@@ -28,7 +28,7 @@ UI surfaces stay decoupled from Accessibility and model-backend internals, inter
 
 1. **Observe & opt-in:** Tracks focus in the frontmost app and activates only when that app is enabled, resolving an editable text target while rejecting excluded field types and enabling accessibility exposure once per running Electron app instance when needed ([slack-composer.md](findings/slack-composer.md)).
 2. **Debounced read & classify:** Reads the draft through Accessibility after editing pauses, without altering selection or the clipboard, and classifies drafts as plain or rich.
-3. **Async check:** Dispatches the draft to the active backend off the main thread under a bounded time budget ([0007](decisions/0007-tokio-async-gateway.md), [0008](decisions/0008-model-backend-abstraction.md)).
+3. **Async check:** Always runs the debounced live check off the main thread via the local offline `harper-core` checker for fast underlines and multi-choice spelling fixes ([0017](decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)), while invoking the selected AI backend separately for on-demand AI rewrites under a bounded time budget ([0007](decisions/0007-tokio-async-gateway.md), [0008](decisions/0008-model-backend-abstraction.md)).
 4. **Underline & suggest:** Draws click-through underlines for located issues and opens a non-activating popup when the user interacts with an underline or presses the global hotkey for keyboard-driven corrections or inline AI rewrites ([0009](decisions/0009-editor-hotkey-and-live-active-editor.md), [0015](decisions/0015-hotkey-keyboard-correction-workflow.md)).
 5. **Verify & apply or fall back:** When applying a fix, re-verifies focus and freshness on the main thread, filters invalid or oversized rewrites, and either writes back or offers copy/dismiss in the popup:
    - **Plain drafts** ([0001](decisions/0001-plain-draft-write-only.md)): Whole-field replacement with caret restoration and no visible selection flash.
@@ -36,9 +36,9 @@ UI surfaces stay decoupled from Accessibility and model-backend internals, inter
 
 ### Model Backends
 
-All providers sit behind a single backend abstraction that shares copy-editing rules, structured correction results (including rewrite-size signaling), and user-facing error reporting ([0008](decisions/0008-model-backend-abstraction.md)). Selection is a 3-state preference defaulting to `None` (AI disabled) so inference runs only after the user explicitly chooses a provider in Settings ([0012](decisions/0012-three-state-ai-backend-selection.md)):
+All AI rewrite providers sit behind a single backend abstraction that shares copy-editing rules, structured correction results (including rewrite-size signaling), and user-facing error reporting ([0008](decisions/0008-model-backend-abstraction.md)). Live active-editor underlines always run locally through `harper-core` ([0017](decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)); the 3-state `aiBackend` preference (defaulting to `None`) enables optional on-demand AI rewrites alongside it ([0012](decisions/0012-three-state-ai-backend-selection.md)):
 
-- **None (AI disabled, default target):** Disables AI checking across active-editor and editor flows, skips prewarming, and clears active AI suggestions and underlines while operating as a local-only checker with no AI-disabled or backend-issue indicator in the menu bar or Settings ([0012](decisions/0012-three-state-ai-backend-selection.md), [0016](decisions/0016-omit-ai-disabled-status-indicator.md)).
+- **None (AI disabled / unset, default target):** Gracefully degrades AI rewrites only (unavailable and not shown, with zero cloud or on-device backend requests and no prewarming) while live `harper-core` underlines, Fix Panel suggestions/choices, hotkey underline navigation, and write-back work normally with no AI-disabled or backend-issue indicator in the menu bar or Settings ([0012](decisions/0012-three-state-ai-backend-selection.md), [0016](decisions/0016-omit-ai-disabled-status-indicator.md), [0017](decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)).
 - **Claude:** Reuses user-level Claude Code configuration and credentials over ephemeral async requests with bounded input size and retries ([0003](decisions/0003-nsurlsession-gateway.md), [0007](decisions/0007-tokio-async-gateway.md), [0012](decisions/0012-three-state-ai-backend-selection.md)).
 - **On-device Apple Intelligence (optional):** Local inference on supported macOS versions with live availability checks, chunking for long drafts, and best-effort prewarming ([0008](decisions/0008-model-backend-abstraction.md)).
 
@@ -73,6 +73,7 @@ Pure UI components are isolated from macOS host, Accessibility, and model-backen
 - [0014: Track per-view UI contracts in two-part specs with read-only final status](decisions/0014-ui-spec-contract-and-workflow.md)
 - [0015: Use the global hotkey for keyboard-driven active-editor corrections and inline AI rewrites](decisions/0015-hotkey-keyboard-correction-workflow.md)
 - [0016: Omit AI-disabled status indicators in the menu bar and Settings](decisions/0016-omit-ai-disabled-status-indicator.md)
+- [0017: Always use harper-core for live underlines and keep AI backends for on-demand rewrites](decisions/0017-harper-live-underlines-and-optional-ai-rewrites.md)
 - [active-editor-overlay.md](specs/ui/active-editor-overlay.md)
 - [fix-panel.md](specs/ui/fix-panel.md)
 - [menu-bar.md](specs/ui/menu-bar.md)

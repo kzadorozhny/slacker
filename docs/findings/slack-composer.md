@@ -42,6 +42,7 @@ Measured across two spikes in `examples/ax_spike.rs` (commits `702a0f1`, `505399
 
 - `AXTextMarkerForIndex` counts across the whole Slack window (including sidebar) and skips `U+FFFC`, so flat index arithmetic lands outside the composer.
 - Walking from the composer's `AXTextMarkerRangeForUIElement` start marker via `AXNextTextMarkerForTextMarker` gives accurate per-character markers past newlines and emoji, because Chromium serializes `(AXTreeID, AXNodeID, offset, affinity)` into each opaque marker and resolves selections asynchronously in Blink.
+- **Span bounds (measured 2027-01-01 on macOS 26):** `AXBoundsForTextMarkerRange` on Slack's composer `AXTextArea` (and enclosing `AXWebArea`) returns the full `AXTextArea` frame even for short sub-ranges (e.g., `(589, 1221, 927, 38)` for a 5-character range), and `AXBoundsForRange` on the `AXTextArea` returns an empty rect. Querying `AXBoundsForRange` on descendant `AXStaticText` nodes returns exact per-character/word bounds (e.g., `(635, 1231, 52, 18)` for `"smthing"` and exact zero-width rects for insertions).
 
 ## Cross-app baseline (2026-12-19)
 

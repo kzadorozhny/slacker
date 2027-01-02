@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-27
 - **Amends:** [0008](0008-model-backend-abstraction.md): 3-state backend selection defaulting to None (AI disabled) and claude module naming
-- **Amended by:** [0016](0016-omit-ai-disabled-status-indicator.md): omit AI-disabled status indicators in the menu bar and Settings when `None` is selected
+- **Amended by:** [0016](0016-omit-ai-disabled-status-indicator.md): omit AI-disabled status indicators in the menu bar and Settings when `None` is selected; [0017](0017-harper-live-underlines-and-optional-ai-rewrites.md): always runs `harper-core` for live underlines and limits the 3-state AI backend selection to on-demand AI rewrites, gracefully hiding AI rewrites when unset/`None`
 - **Related:** [0003](0003-nsurlsession-gateway.md), [0007](0007-tokio-async-gateway.md), [0009](0009-editor-hotkey-and-live-active-editor.md), [0015](0015-hotkey-keyboard-correction-workflow.md), [design.md](../design.md), [active-editor-overlay.md](../specs/ui/active-editor-overlay.md), [menu-bar.md](../specs/ui/menu-bar.md), [settings.md](../specs/ui/settings.md)
 
 ## Context
